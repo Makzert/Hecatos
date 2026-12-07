@@ -1,0 +1,538 @@
+import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { once } from "node:events";
+import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
+import http from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import { createCommandLanes } from "./command-lanes.ts";
+import { createExecution } from "./execution.ts";
+import { callNode } from "./node-client.ts";
+import { boundedToolResult, MODEL_RESULT_BYTES, rememberNodeResult, withNodeResultContext } from "./result-envelope.ts";
+import { createOperationsTools } from "./tools/operations.ts";
+import { assertSafeEntryName, downloadTransferToLocal, listRemoteTransferFiles, MAX_TRANSFER_DIR_DEPTH, remoteJoin } from "./transfer.ts";
+import { nodeAgentUpdatePath } from "./update.ts";
+import { collapseCarriageReturns, formatBgWatcherMessage, formatTerminalExecResult } from "./watchers/bg-format.ts";
+import { createWatchers } from "./watchers/index.ts";
+import { createSubagentGateHandler } from "../subagents/gate.ts";
+
+test("collapseCarriageReturns folds progress-bar overwrites while preserving CRLF and trailing CR", () => {
+  assert.equal(collapseCarriageReturns("10%\r50%\r100%\nnext"), "100%\nnext");
+  assert.equal(collapseCarriageReturns("line1\r\nline2\r\n"), "line1\r\nline2\r\n");
+  assert.equal(collapseCarriageReturns("Downloading 50%\r"), "Downloading 50%");
+  assert.equal(collapseCarriageReturns("\r\r"), "");
+  assert.equal(collapseCarriageReturns("a\rb\r\nc\rd\r"), "b\r\nd");
+});
+
+test("formatTerminalExecResult separates stdout/stderr, renders disjoint head+tail, and surfaces resultRef or legacy hint", () => {
+  // Modern node with head+tail + resultRef
+  const modern = formatTerminalExecResult("Odin", {
+    status: "done",
+    exitCode: 0,
+    stdoutHead: "HEAD-ROW-1\n",
+    stdout: "progress 10%\rprogress 100%\nTAIL-ROW-N\n",
+    stderr: "warn: minor\n",
+    stdoutTextBytes: 50_000,
+    stderrTextBytes: 12,
+    tailTruncated: true,
+    outputTruncated: false,
+    resultRef: { id: "res-123" },
+    resultBytes: 50_012,
+  });
+  assert.equal(modern.previewIncludesRef, true);
+  assert.ok(modern.text.includes("[stdout]"));
+  assert.ok(modern.text.includes("[stderr]"));
+  assert.ok(modern.text.includes("HEAD-ROW-1"));
+  assert.ok(modern.text.includes("progress 100%"));
+  assert.ok(!modern.text.includes("progress 10%"));
+  assert.ok(modern.text.includes("... [omitted "));
+  assert.ok(modern.text.includes('resultRef={"node":"Odin","id":"res-123"}'));
+
+  // Null resultBytes / stdoutTextBytes must not coerce to 0
+  const nullFields = formatTerminalExecResult("Odin", {
+    status: "done",
+    exitCode: 0,
+    stdoutHead: "H\n",
+    stdout: "T\n",
+    stderr: "",
+    stdoutTextBytes: null,
+    stdoutBytes: 10_000,
+    resultBytes: null,
+    tailTruncated: true,
+    outputTruncated: false,
+    resultRef: { id: "res-null" },
+  });
+  assert.ok(!nullFields.text.includes("(0 B)"), "null resultBytes must not render (0 B)");
+  assert.ok(nullFields.text.includes("... [omitted 9996 bytes] ..."), "null stdoutTextBytes must fall back to stdoutBytes");
+
+  // Legacy node without resultRef shows upgrade hint
+  const legacy = formatTerminalExecResult("OldWin", {
+    status: "done",
+    exitCode: 0,
+    stdout: "tail only",
+    stderr: "",
+    stdoutBytes: 20_000,
+    tailTruncated: true,
+    outputTruncated: true,
+  });
+  assert.equal(legacy.previewIncludesRef, false);
+  assert.match(legacy.text, /node_update\(\{ node: "OldWin" \}\)/);
+});
+
+test("boundedToolResult preserves previewIncludesRef on reference mode and strips internal flag from details", async () => {
+  await withNodeResultContext(async () => {
+    rememberNodeResult("Odin", {
+      resultRef: { id: "big-1" },
+      resultMode: "reference",
+      resultBytes: 60_000,
+      resultState: "ready",
+      captureComplete: true,
+    });
+    const out = boundedToolResult("HEAD\n...omitted...\nTAIL\n[full output stored: resultRef={\"node\":\"Odin\",\"id\":\"big-1\"}]", {
+      node: "Odin",
+      bgId: "bg-1",
+      previewIncludesRef: true,
+    });
+    assert.equal(out.isError, false);
+    assert.ok(out.content[0].text.includes("HEAD"));
+    assert.ok(out.content[0].text.includes("big-1"));
+    assert.equal("previewIncludesRef" in out.details, false, "internal flag must not leak into details");
+    assert.deepEqual((out.details as any).resultRef, { node: "Odin", id: "big-1" });
+
+    // Oversized preview still fails closed to metadata JSON
+    const huge = boundedToolResult("x".repeat(MODEL_RESULT_BYTES + 100), {
+      node: "Odin",
+      previewIncludesRef: true,
+    });
+    assert.equal(huge.isError, false);
+    const parsed = JSON.parse(huge.content[0].text);
+    assert.deepEqual(parsed.resultRef, { node: "Odin", id: "big-1" });
+  });
+});
+
+test("node_status supports single-node filter, concurrent probing, capabilities display, and subagent gate check", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-status-ux-"));
+  const oldCfg = process.env.PI_NODES_CONFIG;
+  let fastHits = 0;
+  let slowHits = 0;
+  const fast = http.createServer((_req, res) => {
+    fastHits++;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({
+      hostname: "odin-host",
+      version: "0.9.0",
+      os: "windows",
+      arch: "amd64",
+      mode: "open",
+      uptime: 120,
+      capabilities: [
+        "command-journal-v1",
+        "bg-io-v1",
+        "text-encoding-v1",
+        "persistent-results-v1",
+        "mutation-queue-v1",
+        "exec-argv-v1",
+        "journal-epoch-v1",
+      ],
+    }));
+  });
+  const slow = http.createServer((_req, res) => {
+    slowHits++;
+    setTimeout(() => {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({
+        hostname: "legacy-host",
+        version: "0.1.0",
+        os: "linux",
+        arch: "amd64",
+        mode: "open",
+        uptime: 60,
+        capabilities: ["command-journal-v1"],
+      }));
+    }, 120);
+  });
+  fast.listen(0, "127.0.0.1");
+  slow.listen(0, "127.0.0.1");
+  await Promise.all([once(fast, "listening"), once(slow, "listening")]);
+  const fastPort = (fast.address() as any).port;
+  const slowPort = (slow.address() as any).port;
+  process.env.PI_NODES_CONFIG = join(dir, "nodes.json");
+  await writeFile(
+    process.env.PI_NODES_CONFIG,
+    JSON.stringify({
+      nodes: [
+        { name: "slow-node", url: `http://127.0.0.1:${slowPort}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+        { name: "fast-node", url: `http://127.0.0.1:${fastPort}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+      ],
+    }),
+  );
+  t.after(async () => {
+    fast.closeAllConnections();
+    slow.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((r) => fast.close(() => r())),
+      new Promise<void>((r) => slow.close(() => r())),
+    ]);
+    if (oldCfg === undefined) delete process.env.PI_NODES_CONFIG;
+    else process.env.PI_NODES_CONFIG = oldCfg;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const ops = createOperationsTools(createCommandLanes());
+  const ctx = { sessionId: "s1", hasUI: false, getBranch: () => [] } as any;
+
+  // 1. Single-node query probes ONLY fast-node and never touches slow-node
+  const single = await ops.node_status.execute("c1", { node: "fast-node" });
+  assert.equal(single.isError, false);
+  assert.equal(fastHits, 1);
+  assert.equal(slowHits, 0);
+  assert.ok(single.content[0].text.includes("capabilities(7):"));
+  assert.deepEqual((single.details as any).nodes["fast-node"].capabilities, [
+    "command-journal-v1",
+    "bg-io-v1",
+    "text-encoding-v1",
+    "persistent-results-v1",
+    "mutation-queue-v1",
+    "exec-argv-v1",
+    "journal-epoch-v1",
+  ]);
+
+  // 1b. Empty/whitespace node filter must fail instead of probing all nodes
+  const emptyNode = await ops.node_status.execute("c1b", { node: "   " });
+  assert.equal(emptyNode.isError, true);
+  assert.equal(slowHits, 0);
+
+  // 2. Full query preserves nodes.json order (slow-node first, fast-node second) and warns missing v1 capabilities
+  const all = await ops.node_status.execute("c2", {});
+  assert.equal(all.isError, false);
+  const text = all.content[0].text;
+  assert.ok(text.indexOf("slow-node") < text.indexOf("fast-node"), "output must preserve nodes.json ordering");
+  assert.match(text, /missing capabilities: bg-io-v1, text-encoding-v1, persistent-results-v1/);
+
+  // 3. Subagent gate enforces allowedNodes on node_status({ node })
+  const gateHandler = createSubagentGateHandler({
+    sessionId: "subagent-0123456789abcdef0123456789abcdef",
+    mode: "readonly",
+    allowedNodes: ["fast-node"],
+    effectiveTools: ["node_status"],
+    maxTurns: 3,
+    deadlineAt: Date.now() + 60_000,
+  });
+  const blocked = await gateHandler({ toolName: "node_status", input: { node: "slow-node" } }, ctx);
+  assert.equal(blocked?.block, true);
+  const allowed = await gateHandler({ toolName: "node_status", input: { node: "fast-node" } }, ctx);
+  assert.equal(allowed, undefined);
+});
+
+test("node_exec auto-selects UTF-8 powershell on open Windows nodes with text-encoding-v1, and skips on allowlist/legacy", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-win-ps-"));
+  const oldCfg = process.env.PI_NODES_CONFIG;
+  const seenStarts: Array<{ node: string; body: any }> = [];
+  const makeServer = (node: string, health: any) =>
+    http.createServer((req, res) => {
+      let raw = "";
+      req.on("data", (chunk) => { raw += chunk; });
+      req.on("end", () => {
+        const body = raw ? JSON.parse(raw) : {};
+        res.writeHead(200, { "content-type": "application/json" });
+        if (req.url === "/health") { res.end(JSON.stringify(health)); return; }
+        if (req.url === "/command/head") { res.end(JSON.stringify({ nextSeq: 1 })); return; }
+        if (req.url === "/bg/start") {
+          seenStarts.push({ node, body });
+          res.end(JSON.stringify({ bgId: `bg-${node}`, status: "running" }));
+          return;
+        }
+        if (req.url === "/bg/status") {
+          res.end(JSON.stringify({ bgId: body.bgId, status: "done", exitCode: 0, stdout: "ok", stderr: "", done: true, finalizing: false }));
+          return;
+        }
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+
+  const winOpen = makeServer("win-open", { os: "windows", mode: "open", capabilities: ["command-journal-v1", "bg-io-v1", "text-encoding-v1", "exec-argv-v1"] });
+  const winAllow = makeServer("win-allow", { os: "windows", mode: "allowlist", capabilities: ["command-journal-v1", "bg-io-v1", "text-encoding-v1"] });
+  const winLegacy = makeServer("win-legacy", { os: "windows", mode: "open", capabilities: ["command-journal-v1", "bg-io-v1"] });
+  for (const s of [winOpen, winAllow, winLegacy]) s.listen(0, "127.0.0.1");
+  await Promise.all([once(winOpen, "listening"), once(winAllow, "listening"), once(winLegacy, "listening")]);
+  process.env.PI_NODES_CONFIG = join(dir, "nodes.json");
+  await writeFile(
+    process.env.PI_NODES_CONFIG,
+    JSON.stringify({
+      nodes: [
+        { name: "win-open", url: `http://127.0.0.1:${(winOpen.address() as any).port}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+        { name: "win-allow", url: `http://127.0.0.1:${(winAllow.address() as any).port}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+        { name: "win-legacy", url: `http://127.0.0.1:${(winLegacy.address() as any).port}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+      ],
+    }),
+  );
+  t.after(async () => {
+    for (const s of [winOpen, winAllow, winLegacy]) s.closeAllConnections();
+    await Promise.all([winOpen, winAllow, winLegacy].map((s) => new Promise<void>((r) => s.close(() => r()))));
+    if (oldCfg === undefined) delete process.env.PI_NODES_CONFIG;
+    else process.env.PI_NODES_CONFIG = oldCfg;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const lanes = createCommandLanes();
+  const watchers = createWatchers({ callNode, getNode: () => undefined });
+  const exec = createExecution(lanes, watchers);
+  const ctx = { sessionId: "s-win", hasUI: false, getBranch: () => [] } as any;
+
+  await exec.node_exec("c1", { node: "win-open", command: "Get-Date" }, undefined, undefined, ctx);
+  await exec.node_exec("c2", { node: "win-allow", command: "echo hi" }, undefined, undefined, ctx);
+  await exec.node_exec("c3", { node: "win-legacy", command: "echo hi" }, undefined, undefined, ctx);
+  await exec.node_exec("c4", { node: "win-open", command: "dir", shellProfile: "cmd" }, undefined, undefined, ctx);
+  await exec.node_bg("c5", { node: "win-open", action: "start", command: "Get-Process" }, undefined, undefined, ctx);
+  await exec.node_bg("c6", { node: "win-open", action: "start", program: "python.exe", args: ["-V"] }, undefined, undefined, ctx);
+
+  assert.equal(seenStarts[0].body.shellProfile, "powershell");
+  assert.equal(seenStarts[1].body.shellProfile, undefined);
+  assert.equal(seenStarts[2].body.shellProfile, undefined);
+  assert.equal(seenStarts[3].body.shellProfile, "cmd");
+  assert.equal(seenStarts[4].body.shellProfile, "powershell");
+  assert.equal(seenStarts[5].body.shellProfile, undefined);
+});
+
+test("formatBgWatcherMessage renders headPreview even when stdout/stderr tail is empty", () => {
+  const msg = formatBgWatcherMessage({
+    node: "Odin",
+    bgId: "bg-head-only",
+    command: "big-cmd",
+    sessionId: "s1",
+    startedAt: Date.now(),
+    state: "done",
+    result: {
+      status: "done",
+      exitCode: 0,
+      stdout: "",
+      stdoutHead: "HEAD-ONLY-STDOUT\n",
+      stderr: "",
+      stderrHead: "HEAD-ONLY-STDERR\n",
+      stdoutTextBytes: 10_000,
+      stderrTextBytes: 5_000,
+      tailTruncated: true,
+      outputTruncated: true,
+    },
+  } as any);
+  assert.ok(msg.includes("HEAD-ONLY-STDOUT"), `missing stdoutHead in:\n${msg}`);
+  assert.ok(msg.includes("HEAD-ONLY-STDERR"), `missing stderrHead in:\n${msg}`);
+});
+
+test("listRemoteTransferFiles rejects traversal names and excessive directory depth", async (t) => {
+  for (const bad of ["", ".", "..", "a/b", "a\\b", "foo\0bar", "line\nbreak", "C:evil.txt"]) {
+    assert.throws(() => assertSafeEntryName(bad), /unsafe|invalid/i);
+  }
+  assert.equal(assertSafeEntryName("safe-file_1.txt"), "safe-file_1.txt");
+
+  let mode: "traversal" | "deep" = "traversal";
+  const srv = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      res.writeHead(200, { "content-type": "application/json" });
+      if (mode === "traversal") {
+        res.end(JSON.stringify({ entries: [{ name: "../escape.txt", type: "file" }] }));
+      } else {
+        res.end(JSON.stringify({ entries: [{ name: "nested", type: "dir" }] }));
+      }
+    });
+  });
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  t.after(async () => {
+    srv.closeAllConnections();
+    await new Promise<void>((r) => srv.close(() => r()));
+  });
+  const cfg = { name: "bad", url: `http://127.0.0.1:${(srv.address() as any).port}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" as const };
+  await assert.rejects(() => listRemoteTransferFiles(cfg, "/root"), /unsafe remote directory entry/);
+  mode = "deep";
+  await assert.rejects(() => listRemoteTransferFiles(cfg, "/root"), new RegExp(`maximum recursion depth \\(${MAX_TRANSFER_DIR_DEPTH}\\)`));
+});
+
+test("remoteJoin, nodeAgentUpdatePath, and 10MiB downloadTransferToLocal backpressure, abort wakeup, and contiguous resume work end-to-end", async (t) => {
+  assert.equal(remoteJoin("C:\\Users\\Admin", "sub/file.txt"), "C:\\Users\\Admin\\sub\\file.txt");
+  assert.equal(remoteJoin("/srv/data/", "a/b.txt"), "/srv/data/a/b.txt");
+  const winUpdate = nodeAgentUpdatePath({ os: "windows" });
+  assert.ok(winUpdate.startsWith("C:\\Windows\\Temp\\pi-node-agent-"));
+  assert.ok(!winUpdate.includes("\\\\"), `unexpected doubled backslash in ${winUpdate}`);
+
+  // 10 MiB payload = 5 chunks (5 * 2MiB > 8MiB maxWindowBytes) to exercise REAL waitForWindow + wakeWaiters()!
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-dl-resume-"));
+  const totalBytes = 10 * 1024 * 1024;
+  const payload = Buffer.alloc(totalBytes);
+  for (let i = 0; i < totalBytes; i += 4096) payload[i] = (i / 4096) & 0xff;
+  const sha256 = createHash("sha256").update(payload).digest("hex");
+
+  let phase: "pin-unblock" | "pin-and-fail" | "fail-at-4m" | "resume" = "pin-unblock";
+  let releaseChunk0!: () => void;
+  const chunk0Pinned = new Promise<void>((r) => { releaseChunk0 = r; });
+  let chunk0Arrived!: () => void;
+  const chunk0Ready = new Promise<void>((r) => { chunk0Arrived = r; });
+  let releasePinFailChunk0!: () => void;
+  const pinFailChunk0Pinned = new Promise<void>((r) => { releasePinFailChunk0 = r; });
+  let pinFailChunk0Arrived!: () => void;
+  const pinFailChunk0Ready = new Promise<void>((r) => { pinFailChunk0Arrived = r; });
+  let pinFailChunk1Done = false;
+  let pinFailChunk3Done = false;
+  let pinFailChunk4Hits = 0;
+  let chunk1Done = false;
+  let chunk2Done = false;
+  let chunk3Done = false;
+  let chunk4HitsInPinPhase = 0;
+  const resumedOffsets: number[] = [];
+
+  const srv = http.createServer((req, res) => {
+    let raw = "";
+    req.on("data", (c) => { raw += c; });
+    req.on("end", () => {
+      const body = raw ? JSON.parse(raw) : {};
+      if (req.url === "/transfer/download/start") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ downloadId: "dl-10m", totalBytes, sha256 }));
+        return;
+      }
+      if (req.url === "/transfer/download/chunk") {
+        if (phase === "resume") resumedOffsets.push(body.offset);
+        if (phase === "pin-unblock") {
+          if (body.offset === 8 * 1024 * 1024) chunk4HitsInPinPhase++;
+          if (body.offset === 0) {
+            chunk0Arrived();
+            void chunk0Pinned.then(() => {
+              if (res.destroyed) return;
+              const slice = payload.subarray(0, body.size);
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ data: slice.toString("base64") }));
+            });
+            return;
+          }
+          const slice = payload.subarray(body.offset, body.offset + body.size);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: slice.toString("base64") }));
+          if (body.offset === 2 * 1024 * 1024) chunk1Done = true;
+          if (body.offset === 4 * 1024 * 1024) chunk2Done = true;
+          if (body.offset === 6 * 1024 * 1024) chunk3Done = true;
+          return;
+        }
+        if (phase === "pin-and-fail") {
+          if (body.offset === 8 * 1024 * 1024) pinFailChunk4Hits++;
+          if (body.offset === 0) {
+            pinFailChunk0Arrived();
+            void pinFailChunk0Pinned.then(() => {
+              if (res.destroyed) return;
+              const slice = payload.subarray(0, body.size);
+              res.writeHead(200, { "content-type": "application/json" });
+              res.end(JSON.stringify({ data: slice.toString("base64") }));
+            });
+            return;
+          }
+          if (body.offset === 4 * 1024 * 1024) {
+            setTimeout(() => {
+              if (res.destroyed) return;
+              res.writeHead(400, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "injected pin-and-fail on chunk 2" }));
+            }, 80);
+            return;
+          }
+          const slice = payload.subarray(body.offset, body.offset + body.size);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ data: slice.toString("base64") }));
+          if (body.offset === 2 * 1024 * 1024) pinFailChunk1Done = true;
+          if (body.offset === 6 * 1024 * 1024) pinFailChunk3Done = true;
+          return;
+        }
+        if (phase === "fail-at-4m" && body.offset === 4 * 1024 * 1024) {
+          // Delay 60ms so chunks 0 & 1 flush to disk cleanly before chunk 2 fails
+          setTimeout(() => {
+            if (res.destroyed) return;
+            res.writeHead(400, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "injected mid-download failure" }));
+          }, 60);
+          return;
+        }
+        const slice = payload.subarray(body.offset, body.offset + body.size);
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ data: slice.toString("base64") }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  t.after(async () => {
+    releaseChunk0();
+    releasePinFailChunk0();
+    srv.closeAllConnections();
+    await new Promise<void>((r) => srv.close(() => r()));
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const cfg = { name: "dl", url: `http://127.0.0.1:${(srv.address() as any).port}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" as const };
+
+  // 1. Falsifiable waitForWindow + flushContiguous wakeWaiters() test:
+  //    While chunk 0 is pinned, chunks 1, 2, 3 complete and chunk 4 (8MiB) MUST block (0 requests).
+  //    Releasing chunk 0 flushes 0..8MiB and MUST wake chunk 4 via wakeWaiters() to complete all 10MiB!
+  const unblockPath = join(dir, "unblock.bin");
+  const unblockPromise = downloadTransferToLocal(cfg, "/remote/unblock.bin", unblockPath, undefined);
+  await chunk0Ready;
+  const waitDeadline = Date.now() + 3000;
+  while ((!chunk1Done || !chunk2Done || !chunk3Done) && Date.now() < waitDeadline) {
+    await new Promise((r) => setTimeout(r, 10));
+  }
+  assert.equal(chunk1Done && chunk2Done && chunk3Done, true);
+  await new Promise((r) => setTimeout(r, 60));
+  assert.equal(chunk4HitsInPinPhase, 0, "waitForWindow MUST block chunk 4 (offset 8MiB) while offset 0 is un-flushed");
+  releaseChunk0();
+  const unblockRes = await Promise.race([
+    unblockPromise,
+    new Promise<never>((_, rej) => setTimeout(() => rej(new Error("flushContiguous wakeWaiters() deadlocked chunk 4")), 4000)),
+  ]);
+  assert.equal(chunk4HitsInPinPhase, 1, "releasing chunk 0 must wake chunk 4 via wakeWaiters()");
+  assert.equal(unblockRes.bytes, totalBytes);
+  assert.equal(Buffer.compare(await readFile(unblockPath), payload), 0);
+
+  // 1b. Falsifiable abort wakeWaiters() test (Pillar 5 Item 10):
+  //     Pin chunk 0 so worker for chunk 4 (8MiB) is actively parked in waitForWindow while chunk 2 fails.
+  //     Because downloadTransferToLocal awaits Promise.allSettled(workerPromises), deleting abort wakeWaiters()
+  //     will deadlock this call indefinitely instead of rejecting promptly!
+  phase = "pin-and-fail";
+  const pinFailPath = join(dir, "pin-fail.bin");
+  const pinFailStart = Date.now();
+  const pinFailPromise = downloadTransferToLocal(cfg, "/remote/pin-fail.bin", pinFailPath, undefined);
+  await pinFailChunk0Ready;
+  await assert.rejects(
+    () =>
+      Promise.race([
+        pinFailPromise,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("abort wakeWaiters() deadlocked parked worker!")), 2500)),
+      ]),
+    /injected pin-and-fail on chunk 2|download aborted/,
+  );
+  assert.ok(pinFailChunk1Done && pinFailChunk3Done, "chunks 1 & 3 must have completed so chunk 4 entered waitForWindow");
+  assert.equal(pinFailChunk4Hits, 0, "chunk 4 must have stayed blocked in waitForWindow and woken on abort");
+  assert.ok(Date.now() - pinFailStart < 2500, "abort wakeWaiters() must reject promptly without leaking workers");
+  releasePinFailChunk0();
+
+  // 2. Real mid-download failure leaves a genuine contiguous .node-transfer-part prefix on disk and preserves localPath
+  phase = "fail-at-4m";
+  const localPath = join(dir, "out.bin");
+  await writeFile(localPath, "old-content");
+  await assert.rejects(() => downloadTransferToLocal(cfg, "/remote/out.bin", localPath, undefined), /injected mid-download failure|download aborted/);
+  assert.equal(await readFile(localPath, "utf8"), "old-content");
+  const partialPath = `${localPath}.node-transfer-part`;
+  const partialStat = await stat(partialPath);
+  assert.ok(partialStat.size > 0 && partialStat.size <= 4 * 1024 * 1024, `expected real contiguous prefix in (0, 4MiB], got ${partialStat.size}`);
+  assert.equal(Buffer.compare(await readFile(partialPath), payload.subarray(0, partialStat.size)), 0);
+
+  // 3. Resume from real persisted contiguous prefix and complete all 10MiB cleanly
+  phase = "resume";
+  const result = await downloadTransferToLocal(cfg, "/remote/out.bin", localPath, undefined);
+  assert.equal(result.bytes, totalBytes);
+  assert.equal(result.skipped, false);
+  assert.ok(resumedOffsets.every((off) => off >= partialStat.size), `resume re-fetched already persisted prefix: ${JSON.stringify(resumedOffsets)}`);
+  const written = await readFile(localPath);
+  assert.equal(Buffer.compare(written, payload), 0);
+});

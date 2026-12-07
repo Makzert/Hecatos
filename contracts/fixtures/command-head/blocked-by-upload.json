@@ -1,0 +1,83 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "command-head",
+    "endpoint": "/command/head",
+    "httpStatus": 200,
+    "id": "command-head.blocked-by-upload",
+    "description": "流被在途 upload 命令阻塞时的 /command/head 快照：nextSeq=headSeq+1 且 blockedBy 携带 journalCommandMap 同形的完整在途记录（kind=upload、status=running）。Gateway 的 nextNodeCommandSeq 读 nextSeq/blockedBy.status 拒绝推进序号，reconcileStaleUpload 读 blockedBy.kind/status/preview/commandId/updatedAt 判定能否安全对账。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal.go",
+      "symbol": "head",
+      "commit": "da6a377"
+    },
+    "volatileNote": "streamId/headSeq/nextSeq 与 blockedBy.* 的标识/哈希/时间/preview 为占位定值；nextSeq == headSeq + 1、blockedBy 由 journalCommandMap 生成（与 command-status 记录同形）、status=running 时无 pid/exitCode/finishedAt/result 键、operationClass/effectiveClass/retry 5 键为权威契约。"
+  },
+  "request": {
+    "streamId": "pi-stream-hecatos"
+  },
+  "expectedParsedKeys": {
+    "payload.streamId": "string",
+    "payload.headSeq": "integer",
+    "payload.nextSeq": "integer",
+    "payload.blockedBy.kind": "=\"upload\"",
+    "payload.blockedBy.status": "=\"running\"",
+    "payload.blockedBy.streamId": "string",
+    "payload.blockedBy.commandSeq": "integer",
+    "payload.blockedBy.commandId": "string",
+    "payload.blockedBy.commandSessionId": "string",
+    "payload.blockedBy.operationClass": "=\"idempotent-mutation\"",
+    "payload.blockedBy.effectiveClass": "=\"idempotent-mutation\"",
+    "payload.blockedBy.retry.autoRetry": "=false",
+    "payload.blockedBy.retry.queryRecover": "=true",
+    "payload.blockedBy.retry.reconcileAllowed": "=true",
+    "payload.blockedBy.retry.reconcileOnly": "=false",
+    "payload.blockedBy.retry.note": "string",
+    "payload.blockedBy.requestHash": "string",
+    "payload.blockedBy.preview": "string",
+    "payload.blockedBy.timedOut": "=false",
+    "payload.blockedBy.createdAt": "string",
+    "payload.blockedBy.updatedAt": "string",
+    "payload.blockedBy.startedAt": "string",
+    "payload.journalEpoch": "string",
+    "payload.blockedBy.seq": "integer"
+  },
+  "assert": {
+    "goProbe": "probeCommandHeadBlocked",
+    "tsAssert": "nextNodeCommandSeq 读 nextSeq 与 blockedBy.status/commandId；reconcileStaleUpload 读 blockedBy.kind/status/preview/commandId/updatedAt"
+  },
+  "payload": {
+    "streamId": "pi-stream-hecatos",
+    "headSeq": 1,
+    "nextSeq": 2,
+    "blockedBy": {
+      "streamId": "pi-stream-hecatos",
+      "commandSeq": 1,
+      "commandId": "cmd-fixture-upload-blocked-0001",
+      "commandSessionId": "pi-session-fixture",
+      "kind": "upload",
+      "operationClass": "idempotent-mutation",
+      "effectiveClass": "idempotent-mutation",
+      "retry": {
+        "autoRetry": false,
+        "queryRecover": true,
+        "reconcileAllowed": true,
+        "reconcileOnly": false,
+        "note": "recorded-result replay; query /command/status; in-flight recovery is operation-specific, never automatic re-execution"
+      },
+      "requestHash": "ee55ff6600112233445566778899aabbccddeeff00112233aa11bb22cc33dd4",
+      "preview": "/data/hand/incoming/fixture-blocked-upload.tmp",
+      "status": "running",
+      "timedOut": false,
+      "createdAt": "2026-08-27T00:00:00Z",
+      "updatedAt": "2026-08-27T00:00:00Z",
+      "startedAt": "2026-08-27T00:00:00Z",
+      "seq": 1
+    },
+    "journalEpoch": "journal-epoch-fixture"
+  }
+}

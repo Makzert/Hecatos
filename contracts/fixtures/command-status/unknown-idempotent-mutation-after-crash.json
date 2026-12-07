@@ -1,0 +1,77 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "command-status",
+    "endpoint": "/command/status",
+    "httpStatus": 200,
+    "id": "command-status.unknown-idempotent-mutation-after-crash",
+    "description": "幂等变更（write）命令在 Hand 重启后 status=unknown 的 /command/status 记录：effectiveClass 升级为 unknown-after-crash，retry 策略转为 reconcile-only。禁止把该状态臆断为成功。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal.go",
+      "symbol": "journalCommandMap",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "标识字段与时间戳为占位定值；status=unknown 时 journalCommandMap 不产生 pid/exitCode/finishedAt/result 键（本 fixture 如实缺省）；error 文本来自 recoverInterrupted 的固定注入。"
+  },
+  "request": {
+    "commandId": "cmd-fixture-write-unknown-0001"
+  },
+  "expectedParsedKeys": {
+    "payload.status": "=\"unknown\"",
+    "payload.kind": "=\"write\"",
+    "payload.operationClass": "=\"idempotent-mutation\"",
+    "payload.effectiveClass": "=\"unknown-after-crash\"",
+    "payload.retry.autoRetry": "=false",
+    "payload.retry.queryRecover": "=true",
+    "payload.retry.reconcileAllowed": "=true",
+    "payload.retry.reconcileOnly": "=true",
+    "payload.retry.note": "=\"status unknown after crash; reconcile with the observed expected status before retrying\"",
+    "payload.error": "=\"Hand restarted before command completion\"",
+    "payload.timedOut": "=false",
+    "payload.commandId": "string",
+    "payload.commandSessionId": "string",
+    "payload.streamId": "string",
+    "payload.commandSeq": "integer",
+    "payload.requestHash": "string",
+    "payload.preview": "string",
+    "payload.createdAt": "string",
+    "payload.updatedAt": "string",
+    "payload.startedAt": "string",
+    "payload.seq": "integer",
+    "payload.journalEpoch": "string"
+  },
+  "assert": {
+    "goProbe": "probeCommandStatusRecord",
+    "tsAssert": "command-status 记录 interface 形状：unknown 记录无 exitCode/result 键，retry 为 reconcile-only，effectiveClass=unknown-after-crash"
+  },
+  "payload": {
+    "streamId": "pi-stream-hecatos",
+    "commandSeq": 3,
+    "commandId": "cmd-fixture-write-unknown-0001",
+    "commandSessionId": "pi-session-fixture",
+    "kind": "write",
+    "operationClass": "idempotent-mutation",
+    "effectiveClass": "unknown-after-crash",
+    "retry": {
+      "autoRetry": false,
+      "queryRecover": true,
+      "reconcileAllowed": true,
+      "reconcileOnly": true,
+      "note": "status unknown after crash; reconcile with the observed expected status before retrying"
+    },
+    "requestHash": "cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233aa11bb22",
+    "preview": "/data/hand/out/fixture-unknown.txt",
+    "status": "unknown",
+    "timedOut": false,
+    "createdAt": "2026-08-27T00:00:00Z",
+    "updatedAt": "2026-08-27T00:00:00Z",
+    "startedAt": "2026-08-27T00:00:00Z",
+    "error": "Hand restarted before command completion",
+    "seq": 3,
+    "journalEpoch": "journal-epoch-fixture"
+  }
+}

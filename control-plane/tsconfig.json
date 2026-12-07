@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "strict": true,
+    "noEmit": true,
+    "skipLibCheck": true,
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "allowImportingTsExtensions": true,
+    "target": "ES2022",
+    "lib": ["ES2022"],
+    "types": ["node"]
+  },
+  "include": [
+    "brain/**/*.ts",
+    "cli/**/*.ts",
+    "gateway/**/*.ts",
+    "runtime/**/*.ts",
+    "subagents/**/*.ts",
+    "node-client.test.ts",
+    "node-gateway.ts",
+    "node-gateway.fixtures.test.ts",
+    "node-gateway.test.ts",
+    "hecatos-context.ts",
+    "hecatos-context.test.ts"
+  ]
+}

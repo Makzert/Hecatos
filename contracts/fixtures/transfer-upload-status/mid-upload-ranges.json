@@ -1,0 +1,58 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "transfer-upload-status",
+    "endpoint": "/transfer/upload/status",
+    "httpStatus": 200,
+    "id": "transfer-upload-status.mid-upload-ranges",
+    "description": "transfer-v2 分片上传中途的 /transfer/upload/status 快照：ranges 记录已收字节区间（乱序分片留下中间空洞），nextOffset 指向从 0 起连续已收前缀的末尾。Gateway 的 transferParts 据此只补 ranges 覆盖之外的缺失分片而非重传已收区间。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/transfer.go",
+      "symbol": "handleTransferUploadStatus",
+      "commit": "da6a377"
+    },
+    "volatileNote": "uploadId/sha256/path 为占位定值（探针用完全相同定值构造会话，故全字段可比）；receivedTotal == ranges 已收字节之和、nextOffset == ranges[0].end（从 0 起连续前缀）、ranges 按 start 升序且互不重叠是权威契约。request 为轮询请求体。"
+  },
+  "request": {
+    "uploadId": "1a2b3c4d5e6f60718a9bacbdcedfe0f2"
+  },
+  "expectedParsedKeys": {
+    "payload.uploadId": "string",
+    "payload.path": "string",
+    "payload.totalBytes": "integer",
+    "payload.sha256": "string",
+    "payload.receivedTotal": "integer",
+    "payload.nextOffset": "integer",
+    "payload.ranges": "array",
+    "payload.ranges.0.start": "=0",
+    "payload.ranges.0.end": "integer",
+    "payload.ranges.1.start": "integer",
+    "payload.ranges.1.end": "integer"
+  },
+  "assert": {
+    "goProbe": "probeTransferUploadStatusMid",
+    "tsAssert": "transferParts(totalBytes, ranges) 只补 ranges 之外的分片；nextOffset == ranges[0].end 且 ranges 升序不重叠"
+  },
+  "payload": {
+    "uploadId": "1a2b3c4d5e6f60718a9bacbdcedfe0f2",
+    "path": "/data/hand/incoming/fixture-mid-upload.bin",
+    "totalBytes": 1048576,
+    "sha256": "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff",
+    "receivedTotal": 524288,
+    "nextOffset": 262144,
+    "ranges": [
+      {
+        "start": 0,
+        "end": 262144
+      },
+      {
+        "start": 524288,
+        "end": 786432
+      }
+    ]
+  }
+}

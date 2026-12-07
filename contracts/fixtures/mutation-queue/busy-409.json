@@ -1,0 +1,55 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "mutation-queue",
+    "endpoint": "/write",
+    "httpStatus": 409,
+    "id": "mutation-queue.busy-409",
+    "description": "节点独占变更队列被后台任务持有且等待超限时返回的 409 node_mutation_busy 契约体（含 holder 与协议中立 hint）。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/mutation_queue.go",
+      "symbol": "(*mutationQueue).busyErrorLocked",
+      "commit": "1a0eff5"
+    },
+    "volatileNote": "holder.startedAt / holder.elapsedMs / waitedMs 随墙钟变化；errorCode、retryable、holder 结构字段与客户端中立 hint 为权威契约。"
+  },
+  "expectedParsedKeys": {
+    "payload.error": "string",
+    "payload.errorCode": "=\"node_mutation_busy\"",
+    "payload.retryable": "=true",
+    "payload.waitedMs": "integer",
+    "payload.queueDepth": "integer",
+    "payload.hint": "string",
+    "payload.holder": "object",
+    "payload.holder.kind": "=\"bg-start\"",
+    "payload.holder.bgId": "string",
+    "payload.holder.commandId": "string",
+    "payload.holder.preview": "string",
+    "payload.holder.startedAt": "string",
+    "payload.holder.elapsedMs": "integer"
+  },
+  "assert": {
+    "goProbe": "probeMutationQueueBusy",
+    "tsAssert": "409 node_mutation_busy 包含 retryable=true、holder.bgId 与非绑定特定工具名的 hint"
+  },
+  "payload": {
+    "error": "node mutation queue busy: held by bg-start (bgId=bg-fixture-1, elapsed 0.0s, preview=\"sleep 30\") (waited 0ms, queueDepth=0). Wait for background job bg-fixture-1 to finish, cancel/kill it, or pass concurrent: true for independent read-only commands.",
+    "errorCode": "node_mutation_busy",
+    "retryable": true,
+    "waitedMs": 0,
+    "queueDepth": 0,
+    "hint": "Wait for background job bg-fixture-1 to finish, cancel/kill it, or pass concurrent: true for independent read-only commands.",
+    "holder": {
+      "kind": "bg-start",
+      "bgId": "bg-fixture-1",
+      "commandId": "cmd-bg-fixture-1",
+      "preview": "sleep 30",
+      "startedAt": "2026-01-01T00:00:00Z",
+      "elapsedMs": 0
+    }
+  }
+}

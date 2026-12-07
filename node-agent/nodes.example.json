@@ -1,0 +1,11 @@
+{
+  "nodes": [
+    {
+      "name": "build-mac",
+      "url": "http://100.101.20.30:18789",
+      "token": "replace-me-with-a-long-random-secret",
+      "approval": false,
+      "transport": "tailscale"
+    }
+  ]
+}

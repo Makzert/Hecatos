@@ -1,0 +1,94 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "health",
+    "endpoint": "/health",
+    "httpStatus": 200,
+    "id": "health.capabilities-linux-full",
+    "description": "Linux 节点 /health 快照：完整 capability 清单（含 xattr-preserve-v1 与 command-journal-v1）。Gateway 的 require*Capabilities 门禁逐项核对该清单。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/node_lifecycle.go",
+      "symbol": "handleHealth",
+      "commit": "1a0eff5"
+    },
+    "volatileNote": "hostname/exe/uptime/addresses/journalEpoch/mutationLane/runningBgJobs 是运行态相关的占位定值；capability 清单对 linux 是权威形状：xattrsSupported()==true 且 xattrCapability()==xattr-preserve-v1；command-journal-v1 出现当且仅当 cfg.journal != nil；mode=open 对应 allowlist 为 nil。instanceId 与 binarySha256 为测试占位值，分别标识启动实例和该实例启动时的可执行文件。"
+  },
+  "expectedParsedKeys": {
+    "payload.ok": "=true",
+    "payload.mode": "=\"open\"",
+    "payload.os": "=\"linux\"",
+    "payload.arch": "string",
+    "payload.exe": "string",
+    "payload.version": "string",
+    "payload.hostname": "string",
+    "payload.uptime": "number",
+    "payload.allowlistCount": "=0",
+    "payload.capabilities": "array",
+    "payload.addresses": "array",
+    "payload.instanceId": "string",
+    "payload.binarySha256": "string",
+    "payload.journalEpoch": "string",
+    "payload.mutationLane": "object",
+    "payload.mutationLane.busy": "boolean",
+    "payload.mutationLane.queueDepth": "integer",
+    "payload.mutationLane.maxQueueDepth": "integer",
+    "payload.runningBgCount": "integer",
+    "payload.runningBgJobs": "array"
+  },
+  "assert": {
+    "goProbe": "probeHealthCapabilities",
+    "tsAssert": "镜像 requireFileMetadataCapabilities/requireTransferCapabilities 的能力串（os=linux → xattr-preserve-v1，且不得含 ads-preserve-v1）"
+  },
+  "payload": {
+    "ok": true,
+    "version": "0.4.0",
+    "capabilities": [
+      "atomic-write-v1",
+      "write-conflict-v1",
+      "read-hash-v1",
+      "acl-preserve-v1",
+      "fs-stat-hash-v1",
+      "transfer-v2",
+      "transfer-random-read-v1",
+      "transfer-random-write-v1",
+      "transfer-resume-v1",
+      "transfer-expiry-v1",
+      "media-ticket-v1",
+      "media-stream-v1",
+      "idempotency-class-v1",
+      "exec-argv-v1",
+      "job-cancel-v1",
+      "update-observation-v1",
+      "text-encoding-v1",
+      "bg-io-v1",
+      "mutation-queue-v1",
+      "fencing-token-v1",
+      "command-journal-v1",
+      "persistent-results-v1",
+      "journal-epoch-v1",
+      "xattr-preserve-v1"
+    ],
+    "hostname": "hand-host",
+    "os": "linux",
+    "arch": "amd64",
+    "exe": "/usr/local/bin/node-agent",
+    "uptime": 0,
+    "mode": "open",
+    "allowlistCount": 0,
+    "addresses": [],
+    "instanceId": "0123456789abcdef0123456789abcdef",
+    "binarySha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "journalEpoch": "0123456789abcdef0123456789abcdef",
+    "mutationLane": {
+      "busy": false,
+      "queueDepth": 0,
+      "maxQueueDepth": 32
+    },
+    "runningBgCount": 0,
+    "runningBgJobs": []
+  }
+}

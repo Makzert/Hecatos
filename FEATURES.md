@@ -1,0 +1,96 @@
+# 当前版本功能清单
+
+本文按当前源码列出已有能力、部署前提与保证边界；模块分工见 [架构说明](ARCHITECTURE.md)。
+
+| 组件 | 当前标识 |
+|---|---|
+| Node Runtime (`node-agent`) | 默认源码版本 `0.4.0`；发布脚本注入 `0.4.0-<git 短哈希>`，单一 Go 静态二进制，无外部运行时依赖 |
+| 控制平面运行时 (`control-plane`) | `@hecatos/control-plane 0.2.0`（原生 Raft-first `BrainSession`，**0 Pi SDK 补丁**，仅依赖无补丁 `@earendil-works/pi-ai 0.84.2` + `typebox`） |
+| 终端 CLI (`./run-hecatos.sh`) | 极简原生 `readline` + ANSI CLI，单机自动启动嵌入式 1 节点 Go `brain-service`，集群自动切主重连 |
+| Web 控制台 (`web/`) | `@hecatos/web 0.2.0`（Vite + React + `@assistant-ui/react`，消费 AG-UI REST/SSE） |
+| `gateway-bootstrap` | `0.1.0`（独立 Go 常驻引导守护进程） |
+| `brain-service` | Go Raft v2 分布式共识服务（静态 1/3/5 投票副本） |
+
+## 1. 默认提供的 19 个工具（17 个节点工具 + `session_wait` + `subagent`）
+
+| 工具 | 当前能力 | 使用边界 |
+|---|---|---|
+| `subagent` | 派生 1～4 个上下文隔离的子代理会话（`readonly` 只读调研/独立审查，或显式节点白名单互斥的 `act` 有界同步执行），支持模型与思考等级覆盖 | 禁止递归调用与新建常驻后台资源（`node_bg start`、`node_session start`）；`node_exec` 在子代理内采用同步自清理执行 |
+| `node_exec` | 远程命令（shell 或 `exec-argv-v1` 直通 `{ program, args }`）；默认同步等待 30 秒（MCP 默认 25 秒、上限 55 秒），随后自动转后台 watcher；24 KiB 终态内联 + 4 KiB 不可变头部预览 + `\r` 进度条折叠 + `resultRef` 分页；支持节点侧 FIFO 变更排队（`queueWaitMs`/`queuedMs`）与只读探针并发绕过（`concurrent: true`）；Windows `open` 节点自动 `pwsh-v1` 优先，其次加固 PowerShell 5.1 | 不是等待超时就重跑；带 `sessionId` 时保持同步且不支持自动转后台（MCP 下 `sessionId` 受 55 秒总预算约束：`timeout + queueWaitMs <= 55s`，省略超时默认 `50s`） |
+| `node_bg` | `start` / `read` / `write` / `status` / `kill` / `cancel` / `list`，支持结构化 `program + args`（校验 `exec-argv-v1`）、游标分页读输出、有序标准输入写入与进程树取消；`start` 复用 Windows `pwsh-v1` / PowerShell 5.1 策略并默认走非独占后台车道 | `cancel` 仅抑制尚未投递的最终回执；不能撤回已投递结果；最多 64 个并行后台任务 + 64 MiB 全局尾部内存预算 |
+| `node_session` | `start` / `state` / `close` / `list`，在 Unix 与 Windows（单层包裹 UTF-8 PowerShell，含反引号安全边界）上保存 cwd 和创建时 env；`start`/`close` 支持 `queueWaitMs`/`queuedMs` | 每条命令仍在新 shell 内执行；不保存交互式 PTY 状态，不跨节点重启持久化 |
+| `session_wait` | 等待本会话任意后台工具结果、已接受的用户 steer 或超时；等待期间不发起主 Agent 模型请求 | 必须单独占用工具批次；`timeoutMs` 为 `1–86400000` 毫秒；超时或停止等待不取消远端作业 |
+| `node_read` | 按字节范围读文件、可选整文件 SHA-256、大结果分页（`resultRef`）；合适的图片请求返回视觉附件 | 普通读有单次字节上限；图片路径走图片加载流程 |
+| `node_write` | UTF-8/base64 写入、自动创建父目录、原子替换、可选 `expectedSha256` 冲突检查、源编码转换与 `queueWaitMs`/`queuedMs` | 不是目录级事务；权限/元数据行为依赖目标平台 |
+| `node_edit` | 精确文本替换、匹配唯一性检查、写入时冲突检测与 `queueWaitMs`/`queuedMs` | 不支持模糊补丁或语义编辑 |
+| `node_list` | 列目录及条目类型/大小 | 不等于递归搜索工具 |
+| `node_fs` | `stat` / `rm` / `mv` / `cp`；递归删除/复制需显式声明 `recursive: true`；变更类支持 `queueWaitMs`/`queuedMs` | 默认无项目根目录沙箱（可通过 `--root` 开启）；拒绝删除 `/` |
+| `node_upload` | 本地文件上传到节点（transfer-v2 分块、最终 SHA-256 校验，目标一致时跳过）；提交阶段默认 `queueWaitMs: 25000` 并透出 `queuedMs` | 单文件上限 256 MiB；分布式集群模式默认禁用（需使用 `node_transfer`），单机本地模式开启 |
+| `node_download` | 节点文件下载到本地（transfer-v2 分块、最终校验、临时文件提交） | 单文件上限 256 MiB；分布式集群模式默认禁用，单机本地模式开启 |
+| `node_transfer` | 节点间文件/目录复制，逐文件比对跳过未变化文件；目标提交阶段默认 `queueWaitMs: 25000` 并透出 `queuedMs` | 数据经控制平面内存分块转发；不承诺完整目录元数据、符号链接或空目录镜像 |
+| `node_image` | 输出给用户界面使用的图片预览信息 | 通过 `GET /sessions/:id/media` 会话围栏代理在 Web UI 内联展示；不进模型上下文 |
+| `node_image_model` | 下载远程图片，作为模型视觉附件返回 | 图片上限 16 MiB；取决于所用模型的视觉能力 |
+| `node_video` | 输出视频播放信息，支持节点签名媒体地址与会话围栏代理回退 | Web UI 默认折叠/点击加载播放；不向模型发送视频内容 |
+| `node_video_model` | 返回视频路径、大小、MIME 等元数据 | **仅元数据，不是视频视觉输入** |
+| `node_status` | 支持 `node_status({ node })` 单节点低延迟定向查询或全量并发探测，展示健康状态、版本、平台、执行模式、完整 `capabilities` 与 `mutationLane` 队列/在途后台状态；支持未确认操作的 `operationRef` 恢复观察与 BG watcher `tracking` 启停 | `operationRef` 仅在待核实恢复期有效；子代理配置 `allowedNodes` 时禁止无参数全量探测 |
+| `node_update` | 经 transfer-v2 上传可信本地构建产物、SHA-256 校验、自替换与重启核实；支持 `queueWaitMs`/`queuedMs` 并在 409/429 队列拒绝时快返 `updateStatus: "not_attempted"` | 需要匹配目标平台的预构建二进制；集群模式默认禁用 |
+
+## 2. 控制平面 HTTP / AG-UI 接口（`BrainHostServer`）
+
+| 端点 | 能力 |
+|---|---|
+| `GET /health` | 集群/副本身份、executable 状态、Leader 与 peer 地址 |
+| `GET /events` | 全局领导权与 Host 状态 SSE 事件流（受全局 SSE 订阅上限保护） |
+| `GET /sessions` / `POST /sessions` / `DELETE /sessions/:id` | 列举（隐藏 `runtime:*` 与 `mcp:*` 内部会话）、创建（拒绝首尾空白与控制字符）与安全删除空闲用户会话 |
+| `GET /sessions/:id` / `/state` | 权威恢复视图与实时运行态 |
+| `GET /sessions/:id/events` | 会话级 AG-UI SSE 流（`STATE_SNAPSHOT` + 实时文本/思考/工具增量 + Raft 提交事件，订阅先于快照切面；受单会话与全局 SSE 上限保护） |
+| `POST /sessions/:id/input` / `/abort` / `/resume` / `/config` / `/clear-queue` / `/result` | 用户输入受理、中断、恢复、切模型/思考等级、清队列与分页结果读取 |
+| `GET /sessions/:id/media` | 仅放行本会话已确认的媒体路径，代为换取节点短期票证并支持 Range 流式转发 |
+| `GET /models` | 当前可用模型与支持思考等级目录 |
+| `GET /nodes` | 已配置节点清单（永不返回 token），支持 `?probe=1` 并发健康探测 |
+| `GET /onboard/status` / `POST /onboard/{start,stop,invite,revoke}` | 节点邀请码引导管理（受管模式经 Raft 复制，上限 64 条活跃邀请码） |
+| `POST /mcp` / `GET /mcp/status` / `POST /mcp/toggle` / `GET /mcp/unresolved` / `POST /mcp/reconcile` | Streamable HTTP MCP 网关、热开关与状态查询、以及集群未决 MCP 操作查询/人工对账（严格 55s 等待契约、`node_wait` 工具、批量上限 32、128 活跃会话与工具并发上限返回 `429`；受管 `BrainHostServer` 变更类调用经 `runtime:mcp-exec:<node>` / `runtime:mcp-ctrl:<node>` 接入 Raft 命令槽围栏并解耦 `node_exec` 启动与轮询） |
+
+## 3. 节点 HTTP 能力（`node-agent`）
+
+| 类别 | 端点 |
+|---|---|
+| 健康/运维 | `/health`、`/update`、`/uninstall`（支持 `dryRun`） |
+| 命令/进程 | `/exec`、`/job/status`、`/job/cancel` |
+| shell 会话 | `/session/create`、`/session/exec`、`/session/state`、`/session/close`、`/session/list` |
+| 后台任务与 I/O | `/bg/start`、`/bg/status`、`/bg/read`、`/bg/write`、`/bg/kill`、`/bg/list` |
+| 文件 | `/read`、`/write`、`/edit`、`/list`、`/fs/stat`、`/fs/rm`、`/fs/mv`、`/fs/cp` |
+| 命令日志 | `/command/head`、`/command/status`、`/command/list`、`/command/reconcile` |
+| 持久结果 | `/result/status`、`/result/read` |
+| transfer-v2 上传 | `/transfer/upload/start`、`/transfer/upload/part`、`/transfer/upload/status`、`/transfer/upload/commit`、`/transfer/upload/abort` |
+| transfer-v2 下载 | `/transfer/download/start`、`/transfer/download/chunk`、`/transfer/download/close` |
+| 媒体 | `/media/ticket`（签发 5 分钟短期票证）；`/media`（凭票证支持 GET/HEAD/Range） |
+
+除 `/media` 票证访问外，所有端点均要求 `Authorization: Bearer <token>`。具体字段见 [`node-agent/README.md`](node-agent/README.md)。
+
+## 4. 可靠性机制
+
+- **SQLite 命令日志**：记录 `commandId`、请求哈希、连续序号、状态与受限结果；按操作类型区分 `read-only` / `idempotent-mutation` / `at-most-once` / `unknown-after-crash`。重启后的未完成命令标为 `unknown`，拒绝伪造成功。
+- **节点 FIFO 变更队列与传输重试分类**：`node-agent` 提供 `mutation-queue-v1` 节点级独占变更 FIFO 队列（默认等 5s、最高 25s，超时返回 `409 node_mutation_busy`，支持 `concurrent: true` 绕过独占车道，优雅停机/`/update`/`/uninstall` 排空队列拒绝新任务）；网关 `command-lanes` 具备 `express` 4:1 公平调度、独立配额、上传起手早释放（`ticket.admitted()`）与受管 `409` 槽位结算屏障；`node-client` 精确区分 `connect_failed` / `tls_error` / `connection_reset` / `request_timeout` / `caller_aborted`，仅在纯只读路径上对可重试错误执行预算内退避重试。
+- **单实例锁与并发保护**：启动时持有 `instance.lock` 防止双开争抢 SQLite；重型执行路由（`/exec`、`/session/exec`）通过 32 槽位并发信号量限流，保证 `/health` 与 `/job/cancel` 始终可响应。
+- **整树进程管理**：Unix 使用进程组（`setsid` + `-pid`），Windows 使用 `CREATE_SUSPENDED` + Job Object；取消、超时与退出均终止整棵进程树。
+- **原子文件与元数据保留**：同目录临时文件 + fsync + 原子替换、路径级写锁、`expectedSha256` 乐观并发冲突检查；保留 POSIX/macOS/NTFS ACL、Unix xattr 与 Windows NTFS ADS。
+- **持久结果分页**：所有命令输出流式落盘至 SQLite `result_objects`/`result_chunks`，网关强制 32 KiB 模型上下文预算，超出部分以 `resultRef` 按需分页读取，默认 1 GiB 容量自动按完成顺序回收。
+- **BG watcher 与独立事件信箱**：纯内存轮询表，崩溃/切主后由 `watchers.restoreConfirmed()` 从 Raft stage 确定性重建；终态经 `postEvent` 按会话隔离投递；详见 [会话事件设计](docs/SESSION_EVENTS.md)。
+- **单机与分布式统一 Go Raft-first 引擎**：单机（`--local` 嵌入式 1 节点）与多副本集群共享唯一的 Go `brain-service` Raft v2 权威状态机，具备 $O(1)$ `preconditionIndex` 与命令槽索引、免长锁 CoW 流式快照、有界 FSM 归档（`compact_history`）、Leader 单调授时 Host 逻辑租约自愈（消除同任期 409 死锁）、Raft 节点注册表与 Raft/HTTP TLS/mTLS。
+- **跨语言契约守卫**：Go producer 与 TS consumer 共用 `contracts/fixtures/`，任一侧破坏协议字段即在测试中失败。
+
+## 5. 部署前提与主要上限
+
+- 控制平面仅依赖 Node 22+ 与无补丁 `@earendil-works/pi-ai`；CLI 通过根目录 `./run-hecatos.sh` 启动，Web 通过 `web/` 启动。
+- 成员节点只需对应平台的单个 `node-agent` Go 静态二进制（Linux/macOS/Windows × amd64/arm64），**零 Node.js 或其他外部运行时依赖**。
+- 节点默认端口 `18789`（默认绑定 `127.0.0.1`），`BrainHostServer` 默认端口 `9080`，`gateway-bootstrap` 默认端口 `8888`。
+- `/exec`、`/session/exec` 默认超时 120 秒、上限 600 秒；普通请求体与 `/read` 单次上限 1 MiB；stdout/stderr 内存环形缓冲全局上限 64 MiB，终态返回 24 KiB 内联 + 4 KiB 不可变头部预览（`\r` 折叠）并自动附带 `resultRef` 分页指引（完整输出持久保存在 Result Store）。
+- transfer-v2 单文件上限 256 MiB，最大区间碎片 `transferMaxRanges = 8192` + 增量元数据预算，会话空闲超时 30 分钟；媒体票证有效期 5 分钟。
+
+## 6. 安全边界与已知限制
+
+- **可信设备网格，不是多租户沙箱**：默认不限制项目根目录（可通过 `--root` 限制文件访问）；token 为高权限凭据。
+- 未配置 `--allowlist` 时为 open 模式；`--allowlist` 模式下对调用方传入的环境变量默认 **fail-closed 全部拒绝**（仅放行 `--allow-env` 显式列出的合规键名），shell 白名单为前缀匹配、argv 白名单为程序路径精确匹配，均不等价于强沙箱。
+- `node-agent` 支持通过 `--tls-cert` / `--tls-key`（或环境变量 `NODE_AGENT_TLS_CERT` / `NODE_AGENT_TLS_KEY`）直接提供 HTTPS；`brain-service` 支持 Raft/HTTP TLS/mTLS（非回环 Raft 地址默认 fail-closed）；局域网明文 HTTP 需显式启用 `legacy-http`。
+- 普通 shell 会话没有交互式 PTY。

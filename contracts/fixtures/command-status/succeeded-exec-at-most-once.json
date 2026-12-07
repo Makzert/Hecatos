@@ -1,0 +1,93 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "command-status",
+    "endpoint": "/command/status",
+    "httpStatus": 200,
+    "id": "command-status.succeeded-exec-at-most-once",
+    "description": "at-most-once（exec）命令成功终态的 /command/status 记录：retry 策略要求 reconcile-only，结果以 JSON 字符串形式存放在 result。Gateway 的丢响应恢复与 transfer commit 重查路径按此形状判读。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal.go",
+      "symbol": "journalCommandMap",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "commandId/streamId/requestHash/preview/时间戳均为占位定值；retry.note 等 5 键、operationClass/effectiveClass/status 的取值是权威契约（来自 operationRetryPolicy）。result 为 JSON 字符串（ResultJSON 原样透传）。生产者 markRunning 恒传 nil，故本记录无 pid 键。"
+  },
+  "request": {
+    "commandId": "cmd-fixture-exec-0001"
+  },
+  "expectedParsedKeys": {
+    "payload.status": "=\"succeeded\"",
+    "payload.kind": "=\"exec\"",
+    "payload.operationClass": "=\"at-most-once\"",
+    "payload.effectiveClass": "=\"at-most-once\"",
+    "payload.retry.autoRetry": "=false",
+    "payload.retry.queryRecover": "=true",
+    "payload.retry.reconcileAllowed": "=true",
+    "payload.retry.reconcileOnly": "=true",
+    "payload.retry.note": "=\"at-most-once; never assume succeeded; reconcile with expectedStatus and reason\"",
+    "payload.exitCode": "=0",
+    "payload.timedOut": "=false",
+    "payload.commandId": "string",
+    "payload.commandSessionId": "string",
+    "payload.streamId": "string",
+    "payload.commandSeq": "integer",
+    "payload.requestHash": "string",
+    "payload.preview": "string",
+    "payload.result": "string",
+    "payload.createdAt": "string",
+    "payload.updatedAt": "string",
+    "payload.startedAt": "string",
+    "payload.finishedAt": "string",
+    "payload.seq": "integer",
+    "payload.journalEpoch": "string",
+    "payload.resultMode": "string",
+    "payload.resultRef.id": "string",
+    "payload.resultBytes": "integer",
+    "payload.resultState": "string",
+    "payload.captureComplete": "boolean"
+  },
+  "assert": {
+    "goProbe": "probeCommandStatusRecord",
+    "tsAssert": "command-status 记录 interface 形状：retry 恰含 5 键且类型固定，result 字符串可被 Gateway JSON.parse"
+  },
+  "payload": {
+    "streamId": "pi-stream-hecatos",
+    "commandSeq": 7,
+    "commandId": "cmd-fixture-exec-0001",
+    "commandSessionId": "pi-session-fixture",
+    "kind": "exec",
+    "operationClass": "at-most-once",
+    "effectiveClass": "at-most-once",
+    "retry": {
+      "autoRetry": false,
+      "queryRecover": true,
+      "reconcileAllowed": true,
+      "reconcileOnly": true,
+      "note": "at-most-once; never assume succeeded; reconcile with expectedStatus and reason"
+    },
+    "requestHash": "dd44ee55ff6600112233445566778899aabbccddeeff00112233aa11bb22cc33",
+    "preview": "argv:echo (1 args)",
+    "status": "succeeded",
+    "timedOut": false,
+    "createdAt": "2026-08-27T00:00:00Z",
+    "updatedAt": "2026-08-27T00:00:00Z",
+    "exitCode": 0,
+    "startedAt": "2026-08-27T00:00:00Z",
+    "finishedAt": "2026-08-27T00:00:00Z",
+    "result": "{\"stdout\":\"fixture-output\\n\",\"exitCode\":0,\"resultMode\":\"inline\",\"resultRef\":{\"id\":\"result-fixture-exec-0001\"},\"resultBytes\":42,\"resultState\":\"ready\",\"captureComplete\":true,\"status\":\"succeeded\"}",
+    "seq": 7,
+    "journalEpoch": "journal-epoch-fixture",
+    "resultMode": "inline",
+    "resultRef": {
+      "id": "result-fixture-exec-0001"
+    },
+    "resultBytes": 42,
+    "resultState": "ready",
+    "captureComplete": true
+  }
+}

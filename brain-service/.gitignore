@@ -1,0 +1,3 @@
+/brain-service
+*.test
+coverage.out

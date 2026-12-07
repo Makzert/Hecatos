@@ -1,0 +1,128 @@
+{
+  "version": 1,
+  "assetSignatures": [
+    {
+      "name": "darwin_arm64_update_sig",
+      "token": "test-node-token-123",
+      "node": "build-mac",
+      "binary": "node-agent-darwin-arm64",
+      "exp": "1893456000",
+      "expectedHex": "9af362ead02439fb3fd8962f55bb6297fa0ef8911592ee146673ecc8fdb01993"
+    },
+    {
+      "name": "windows_amd64_update_sig",
+      "token": "win-secret-xyz",
+      "node": "win-box",
+      "binary": "node-agent-windows-amd64.exe",
+      "exp": "1893456120",
+      "expectedHex": "a0abb0c415895b19751d943bda86ffd35efd8146e41839f4df57e9d2adab09d0"
+    }
+  ],
+  "serverHosts": [
+    { "name": "ipv4_with_port", "host": "192.168.1.10:9200", "allow": true },
+    { "name": "dns_without_port", "host": "hecatos.tail123.ts.net", "allow": true },
+    { "name": "uppercase_dns_port", "host": "UPPERCASE.EXAMPLE:8888", "allow": true },
+    { "name": "ipv6_loopback_port", "host": "[::1]:8888", "allow": true },
+    { "name": "ipv6_doc_port", "host": "[2001:db8::1]:9200", "allow": true },
+    { "name": "ipv6_mapped_v4_port", "host": "[::ffff:192.0.2.1]:8888", "allow": true },
+    { "name": "empty_host", "host": "", "allow": false },
+    { "name": "port_zero", "host": "192.168.1.10:0", "allow": false },
+    { "name": "port_leading_zero", "host": "192.168.1.10:08080", "allow": false },
+    { "name": "port_out_of_range", "host": "192.168.1.10:65536", "allow": false },
+    { "name": "malformed_ipv6_triple_colon", "host": "[:::]:8888", "allow": false },
+    { "name": "ipv4_inside_brackets", "host": "[127.0.0.1]:8888", "allow": false },
+    { "name": "shell_injection_semicolon", "host": "192.168.1.10:9200;id", "allow": false },
+    { "name": "path_traversal_slash", "host": "192.168.1.10:9200/evil", "allow": false },
+    { "name": "userinfo_at", "host": "user@192.168.1.10:9200", "allow": false }
+  ],
+  "binaryNames": [
+    { "name": "node-agent-linux-amd64", "allow": true },
+    { "name": "node-agent-linux-arm64", "allow": true },
+    { "name": "node-agent-darwin-amd64", "allow": true },
+    { "name": "node-agent-darwin-arm64", "allow": true },
+    { "name": "node-agent-windows-amd64.exe", "allow": true },
+    { "name": "node-agent-windows-arm64.exe", "allow": true },
+    { "name": "node-agent-freebsd-amd64", "allow": false },
+    { "name": "../node-agent-linux-amd64", "allow": false },
+    { "name": "node-agent-linux-amd64.ps1", "allow": false },
+    { "name": "install.sh", "allow": false }
+  ],
+  "scriptPlaceholders": [
+    "{{SERVER}}",
+    "{{INVITE}}",
+    "{{SCHEME}}",
+    "{{TLS_PIN}}",
+    "{{CERT_SHA256}}",
+    "{{SHA256_LINUX_AMD64}}",
+    "{{SHA256_LINUX_ARM64}}",
+    "{{SHA256_DARWIN_AMD64}}",
+    "{{SHA256_DARWIN_ARM64}}",
+    "{{SHA256_WINDOWS_AMD64}}",
+    "{{SHA256_WINDOWS_ARM64}}"
+  ],
+  "httpRoutes": [
+    {
+      "name": "retired_anonymous_shell_installer",
+      "method": "GET",
+      "path": "/install",
+      "expectedStatus": 410,
+      "bodyContains": "/i/"
+    },
+    {
+      "name": "retired_anonymous_powershell_installer",
+      "method": "GET",
+      "path": "/install.ps1",
+      "expectedStatus": 410,
+      "bodyContains": "/i/"
+    },
+    {
+      "name": "valid_invite_shell_script",
+      "method": "GET",
+      "path": "/i/CLAM-VALID1",
+      "hostHeader": "192.168.50.10:9200",
+      "expectedStatus": 200,
+      "bodyContains": "SRV=192.168.50.10:9200 INV=CLAM-VALID1 SCH=http"
+    },
+    {
+      "name": "valid_invite_powershell_script",
+      "method": "GET",
+      "path": "/i/CLAM-VALID1.ps1",
+      "hostHeader": "[2001:db8::10]:9200",
+      "expectedStatus": 200,
+      "bodyContains": "PS_SRV=[2001:db8::10]:9200 INV=CLAM-VALID1"
+    },
+    {
+      "name": "expired_invite_rejected",
+      "method": "GET",
+      "path": "/i/CLAM-EXPIRED",
+      "expectedStatus": 403
+    },
+    {
+      "name": "invalid_host_header_rejected",
+      "method": "GET",
+      "path": "/i/CLAM-VALID1",
+      "hostHeader": "[:::]:9200",
+      "expectedStatus": 400
+    },
+    {
+      "name": "binary_anonymous_rejected",
+      "method": "GET",
+      "path": "/binary/node-agent-linux-amd64",
+      "expectedStatus": 403
+    },
+    {
+      "name": "binary_with_valid_invite_header",
+      "method": "GET",
+      "path": "/binary/node-agent-linux-amd64",
+      "inviteHeader": "CLAM-VALID1",
+      "expectedStatus": 200
+    },
+    {
+      "name": "unknown_binary_with_valid_invite_header",
+      "method": "GET",
+      "path": "/binary/node-agent-freebsd-amd64",
+      "inviteHeader": "CLAM-VALID1",
+      "expectedStatus": 404
+    }
+  ]
+}

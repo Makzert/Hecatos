@@ -1,0 +1,28 @@
+{
+  "name": "@hecatos/control-plane",
+  "version": "0.2.0",
+  "private": true,
+  "type": "module",
+  "description": "Hecatos native Raft-first Brain runtime, Node gateway, and subagent orchestration",
+  "keywords": ["hecatos", "raft", "agent"],
+  "scripts": {
+    "typecheck": "tsc --noEmit --strict -p tsconfig.json",
+    "test": "tsx --test node-client.test.ts node-gateway.test.ts node-gateway.fixtures.test.ts hecatos-context.test.ts runtime/*.test.ts subagents/*.test.ts brain/*.test.ts cli/*.test.ts gateway/*.test.ts gateway/watchers/*.test.ts",
+    "hecatos": "tsx cli/hecatos-cli.ts",
+    "gateway": "tsx brain/host.ts --gateway-only",
+    "brain:host": "tsx brain/host.ts",
+    "brain:host:local": "tsx brain/host.ts --local",
+    "brain:client": "tsx brain/client.ts",
+    "test:brain:integration": "tsx --test brain/*.integration.ts",
+    "test:gateway:integration": "tsx --test gateway/*.integration.ts"
+  },
+  "dependencies": {
+    "@earendil-works/pi-ai": "0.84.2",
+    "typebox": "^1.3.14"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.0",
+    "typescript": "^5.9.2",
+    "tsx": "^4.19.2"
+  }
+}

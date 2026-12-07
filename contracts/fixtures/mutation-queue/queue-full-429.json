@@ -1,0 +1,53 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "mutation-queue",
+    "endpoint": "/write",
+    "httpStatus": 429,
+    "id": "mutation-queue.queue-full-429",
+    "description": "节点变更队列达到最大等待深度时返回的 429 node_mutation_queue_full 契约体。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/mutation_queue.go",
+      "symbol": "(*mutationQueue).busyErrorLocked",
+      "commit": "1a0eff5"
+    },
+    "volatileNote": "holder.startedAt / holder.elapsedMs 与 queueDepth 数值取决于当前运行态；errorCode=node_mutation_queue_full、retryable=true、holder 与 hint 结构为权威契约。"
+  },
+  "expectedParsedKeys": {
+    "payload.error": "string",
+    "payload.errorCode": "=\"node_mutation_queue_full\"",
+    "payload.retryable": "=true",
+    "payload.waitedMs": "=0",
+    "payload.queueDepth": "integer",
+    "payload.hint": "string",
+    "payload.holder": "object",
+    "payload.holder.kind": "=\"exec\"",
+    "payload.holder.commandId": "string",
+    "payload.holder.preview": "string",
+    "payload.holder.startedAt": "string",
+    "payload.holder.elapsedMs": "integer"
+  },
+  "assert": {
+    "goProbe": "probeMutationQueueFull",
+    "tsAssert": "429 node_mutation_queue_full 包含 retryable=true、queueDepth 与 holder"
+  },
+  "payload": {
+    "error": "node mutation queue full (1/1 waiting): held by exec (elapsed 0.0s, preview=\"make test\"). Wait for the active mutation to finish and retry, or pass concurrent: true for independent read-only commands.",
+    "errorCode": "node_mutation_queue_full",
+    "retryable": true,
+    "waitedMs": 0,
+    "queueDepth": 1,
+    "hint": "Wait for the active mutation to finish and retry, or pass concurrent: true for independent read-only commands.",
+    "holder": {
+      "kind": "exec",
+      "commandId": "cmd-exec-fixture-1",
+      "preview": "make test",
+      "startedAt": "2026-01-01T00:00:00Z",
+      "elapsedMs": 0
+    }
+  }
+}

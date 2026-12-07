@@ -1,0 +1,26 @@
+# Brain 阶段提交与原生受管执行协议（v2）
+
+网络分区、接替执行及静态集群边界的完整约束见 [Brain Raft 协议](../../docs/BRAIN_RAFT_PROTOCOL.md)。共识/Host HTTP 协议为 v2，阶段 schemaVersion 和会话配置版本仍按各自契约处理。控制平面采用**原生 Raft-first `BrainSession`（`brain-session.ts`）** 与**无补丁 `@earendil-works/pi-ai`**（`llm-provider.ts`），不再依赖任何 Pi SDK 补丁。
+
+升级时遵循**先升级全部 `brain-service` Go 副本与 Follower Host、最后升级并切换 Leader Host** 的滚动顺序，确保新能力（如 `mcp-ctrl-compaction-v1`）在全集群就绪后再启用，不混跑不兼容的 FSM 语义。范围限定为持久数据完整的网络分区；不另设 session owner，也不引入 DR 强制恢复。
+
+`StageStore.commit(stage, expectedHead, ownerToken)` 是唯一接受阶段的入口；`ownerToken` 沿用兼容字段名，含义是当前 Host activation 的执行凭据，不是 session owner。阶段自带规范化内容的 `contentHash`：Go/TS 统一采用 **UTF-8 字节序规范 JSON**（与 Go 1.26.5 `encoding/json` 启用 `SetEscapeHTML(false)` 逐字节一致——对象键按 UTF-8 字节序排序、字符串输出 `\b`/`\f`/`\n`/`\r`/`\t`/`\"`/`\\`/`\u0000`–`\u001f`/`\u2028`/`\u2029` 且不转义 `<`/`>`/`&`、孤立 UTF-16 代理对经 `toWellFormed()` 归一化为字面 `U+FFFD` 且同键后写覆盖、对象中的可选 `undefined` 字段按缺失字段处理），继续严格拒绝 `NaN`、无穷大、`-0`、`Date` 等非规范值（相较旧版 ECMAScript 属性序编码，含数字形式对象键或孤立代理对的遗留 stage 哈希会发生变化）。`stageId` 在同一逻辑阶段重试时保持不变。同 ID、同内容返回原回执，内容变化、过期执行资格、错误分支 head 均拒绝。带 `historyDelta` 的阶段在同一次提交中更新 history 视图。`get(stageId, ownerToken)` 用于核实丢失回执，查询也必须拒绝过期执行资格；HTTP 契约通过 `x-stage-owner-token` 传递该令牌。`readHistory(sessionId, branchId)` 和 `readStages(...)` 提供已提交的恢复材料。
+
+原生 `BrainSession` 在每次模型请求前先提交 `generation_context` 并做异步鉴权后的 activation 二次围栏，屏障覆盖最终用户消息、assistant 消息、归一化 toolResult、工具调用前的已验证参数、排队输入与后台事件投递。Watcher 为纯进程内内存轮询表（无独立磁盘持久化文件），重启或切主后由 `watchers.restoreConfirmed` 直接从已确认 Raft `node_request`/`tool_result` 阶段重建，通知使用由 Node 事件身份推导的固定阶段 ID。Gateway 通过正向白名单 `JOURNALED_MUTATION_PATHS`（16 个真实变更端点）决定哪些请求走双边两阶段 `node_request` 确认与变更围栏；分片上传（`/transfer/upload/part`、`/transfer/upload/abort`）、下载（`/transfer/download/*`）、媒体票据（`/media/ticket`）以及只读观测端点（`/bg/read` 等 `READONLY_OBSERVATION_PATHS` 成员）不写入 Raft。目录传输仍按确认计划提交每个文件的源、目标及子 ID。任何未确认的阶段阻断当前分支，`retryUnresolved(stageId)` 只核实或重试原阶段。
+
+队列由四种事务维护。`queued_input` 在入队时提交最终消息，`stageId` 即队列项 ID；`queue_take` 按队首 ID 提交，并在同一事务中移除队列项、把回执中的完整消息加入 history；`queue_clear` 按提交顺序清除仍待处理的用户输入，不影响 watcher 自定义事件，回执返回实际撤回的文本；`queue_mode` 提交 `steer` 或 `followUp` 的消费模式。`StageStore.readQueue()` 返回当前队列、模式和分支 head；HTTP 服务的路径是 `GET /v1/sessions/{sessionId}/branches/{branchId}/queue`。`queue_take(followUp)` 在提交端原子检查 steer 为空，防止两次轮询之间插入的 steer 被越过。取队列回执未知时，`resumePendingQueueTake()` 确认原 stage ID 后继续运行已接受消息。
+
+后台工具事件使用独立 `events` lane。`postEvent` 的 Promise 只确认可靠接收，不等待模型运行；`queue_take(events)` 与其他消费事务一样，将精确消息和队列删除原子提交，按条数／字节预算限制批次。详见 [`SESSION_EVENTS.md`](../../docs/SESSION_EVENTS.md)。
+
+全项目生产环境只有 `brain-service/` 这一份权威 Go Raft 持久化 FSM（旧 TS `LocalStageStore` 已移除）。TS 侧存储适配分为：
+- `HttpStageStore`（`http-stage-store.ts`）：生产唯一存储客户端，连接 `brain-service/` Go Raft v2 服务（既服务静态多节点集群，也服务 `--local` 单机模式）；
+- 嵌入式单节点拉起器（`embedded-brain.ts`）：在 `--local` 单机模式下拉起嵌入式 1 节点 Go `brain-service`（固定身份 `hecatos-local`/`local-1`、`startupMode: "bootstrap"`、`allowSingleNode: true`、`:0` 临时 HTTP/Raft 端口、随机 ephemeral token），等待 `leader && ready` 后返回 `HttpStageStore`；关停时先 `host.stop()` 退休 Host activation 再关闭嵌入式进程；
+- `MemoryStageStore`（`stage-store.ts`）与 `MemoryBrainStageStore`（`memory-brain-store.ts`）：仅限单元测试使用的纯内存替身，生产代码严禁导入。
+
+`host.ts`（配合按职责拆分的 `host-cli.ts`、`host-nodes.ts`、`host-credentials.ts`、`host-subagents.ts`、`host-lifecycle.ts`）为每个副本提供本机 Brain 宿主，确认领导期、绑定进程专属 activation（支持 `host-lease-v1` 任期单调租约续期与崩溃自愈）、挂载 Raft 复制节点注册表（`nodes-registry-v1`，按 `expectedNodesVersion` 原子 CAS 更新并在失主/停机时按归属安全停止 onboarding）、挂载客户端 AES-256-GCM 加密凭据存储（`credentials-registry-v1`，经 `HECATOS_CREDENTIALS_KEY` / `HECATOS_CREDENTIALS_KEY_FILE` 加密落盘，仅活跃 Leader 经多数派屏障与按 `providerId` CAS 刷新 OAuth，单条损坏密文在列举时容错跳过；单机文件锁统一复用 `os-lock.ts`）、按需冷热分层加载与在途操作钉住（`activeSessionOps`）保护的安全 LRU 卸载、定期压缩已退休子代理与空闲 MCP 会话并按 `maxUserSessions`（默认 200）自动清理最久空闲主会话，以及单会话超长自动提交 `compaction_checkpoint` 摘要截断并物理删除旧阶段（无冷归档，SSE 实时下发 `STATE_SNAPSHOT`）。`host-server.ts` + `ag-ui.ts` 支持可选原生 HTTPS（`--tls-cert`/`--tls-key`），对外暴露 REST（含 `DELETE /sessions/:id`；内部 `runtime:*` / `mcp:*` 命名空间在 `/sessions/:id*` 统一返回 `404` 屏蔽）、AG-UI SSE（`GET /sessions/:id/events`）、`/nodes`、`/onboard/*`、会话围栏 `/sessions/:id/media` 以及经 `mcp-fencing.ts` 接入 Raft 命令槽围栏的 `/mcp` 与运维显式对账端点（`GET /mcp/unresolved`、`POST /mcp/reconcile`）。MCP 围栏将 `node_exec` 的 `/bg/start` 受围栏启动与只读 `/bg/status` 等待轮询彻底解耦（启动并提交 `tool_result` 后即释放 `withMcpNodeLock`，并在入口记录 `mcpEnteredAt` 严格遵守 55 秒墙钟契约，同时透传 `AbortSignal` 支持等锁即取消）；控制类调用（`node_bg(kill|cancel|write)`）仅在集群广播 `mcp-ctrl-compaction-v1` 能力时分流至 `runtime:mcp-ctrl:<node>`，否则回退 `runtime:mcp-exec:<node>` 以保障滚动升级零泄露。所有出站 HTTPS 通道统一经 `tls-fetch.ts`（`createHecatosFetch`）信任私有 CA（`HECATOS_BRAIN_CA_FILE`）并按作用域支持 HTTP mTLS（`HECATOS_BRAIN_CLIENT_CERT`/`HECATOS_BRAIN_CLIENT_KEY`）。
+
+使用 `npm run brain:host` 启动集群受管宿主（或 `npm run brain:host:local` 拉起嵌入式 1 节点 Go `brain-service` 运行单机本地宿主），`./run-hecatos.sh` 启动原生终端 CLI，`web/` 启动 `@assistant-ui/react` Web 控制台。部署参数、API、32 KiB 结果与 Node 持久详情规则见 [运行与验收](../../docs/BRAIN_DISTRIBUTED_RUNBOOK.md)。`npm run test:brain:integration` 运行真实三进程 Go Raft 集群与嵌入式单节点 `SIGKILL` 恢复验收。
+
+共识服务采用静态 1/3/5 节点（最多 5 个 voter）Raft 集群模型，不提供在线动态成员重配置；`ConfigurationStore` 保存真实确认配置版本，可通过只读 `GET /v1/cluster/members` 查询已确认成员与 `committedConfigIndex`。
+
+公开 leadership/recovery/applied 读取不授予 Host 执行资格，也不返回执行 token；专属凭据仅用于绑定及执行请求。模型实际派发前再次检查原资格。恢复期间 steer 可用于查询/取消，followUp 排队，新业务仍受恢复工具门限制；停止追踪不等于取消远端作业。

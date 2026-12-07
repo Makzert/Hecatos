@@ -1,0 +1,23 @@
+# OS and editor files
+.DS_Store
+*.swp
+*.swo
+
+# Dependencies and generated build output
+**/node_modules/
+**/.next/
+**/coverage/
+**/out/
+**/dist/
+**/*.tsbuildinfo
+
+# Logs and local environment files
+*.log
+**/.env
+**/.env.*
+**/auth.json
+**/models.json
+**/nodes.json
+**/*.pem
+**/*.key
+**/*.token

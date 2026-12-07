@@ -1,0 +1,34 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "mutation-queue",
+    "endpoint": "/write",
+    "httpStatus": 409,
+    "id": "mutation-queue.draining-409",
+    "description": "节点在停机/更新/卸载排空窗口内拒绝新变更及唤醒排队等待者返回的 409 node_draining 契约体。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/mutation_queue.go",
+      "symbol": "(*mutationQueue).drainingErrorLocked",
+      "commit": "1a0eff5"
+    },
+    "volatileNote": "error 随排空原因（shutdown / update / uninstall）变化；errorCode=node_draining 与 retryable=true 为权威契约。"
+  },
+  "expectedParsedKeys": {
+    "payload.error": "string",
+    "payload.errorCode": "=\"node_draining\"",
+    "payload.retryable": "=true"
+  },
+  "assert": {
+    "goProbe": "probeMutationQueueDraining",
+    "tsAssert": "409 node_draining 包含 errorCode=node_draining 与 retryable=true"
+  },
+  "payload": {
+    "error": "node-agent shutting down",
+    "errorCode": "node_draining",
+    "retryable": true
+  }
+}

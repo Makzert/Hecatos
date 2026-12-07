@@ -1,0 +1,95 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "journal-conflict",
+    "endpoint": "/write",
+    "httpStatus": 409,
+    "id": "journal-conflict.request-hash-mismatch-409",
+    "description": "同一 commandId 携带不同请求体重放时的 409 冲突体：reason=request_hash_mismatch，机器可读地同时给出期望/ received 两个请求哈希，且 existing 记录携带完整 retry 策略。绝不静默重放旧结果。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal.go",
+      "symbol": "journalConflictPayload",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "两个请求哈希与 existing.* 的标识/时间字段为占位定值；expectedSeq 恒等于 headSeq+1（journal.go 所有冲突分支都是 ExpectedSeq: head+1）。existing.retry.note 等 5 键是权威契约。request 为第二次发送的请求体示意，与 existing.preview 同源（path 相同、content 不同），commandSeq 与 payload.receivedSeq 一致。"
+  },
+  "request": {
+    "path": "/data/hand/out/fixture-conflict.txt",
+    "content": "different-body",
+    "commandId": "cmd-fixture-conflict-0001",
+    "commandSessionId": "pi-session-fixture",
+    "streamId": "pi-stream-hecatos",
+    "commandSeq": 2
+  },
+  "expectedParsedKeys": {
+    "payload.conflict": "=true",
+    "payload.reason": "=\"request_hash_mismatch\"",
+    "payload.requestHashMismatch": "=true",
+    "payload.message": "string",
+    "payload.error": "string",
+    "payload.streamId": "string",
+    "payload.expectedSeq": "integer",
+    "payload.receivedSeq": "integer",
+    "payload.headSeq": "integer",
+    "payload.expectedRequestHash": "string",
+    "payload.receivedRequestHash": "string",
+    "payload.existing.status": "=\"succeeded\"",
+    "payload.existing.kind": "=\"exec\"",
+    "payload.existing.operationClass": "=\"at-most-once\"",
+    "payload.existing.effectiveClass": "=\"at-most-once\"",
+    "payload.existing.retry.autoRetry": "=false",
+    "payload.existing.retry.queryRecover": "=true",
+    "payload.existing.retry.reconcileAllowed": "=true",
+    "payload.existing.retry.reconcileOnly": "=true",
+    "payload.existing.retry.note": "string",
+    "payload.existing.commandId": "string",
+    "payload.existing.streamId": "string"
+  },
+  "assert": {
+    "goProbe": "probeConflictRequestHashMismatch",
+    "tsAssert": "409 体含 Gateway enqueueNodeCommand 读取的 streamId/expectedSeq/headSeq 三个整数字段，且 existing.retry.note 为 string"
+  },
+  "payload": {
+    "error": "command conflict: commandId already used with a different request body (request_hash_mismatch)",
+    "conflict": true,
+    "reason": "request_hash_mismatch",
+    "streamId": "pi-stream-hecatos",
+    "expectedSeq": 2,
+    "receivedSeq": 2,
+    "headSeq": 1,
+    "requestHashMismatch": true,
+    "expectedRequestHash": "0f0e0d0c0b0a090807060504030201000f0e0d0c0b0a09080706050403020100",
+    "receivedRequestHash": "0102030405060708090a0b0c0d0e0f100102030405060708090a0b0c0d0e0f10",
+    "message": "commandId already used with a different request body; use a new commandId",
+    "existing": {
+      "streamId": "pi-stream-hecatos",
+      "commandSeq": 1,
+      "commandId": "cmd-fixture-conflict-0001",
+      "commandSessionId": "pi-session-fixture",
+      "kind": "exec",
+      "operationClass": "at-most-once",
+      "effectiveClass": "at-most-once",
+      "retry": {
+        "autoRetry": false,
+        "queryRecover": true,
+        "reconcileAllowed": true,
+        "reconcileOnly": true,
+        "note": "at-most-once; never assume succeeded; reconcile with expectedStatus and reason"
+      },
+      "requestHash": "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233",
+      "preview": "/data/hand/out/fixture-conflict.txt",
+      "status": "succeeded",
+      "timedOut": false,
+      "createdAt": "2026-08-27T00:00:00Z",
+      "updatedAt": "2026-08-27T00:00:00Z",
+      "exitCode": 0,
+      "startedAt": "2026-08-27T00:00:00Z",
+      "finishedAt": "2026-08-27T00:00:00Z",
+      "result": "{\"stdout\":\"fixture-output\\n\",\"exitCode\":0}"
+    }
+  }
+}

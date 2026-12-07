@@ -1,0 +1,538 @@
+package main
+
+import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+func resultRequest(t *testing.T, h http.Handler, path string, body any, epoch string) (map[string]any, int) {
+	t.Helper()
+	raw, err := json.Marshal(body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
+	req.Header.Set("Authorization", "Bearer results-test")
+	if epoch != "" {
+		req.Header.Set("x-hecatos-journal-epoch", epoch)
+	}
+	res := httptest.NewRecorder()
+	h.ServeHTTP(res, req)
+	var out map[string]any
+	if err = json.Unmarshal(res.Body.Bytes(), &out); err != nil {
+		t.Fatal(err, res.Body.String())
+	}
+	return out, res.Code
+}
+
+func readResultBytes(t *testing.T, j *commandJournal, id, section string) []byte {
+	t.Helper()
+	var out []byte
+	var offset int64
+	for {
+		page, status := j.resultRead(id, section, offset, 1024)
+		if status != 200 {
+			t.Fatal(status, page)
+		}
+		raw, _ := json.Marshal(page)
+		if len(raw)+1 > modelResultBytes {
+			t.Fatalf("oversized page: %d", len(raw))
+		}
+		data := []byte(page["data"].(string))
+		if page["encoding"] == "base64" {
+			var err error
+			data, err = base64.StdEncoding.DecodeString(string(data))
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		out = append(out, data...)
+		next := page["nextOffset"].(int64)
+		if page["eof"] == true {
+			return out
+		}
+		if next <= offset {
+			t.Fatal("page made no progress", page)
+		}
+		offset = next
+	}
+}
+
+func TestResultOutputChild(t *testing.T) {
+	if os.Getenv("HECATOS_RESULT_CHILD") != "1" {
+		return
+	}
+	count := 30000
+	if os.Getenv("HECATOS_RESULT_LARGE") == "1" {
+		count = 300000
+	}
+	_, _ = io.WriteString(os.Stdout, strings.Repeat("中\n", count))
+	os.Exit(0)
+}
+
+func TestPersistentExecDetailsSurviveRestart(t *testing.T) {
+	dir := t.TempDir()
+	j, err := openCommandJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := handler(&config{journal: j, token: "results-test"}, time.Now())
+	live, code := resultRequest(t, h, "/exec", map[string]any{"program": exe, "args": []string{"-test.run=^TestResultOutputChild$"}, "env": map[string]string{"HECATOS_RESULT_CHILD": "1"}, "commandId": "large-exec", "streamId": "node:results", "commandSeq": 1}, j.epoch)
+	if code != 200 || live["resultMode"] != "reference" || live["captureComplete"] != true {
+		t.Fatal(code, live)
+	}
+	raw, _ := json.Marshal(live)
+	if len(raw) > modelResultBytes {
+		t.Fatalf("response exceeds result budget: %d", len(raw))
+	}
+	id := live["resultRef"].(map[string]any)["id"].(string)
+	epoch := j.epoch
+	if err = j.close(); err != nil {
+		t.Fatal(err)
+	}
+	j, err = openCommandJournal(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	if j.epoch != epoch {
+		t.Fatal("restart changed journal epoch")
+	}
+	if got := string(readResultBytes(t, j, id, "stdout")); got != strings.Repeat("中\n", 30000) {
+		t.Fatalf("lost durable output: %d bytes", len(got))
+	}
+	status, err := j.commandStatus("large-exec")
+	if err != nil || status["status"] != "succeeded" {
+		t.Fatal(status, err)
+	}
+	if !json.Valid([]byte(status["result"].(string))) {
+		t.Fatal("journal stored invalid JSON")
+	}
+}
+
+func TestPersistentResultGCPreservesHistoryAndIdentity(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	b := journalReq("node:gc", "original", 1)
+	handle, err := j.begin(b, "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.finish(handle, "succeeded", map[string]any{"path": "a", "bytes": 1}, nil, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	id := j.resultID("command", "original")
+	if _, err = j.db.Exec(`UPDATE result_objects SET finalized_at=1 WHERE result_id=?`, id); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := j.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 512; i++ {
+		if _, err = j.finalResult(tx, "command", fmt.Sprintf("new-%d", i), "foreground", "succeeded", map[string]any{"bytes": 1}, true); err != nil {
+			tx.Rollback()
+			t.Fatal(err)
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if err = j.gcResults(); err != nil {
+		t.Fatal(err)
+	}
+	if result, status := j.resultRead(id, "payload", 0, 1024); status != 410 || result["errorCode"] != "result_expired" {
+		t.Fatal(status, result)
+	}
+	row, err := j.commandStatus("original")
+	if err != nil || row["status"] != "succeeded" || row["resultState"] != "expired" {
+		t.Fatal(row, err)
+	}
+	if _, err = j.begin(b, "write"); err == nil {
+		t.Fatal("GC discarded command deduplication")
+	}
+	if result, status := j.resultStatus("never-created"); status != 404 || result["errorCode"] != "result_not_found" {
+		t.Fatal(status, result)
+	}
+}
+
+func TestResultPagesAreLosslessForEscapesAndBinary(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	c := j.capture("command", "pages", "foreground")
+	data := append([]byte(strings.Repeat("\"\\\n中", 2000)), 0xff, 0x00, 0xfe)
+	if _, err = c.writer("stdout").Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if got := readResultBytes(t, j, c.id, "stdout"); !bytes.Equal(got, data) {
+		t.Fatalf("paging changed output: %d != %d", len(got), len(data))
+	}
+}
+
+func TestJournalEpochRejectsLateRequestAfterDatabaseReplacement(t *testing.T) {
+	old, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer old.close()
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	h := handler(&config{journal: j, token: "results-test"}, time.Now())
+	result, status := resultRequest(t, h, "/write", map[string]any{"path": t.TempDir() + "/never-written", "content": "x", "commandId": "late", "streamId": "node:epoch", "commandSeq": 1}, old.epoch)
+	if status != 409 || result["errorCode"] != "journal_epoch_mismatch" {
+		t.Fatal(status, result)
+	}
+	if head, err := j.head("node:epoch"); err != nil || head["headSeq"] != int64(0) {
+		t.Fatal("rejected request occupied a slot", head, err)
+	}
+}
+
+func TestBGFullDetailsRemainAfterMemoryIndexLoss(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config{journal: j, token: "results-test"}
+	h := handler(cfg, time.Now())
+	start, status := resultRequest(t, h, "/bg/start", map[string]any{"program": exe, "args": []string{"-test.run=^TestResultOutputChild$"}, "env": map[string]string{"HECATOS_RESULT_CHILD": "1", "HECATOS_RESULT_LARGE": "1"}, "commandId": "persistent-bg", "streamId": "node:persistent-bg", "commandSeq": 1}, j.epoch)
+	if status != 200 {
+		t.Fatal(status, start)
+	}
+	bgID := start["bgId"].(string)
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		jobMu.Lock()
+		job := jobs[bgID]
+		done := job != nil && job.bgDone
+		jobMu.Unlock()
+		if done {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("BG completion deadline")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	id := j.resultID("command", "persistent-bg")
+	if len(readResultBytes(t, j, id, "stdout")) != 1200000 {
+		t.Fatal("BG source was truncated to its ring buffer")
+	}
+	// This is the same externally visible registry state as a Node restart or
+	// completed-job eviction. Durable details are not coupled to either map.
+	jobMu.Lock()
+	delete(jobs, bgID)
+	delete(jobsCI, "persistent-bg")
+	jobMu.Unlock()
+	bgMu.Lock()
+	delete(bgJobs, bgID)
+	bgMu.Unlock()
+	result, status := resultRequest(t, h, "/bg/status", map[string]any{"bgId": bgID}, "")
+	if status != 200 || result["resultRef"] == nil || result["status"] != "done" {
+		t.Fatal(status, result)
+	}
+}
+
+func TestResultBudgetFailureIsExplicitAndUnpublishedBytesAreProtected(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	j.resultBudget = 4
+	c := j.capture("command", "budget", "foreground")
+	_, _ = c.writer("stdout").Write([]byte("too much output"))
+	var complete int
+	var message string
+	if err = j.db.QueryRow(`SELECT capture_complete,capture_error FROM result_objects WHERE result_id=?`, c.id).Scan(&complete, &message); err != nil {
+		t.Fatal(err)
+	}
+	if complete != 0 || message != "result byte budget exhausted" {
+		t.Fatal(complete, message)
+	}
+	if err = j.gcResults(); err != nil {
+		t.Fatal(err)
+	}
+	if result, status := j.resultStatus(c.id); status != 200 || result["state"] == "expired" {
+		t.Fatal("GC removed unpublished collector", status, result)
+	}
+}
+
+func TestCommandStatusDistinguishesPrunedHistoryFromNotAccepted(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	handle, err := j.begin(journalReq("node:history", "pruned", 1), "write")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.finish(handle, "succeeded", map[string]any{"bytes": 1}, nil, false, ""); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.db.Exec(`DELETE FROM commands WHERE command_id='pruned'`); err != nil {
+		t.Fatal(err)
+	}
+	h := handler(&config{journal: j, token: "results-test"}, time.Now())
+	result, status := resultRequest(t, h, "/command/status", map[string]any{"commandId": "pruned", "streamId": "node:history", "commandSeq": 1}, "")
+	if status != 410 || result["errorCode"] != "command_history_expired" {
+		t.Fatal(status, result)
+	}
+	result, status = resultRequest(t, h, "/command/status", map[string]any{"commandId": "not-accepted", "streamId": "node:history", "commandSeq": 2}, "")
+	if status != 404 || result["errorCode"] != "command_not_found" {
+		t.Fatal(status, result)
+	}
+}
+
+func TestSessionPersistentStdoutOmitsInternalMetadata(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("session wrapper uses the Unix shell protocol")
+	}
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := handler(&config{journal: j, token: "results-test"}, time.Now())
+	session, status := resultRequest(t, h, "/session/create", map[string]any{"cwd": t.TempDir(), "commandId": "session-start", "streamId": "node:session-detail", "commandSeq": 1}, j.epoch)
+	if status != 200 {
+		t.Fatal(status, session)
+	}
+	out, status := resultRequest(t, h, "/session/exec", map[string]any{"sessionId": session["sessionId"], "command": "HECATOS_RESULT_CHILD=1 " + shQuote(exe) + " -test.run=^TestResultOutputChild$", "commandId": "session-output", "streamId": "node:session-detail", "commandSeq": 2}, j.epoch)
+	if status != 200 || out["captureComplete"] != true {
+		t.Fatal(status, out)
+	}
+	id := j.resultID("command", "session-output")
+	if got := string(readResultBytes(t, j, id, "stdout")); got != strings.Repeat("中\n", 30000) {
+		t.Fatalf("session stdout retained runtime metadata or lost bytes: %d", len(got))
+	}
+}
+
+func TestLargeReadAndCommandListExposeDurableSnapshotRefs(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	h := handler(&config{journal: j, token: "results-test"}, time.Now())
+	path := t.TempDir() + "/data.txt"
+	content := strings.Repeat("read detail\n", 3000)
+	if err = os.WriteFile(path, []byte(content), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, status := resultRequest(t, h, "/read", map[string]any{"path": path}, "")
+	if status != 200 || result["content"] != content || result["resultRef"] == nil {
+		t.Fatal(status, result)
+	}
+	id := result["resultRef"].(map[string]any)["id"].(string)
+	var payload map[string]any
+	if json.Unmarshal(readResultBytes(t, j, id, "payload"), &payload) != nil || payload["content"] != content {
+		t.Fatal("observation detail lost")
+	}
+	for i := int64(1); i <= 60; i++ {
+		handle, e := j.begin(journalReq("node:list", fmt.Sprintf("list-%d", i), i), "write")
+		if e != nil {
+			t.Fatal(e)
+		}
+		if e = j.finish(handle, "succeeded", map[string]any{"bytes": 1}, nil, false, ""); e != nil {
+			t.Fatal(e)
+		}
+	}
+	result, status = resultRequest(t, h, "/command/list", map[string]any{"streamId": "node:list"}, "")
+	if status != 200 || result["commands"] == nil || result["resultRef"] == nil {
+		t.Fatal(status, result)
+	}
+}
+
+func TestReconciledBGSealsLateDetailWithoutChangingDecision(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	handle, err := j.begin(journalReq("node:late-detail", "late-detail", 1), "bg-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = j.markRunning(handle, nil); err != nil {
+		t.Fatal(err)
+	}
+	c := j.capture("command", "late-detail", "background")
+	_, _ = c.writer("stdout").Write([]byte("actual process output"))
+	if _, err = j.reconcile("late-detail", "canceled", "running", "operator resolved"); err != nil {
+		t.Fatal(err)
+	}
+	err = j.finish(handle, "succeeded", map[string]any{"bgId": "late-bg", "status": "done", "exitCode": 0}, intPtr(0), false, "")
+	var conflict *journalTerminalConflict
+	if !errors.As(err, &conflict) {
+		t.Fatal("lost terminal conflict diagnostic", err)
+	}
+	row, err := j.commandStatus("late-detail")
+	if err != nil || row["status"] != "canceled" || row["resultState"] != "ready" {
+		t.Fatal(row, err)
+	}
+	var published int
+	if err = j.db.QueryRow(`SELECT publication_complete FROM result_objects WHERE result_id=?`, c.id).Scan(&published); err != nil || published != 1 {
+		t.Fatal(published, err)
+	}
+	if got := string(readResultBytes(t, j, c.id, "stdout")); got != "actual process output" {
+		t.Fatal(got)
+	}
+}
+
+func TestResultRead32KiBBinaryAndEscapedUTF8BinarySearch(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+
+	cases := []struct {
+		name     string
+		payload  []byte
+		encoding string
+	}{
+		{"ansi_escaped_utf8", []byte(strings.Repeat("\x1b[31m中😀\x00", 4000)), "utf8"},
+		{"binary_base64", append([]byte{0xff, 0xfe, 0x00, 0x80}, []byte(strings.Repeat("\xff\x00\xab\xcd", 9000))...), "base64"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			h, err := j.begin(journalReq("node:binsearch-"+tc.name, "cmd-"+tc.name, 1), "exec")
+			if err != nil {
+				t.Fatal(err)
+			}
+			c := j.capture("command", h.commandID, "foreground")
+			if _, err := c.writer("stdout").Write(tc.payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := j.finish(h, "succeeded", map[string]any{"exitCode": 0}, intPtr(0), false, ""); err != nil {
+				t.Fatal(err)
+			}
+			start := time.Now()
+			var got []byte
+			var offset int64
+			pages := 0
+			for {
+				out, code := j.resultRead(c.id, "stdout", offset, modelResultBytes)
+				if code != 200 || out["encoding"] != tc.encoding {
+					t.Fatalf("page %d code=%d encoding=%v want %s", pages, code, out["encoding"], tc.encoding)
+				}
+				raw, _ := json.Marshal(out)
+				if len(raw)+1 > modelResultBytes {
+					t.Fatalf("page %d encoded %d exceeds modelResultBytes %d", pages, len(raw)+1, modelResultBytes)
+				}
+				next := out["nextOffset"].(int64)
+				if next <= offset {
+					t.Fatalf("page %d made no forward progress: offset=%d nextOffset=%d", pages, offset, next)
+				}
+				chunk := []byte(out["data"].(string))
+				if tc.encoding == "base64" {
+					chunk, err = base64.StdEncoding.DecodeString(string(chunk))
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				got = append(got, chunk...)
+				pages++
+				offset = next
+				if out["eof"] == true {
+					break
+				}
+			}
+			elapsed := time.Since(start)
+			if pages < 2 {
+				t.Fatalf("expected multi-page binary-search pagination at 32 KiB limit, got %d pages", pages)
+			}
+			if elapsed > 500*time.Millisecond {
+				t.Fatalf("multi-page resultRead took %v (binary search should be fast)", elapsed)
+			}
+			if !bytes.Equal(got, tc.payload) {
+				t.Fatalf("round-trip mismatch: got %d bytes, want %d", len(got), len(tc.payload))
+			}
+		})
+	}
+}
+
+func TestTrimSessionMetaHandlesSplitChunksBeyondTwoRows(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	c := j.capture("command", "sess-split-meta", "session")
+	w := c.writer("stdout")
+	tok := "abc123tok"
+	// Write user output + meta split across 5 tiny chunks (previously LIMIT 2 missed the marker!)
+	chunks := []string{
+		"hello user stdout\n",
+		"\n%__NODE_AGENT_",
+		"META_" + tok + "__%\n",
+		"cwd=/srv/project\n",
+		"rc=7\n",
+	}
+	for _, ch := range chunks {
+		if _, err := w.Write([]byte(ch)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cwd, rc, ok := c.trimSessionMeta(tok)
+	if !ok || cwd != "/srv/project" || rc != 7 {
+		t.Fatalf("trimSessionMeta failed across 5 split chunks: ok=%v cwd=%q rc=%d", ok, cwd, rc)
+	}
+	remaining := string(readResultBytes(t, j, c.id, "stdout"))
+	if strings.Contains(remaining, "__NODE_AGENT_META_") {
+		t.Fatalf("meta marker leaked into persisted result_chunks: %q", remaining)
+	}
+	if remaining != "hello user stdout\n" {
+		t.Fatalf("unexpected cleaned stdout: %q", remaining)
+	}
+
+	// P2-1 regression: pipe split right between synthetic leading '\n' and '%__NODE_AGENT_META_...'
+	c2 := j.capture("command", "sess-split-leading-nl", "session")
+	w2 := c2.writer("stdout")
+	for _, ch := range []string{"exact-output", "\n", "%__NODE_AGENT_META_" + tok + "__%\ncwd=/tmp\nrc=0\n"} {
+		if _, err := w2.Write([]byte(ch)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cwd2, rc2, ok2 := c2.trimSessionMeta(tok)
+	if !ok2 || cwd2 != "/tmp" || rc2 != 0 {
+		t.Fatalf("trimSessionMeta failed on leading-newline boundary split: ok=%v cwd=%q rc=%d", ok2, cwd2, rc2)
+	}
+	if rem2 := string(readResultBytes(t, j, c2.id, "stdout")); rem2 != "exact-output" {
+		t.Fatalf("synthetic leading newline leaked across chunk boundary: got %q, want %q", rem2, "exact-output")
+	}
+}

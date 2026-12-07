@@ -1,0 +1,91 @@
+[
+  {
+    "stage": {
+      "schemaVersion": 1,
+      "stageId": "golden-0",
+      "sessionId": "session-中文",
+      "branchId": "main",
+      "kind": "user_message",
+      "payload": {
+        "text": "普通消息 <>&    "
+      },
+      "contentHash": "f89d16805e34435b17b80b6478fd69c680ba024661336a3446a95bc158f7c867"
+    },
+    "hash": "f89d16805e34435b17b80b6478fd69c680ba024661336a3446a95bc158f7c867"
+  },
+  {
+    "stage": {
+      "schemaVersion": 1,
+      "stageId": "golden-1",
+      "sessionId": "session-中文",
+      "branchId": "main",
+      "kind": "user_message",
+      "payload": {
+        "2": "two",
+        "10": "ten",
+        "01": "one",
+        "z": "🧠",
+        "a": "\ud800",
+        "paired": "😀"
+      },
+      "contentHash": "989c9bb689f563900257ad14ac08732a118e475c2d4483d887cbc9281092570e"
+    },
+    "hash": "989c9bb689f563900257ad14ac08732a118e475c2d4483d887cbc9281092570e"
+  },
+  {
+    "stage": {
+      "schemaVersion": 1,
+      "stageId": "golden-2",
+      "sessionId": "session-中文",
+      "branchId": "main",
+      "kind": "user_message",
+      "payload": [
+        0,
+        1e-7,
+        0.000001,
+        100000000000000000000,
+        1e+21,
+        1.2345678901234567,
+        5e-324,
+        9007199254740991
+      ],
+      "contentHash": "68bb9e2ad11f24da327ff855f950f9e6b2a6a163df95339eec222f47bff2b6e9"
+    },
+    "hash": "68bb9e2ad11f24da327ff855f950f9e6b2a6a163df95339eec222f47bff2b6e9"
+  },
+  {
+    "stage": {
+      "schemaVersion": 1,
+      "stageId": "golden-3",
+      "sessionId": "session-中文",
+      "branchId": "main",
+      "kind": "user_message",
+      "payload": {
+        "escaped": "line\n\t\"\\",
+        "nested": {
+          "b": false,
+          "a": null
+        },
+        "arr": [
+          1,
+          {},
+          []
+        ]
+      },
+      "contentHash": "33fab50b65f327f4b28c1343e0eda4e510423792a519a1687c1c2ffb098a4102"
+    },
+    "hash": "33fab50b65f327f4b28c1343e0eda4e510423792a519a1687c1c2ffb098a4102"
+  },
+  {
+    "stage": {
+      "schemaVersion": 1,
+      "stageId": "golden-4",
+      "sessionId": "session-中文",
+      "branchId": "main",
+      "kind": "user_message",
+      "payload": null,
+      "contentHash": "8bd9c8c5bde7bfe52b7733bf978ec112b38489b6de604475016c0dad5e04463c"
+    },
+    "hash": "8bd9c8c5bde7bfe52b7733bf978ec112b38489b6de604475016c0dad5e04463c"
+  }
+]

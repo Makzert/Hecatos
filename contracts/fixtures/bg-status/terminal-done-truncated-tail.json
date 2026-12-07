@@ -1,0 +1,93 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "bg-status",
+    "endpoint": "/bg/status",
+    "httpStatus": 200,
+    "id": "bg-status.terminal-done-truncated-tail",
+    "description": "后台任务已退出且归档收尾完成：done/manual、stdin未开启、UTF-8文本缓存已覆盖。stdoutBytes/stderrBytes是原始累计字节；stdoutTextBytes/stderrTextBytes是UTF-8累计字节；显式tailTruncated说明4KB预览截尾，不能用raw字节数与转码文本长度推断。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/background.go",
+      "symbol": "handleBgStatus",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "bgId/osPid/command/时间戳/输出文本为占位定值；Go probe真实生成20000字节ASCII输出并覆盖4KB缓存。raw/text累计数在该ASCII示例同为20000，tailTruncated=true是显式截尾合同；finalizing=false表示真实收尾完成，stdin/input字段表示输入未启用。"
+  },
+  "request": {
+    "bgId": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0"
+  },
+  "expectedParsedKeys": {
+    "payload.bgId": "string",
+    "payload.osPid": "integer",
+    "payload.command": "string",
+    "payload.status": "=\"done\"",
+    "payload.exitCode": "=0",
+    "payload.runningMs": "integer",
+    "payload.startedAt": "string",
+    "payload.endedAt": "string",
+    "payload.stdout": "string",
+    "payload.stdoutHead": "string",
+    "payload.stderr": "string",
+    "payload.stdoutBytes": "integer",
+    "payload.stderrBytes": "integer",
+    "payload.outputTruncated": "=true",
+    "payload.commandId": "string",
+    "payload.commandSessionId": "string",
+    "payload.finalizing": "=false",
+    "payload.stdin": "=false",
+    "payload.retention": "=\"manual\"",
+    "payload.ownerId": "=\"\"",
+    "payload.taskId": "string",
+    "payload.stdoutTextBytes": "integer",
+    "payload.stderrTextBytes": "integer",
+    "payload.tailTruncated": "=true",
+    "payload.input.nextSeq": "=1",
+    "payload.input.pendingSeq": "=0",
+    "payload.input.lastSeq": "=0",
+    "payload.input.status": "=\"disabled\"",
+    "payload.input.writtenBytes": "=0",
+    "payload.input.closed": "=true"
+  },
+  "assert": {
+    "goProbe": "probeBgStatusKeys",
+    "tsAssert": "bgStatusToExecResult 投影：timedOut=false、truncated/tailTruncated=true、reason=done；formatBgWatcherMessage 渲染终态回执"
+  },
+  "payload": {
+    "bgId": "b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0",
+    "osPid": 4242,
+    "command": "printf 'fixture line\\n'; sleep 30",
+    "status": "done",
+    "exitCode": 0,
+    "runningMs": 30000,
+    "startedAt": "2026-08-27T00:00:00Z",
+    "endedAt": "2026-08-27T00:00:30Z",
+    "stdout": "fixture tail kept by the 4KB ring buffer\n",
+    "stdoutHead": "fixture head preserved before ring rollover\n",
+    "stderr": "",
+    "stdoutBytes": 20000,
+    "stderrBytes": 0,
+    "outputTruncated": true,
+    "commandId": "cmd-fixture-bg-0001",
+    "commandSessionId": "pi-session-fixture",
+    "finalizing": false,
+    "stdin": false,
+    "retention": "manual",
+    "ownerId": "",
+    "taskId": "read:fixture-boot:fixture-generation:0:1:fixture",
+    "stdoutTextBytes": 20000,
+    "stderrTextBytes": 0,
+    "tailTruncated": true,
+    "input": {
+      "nextSeq": 1,
+      "pendingSeq": 0,
+      "lastSeq": 0,
+      "status": "disabled",
+      "writtenBytes": 0,
+      "closed": true
+    }
+  }
+}

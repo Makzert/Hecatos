@@ -1,0 +1,73 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "journal-observe",
+    "endpoint": "/write",
+    "httpStatus": 409,
+    "id": "journal-observe.inflight-write-409",
+    "description": "普通文件操作明确区分未知发布结果与仅观察在途记录；不自动重执行。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal_http.go",
+      "symbol": "resumePayload",
+      "commit": "ab5a8a0"
+    },
+    "volatileNote": "路径为固定占位；状态、错误码与 resumed/published 字段由生产函数探针逐项比对。"
+  },
+  "expectedParsedKeys": {
+    "payload.resumed": "=false",
+    "payload.errorCode": "=\"command_observation_required\"",
+    "payload.status": "=\"running\"",
+    "payload.kind": "=\"write\"",
+    "payload.message": "string",
+    "payload.commandId": "string",
+    "payload.commandSessionId": "string",
+    "payload.streamId": "string",
+    "payload.commandSeq": "integer",
+    "payload.seq": "integer",
+    "payload.requestHash": "string",
+    "payload.preview": "string",
+    "payload.operationClass": "=\"idempotent-mutation\"",
+    "payload.effectiveClass": "=\"idempotent-mutation\"",
+    "payload.timedOut": "=false",
+    "payload.retry.autoRetry": "=false",
+    "payload.retry.queryRecover": "=true",
+    "payload.retry.reconcileAllowed": "=true",
+    "payload.retry.reconcileOnly": "=false",
+    "payload.retry.note": "string"
+  },
+  "assert": {
+    "goProbe": "probeObservedMutation",
+    "tsAssert": "未知结果或观察要求不得解释为成功或重执行许可"
+  },
+  "payload": {
+    "resumed": false,
+    "errorCode": "command_observation_required",
+    "status": "running",
+    "kind": "write",
+    "message": "command outcome is not terminal; query /command/status with the same commandId; no execution was resumed",
+    "commandId": "observe-fixture",
+    "commandSessionId": "pi-session-fixture",
+    "streamId": "s",
+    "commandSeq": 1,
+    "seq": 1,
+    "requestHash": "aa11bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233",
+    "preview": "/data/out",
+    "operationClass": "idempotent-mutation",
+    "effectiveClass": "idempotent-mutation",
+    "timedOut": false,
+    "createdAt": "2026-08-27T00:00:00Z",
+    "startedAt": "2026-08-27T00:00:00Z",
+    "updatedAt": "2026-08-27T00:00:00Z",
+    "retry": {
+      "autoRetry": false,
+      "queryRecover": true,
+      "reconcileAllowed": true,
+      "reconcileOnly": false,
+      "note": "recorded-result replay; query /command/status; in-flight recovery is operation-specific, never automatic re-execution"
+    }
+  }
+}

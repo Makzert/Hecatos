@@ -1,0 +1,38 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "file-publication",
+    "endpoint": "/write",
+    "httpStatus": 500,
+    "id": "file-publication.directory-sync-failure-500",
+    "description": "普通文件操作明确区分未知发布结果与仅观察在途记录；不自动重执行。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/fs_handlers.go",
+      "symbol": "writeError",
+      "commit": "ab5a8a0"
+    },
+    "volatileNote": "路径为固定占位；状态、错误码与 resumed/published 字段由生产函数探针逐项比对。"
+  },
+  "expectedParsedKeys": {
+    "payload.published": "=true",
+    "payload.errorCode": "=\"file_publication_unknown\"",
+    "payload.status": "=\"unknown\"",
+    "payload.path": "string",
+    "payload.error": "string"
+  },
+  "assert": {
+    "goProbe": "probePublishedMutation",
+    "tsAssert": "未知结果或观察要求不得解释为成功或重执行许可"
+  },
+  "payload": {
+    "published": true,
+    "errorCode": "file_publication_unknown",
+    "status": "unknown",
+    "path": "/data/out",
+    "error": "sync parent directory: injected failure"
+  }
+}

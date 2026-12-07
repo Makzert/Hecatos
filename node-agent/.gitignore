@@ -1,0 +1,9 @@
+# 部署产物缓存
+*.log
+.DS_Store
+
+# 发布二进制由 build-all.sh 生成，经 GitHub Releases/网关分发，不入库
+/node-agent-*-amd64
+/node-agent-*-arm64
+/node-agent-*-amd64.exe
+/node-agent-*-arm64.exe

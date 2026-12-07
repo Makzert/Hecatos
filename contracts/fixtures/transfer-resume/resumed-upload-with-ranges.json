@@ -1,0 +1,62 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "transfer-resume",
+    "endpoint": "/transfer/upload/start",
+    "httpStatus": 200,
+    "id": "transfer-resume.resumed-upload-with-ranges",
+    "description": "/transfer/upload/start 响应丢失后用同一 commandId+body 重发：体被 resumed:true 标记并附 ranges（已收字节区间），nextOffset 锚定 ranges[0].end，Gateway 据此跳过已传分片而非开第二个 tmp 文件。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal_http.go",
+      "symbol": "resumeTransferUploadPayload",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "uploadId/sha256/path 为占位定值（本 fixture 的探针用完全相同的定值构造会话，故探针下全字段可比对）；ranges/nextOffset/receivedTotal/totalBytes 的关系是权威契约：nextOffset == ranges[0].end。request 为重发的相同 start 请求体。"
+  },
+  "request": {
+    "path": "/data/hand/incoming/fixture-resume.bin",
+    "totalBytes": 1048576,
+    "sha256": "52544a5b6c7d8e9f00112233445566778899aabbccddeeff0123456789abcdef",
+    "commandId": "cmd-fixture-tresume-0001",
+    "commandSessionId": "pi-session-fixture",
+    "streamId": "pi-stream-hecatos",
+    "commandSeq": 1
+  },
+  "expectedParsedKeys": {
+    "payload.resumed": "=true",
+    "payload.uploadId": "string",
+    "payload.path": "string",
+    "payload.totalBytes": "integer",
+    "payload.sha256": "string",
+    "payload.receivedTotal": "integer",
+    "payload.nextOffset": "integer",
+    "payload.ranges": "array",
+    "payload.ranges.0.start": "=0",
+    "payload.ranges.0.end": "integer",
+    "payload.message": "string"
+  },
+  "assert": {
+    "goProbe": "probeResumedTransferUpload",
+    "tsAssert": "nextOffset == ranges[0].end 且 resumed=true"
+  },
+  "payload": {
+    "resumed": true,
+    "uploadId": "0a1b2c3d4e5f60718a9bacbdcedfe0f1",
+    "path": "/data/hand/incoming/fixture-resume.bin",
+    "totalBytes": 1048576,
+    "sha256": "52544a5b6c7d8e9f00112233445566778899aabbccddeeff0123456789abcdef",
+    "receivedTotal": 262144,
+    "nextOffset": 262144,
+    "ranges": [
+      {
+        "start": 0,
+        "end": 262144
+      }
+    ],
+    "message": "transfer upload already in flight with the same request body; resumed with the existing uploadId instead of creating a second upload"
+  }
+}

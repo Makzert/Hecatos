@@ -1,0 +1,622 @@
+export interface BrainConnectionConfig {
+  /** Base URL for Brain Host (defaults to "/api" which Vite proxies to http://127.0.0.1:9080). */
+  baseUrl: string;
+  token?: string;
+  /** Explicitly trusted Brain Host peer origins allowed to receive Bearer tokens during failover. */
+  allowedPeerOrigins?: string[];
+}
+
+export interface BrainHealth {
+  clusterId?: string;
+  replicaId?: string;
+  executable?: boolean;
+  activationId?: string;
+  leaderHostUrl?: string;
+  peerHostUrls?: string[];
+  leadership?: {
+    role?: string;
+    term?: number;
+    index?: number;
+    appliedIndex?: number;
+  };
+}
+
+export interface BrainSessionSummary {
+  sessionId: string;
+  branchId: string;
+  config?: Record<string, any>;
+  runtime?: { isStreaming?: boolean; recovering?: boolean };
+  summary?: { messageCount?: number; firstMessage?: string; created?: number; modified?: number };
+}
+
+export interface BrainModelInfo {
+  provider: string;
+  id: string;
+  name: string;
+}
+
+export interface BrainCatalog {
+  modelList: BrainModelInfo[];
+  thinkingLevels: Record<string, string[]>;
+}
+
+export interface BrainNodeInfo {
+  name: string;
+  url: string;
+  transport?: string;
+  approval?: boolean;
+  allowInsecureHttp?: boolean;
+  online?: boolean;
+  error?: string;
+  health?: {
+    hostname?: string;
+    os?: string;
+    arch?: string;
+    version?: string;
+    mode?: string;
+    uptime?: number;
+  };
+}
+
+export interface OnboardStatus {
+  running: boolean;
+  port: number;
+  lanIP: string;
+  agentDir: string;
+  invites: string[];
+  invitesCount: number;
+  scheme?: "https" | "http";
+  spkiPin?: string;
+  certSha256?: string;
+}
+
+export interface OnboardInviteResult {
+  invite: string;
+  port: number;
+  lanIP: string;
+  running: boolean;
+  scheme?: "https" | "http";
+  spkiPin?: string;
+  certSha256?: string;
+  installShUrl: string;
+  installPs1Url: string;
+  curlCommand: string;
+  psCommand: string;
+}
+
+export type ConnStatus = "connected" | "reconnecting" | "offline" | "unauthorized";
+
+export interface SubscribeCallbacks {
+  onStatus: (status: ConnStatus, health?: BrainHealth) => void;
+  onEvent: (event: any) => void;
+  onAuthError?: (err: WebBrainAuthError) => void;
+  onConnectError?: (err: WebBrainConnectError) => void;
+}
+
+const MAX_LOCATE_PEERS = 16;
+const MAX_PEER_SEEDS = 16;
+const SSE_BACKOFF_INITIAL_MS = 250;
+const SSE_BACKOFF_MAX_MS = 5000;
+
+/**
+ * Non-retryable authentication/authorization failure (HTTP 401 or 403) from Brain Host.
+ */
+export class WebBrainAuthError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message?: string, code?: string) {
+    const trimmed = message?.trim();
+    super(trimmed || `Brain authentication failed (HTTP ${status})`);
+    this.name = "WebBrainAuthError";
+    this.status = status;
+    this.code = code?.trim() || undefined;
+  }
+}
+
+/**
+ * Transient leader reachability or browser CORS failure. Keeps `this.name === "Error"`
+ * for backwards-compatible string formatting while allowing structured reducer handling.
+ */
+export class WebBrainConnectError extends Error {
+  readonly needsSettings: boolean;
+
+  constructor(message: string, needsSettings = false) {
+    super(message);
+    this.needsSettings = needsSettings;
+  }
+}
+
+const CORS_CONNECT_ERROR_MESSAGE =
+  "Brain leader is unavailable or blocked by browser CORS policy (check Brain Host URL in Settings or --cors-origin)";
+const UNAVAILABLE_CONNECT_ERROR_MESSAGE = "Brain leader is unavailable or recovering";
+
+function isCrossOriginTarget(target: string): boolean {
+  if (typeof window === "undefined" || typeof window.location?.origin !== "string") {
+    return false;
+  }
+  try {
+    return new URL(target, window.location.origin).origin !== window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+function wrapFetchTypeError(err: unknown, target: string, signal?: AbortSignal): never {
+  if (err instanceof TypeError && !signal?.aborted) {
+    const crossOrigin = isCrossOriginTarget(target);
+    throw new WebBrainConnectError(
+      crossOrigin ? CORS_CONNECT_ERROR_MESSAGE : UNAVAILABLE_CONNECT_ERROR_MESSAGE,
+      crossOrigin,
+    );
+  }
+  throw err;
+}
+
+function isAuthStatus(status: number): boolean {
+  return status === 401 || status === 403;
+}
+
+async function parseAuthErrorFromResponse(res: Response): Promise<WebBrainAuthError> {
+  let parsed: { error?: unknown; message?: unknown } | undefined;
+  try {
+    const raw = (await res.json()) as unknown;
+    if (raw && typeof raw === "object" && !Array.isArray(raw)) {
+      parsed = raw as { error?: unknown; message?: unknown };
+    }
+  } catch {
+    await res.body?.cancel().catch(() => {});
+  }
+  const code = typeof parsed?.error === "string" ? parsed.error.trim() || undefined : undefined;
+  const message =
+    (typeof parsed?.message === "string" && parsed.message.trim()) ||
+    (typeof parsed?.error === "string" && parsed.error.trim()) ||
+    undefined;
+  return new WebBrainAuthError(res.status, message, code);
+}
+
+/**
+ * Validate an absolute Brain peer origin (scheme http/https only, no credentials,
+ * no path/query/hash, and no HTTPS->HTTP downgrade when requireHttps is true).
+ */
+export function normalizePeerOrigin(raw: string, requireHttps: boolean): string | undefined {
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return undefined;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+  if (requireHttps && parsed.protocol !== "https:") return undefined;
+  if (parsed.username || parsed.password || trimmed.includes("@")) return undefined;
+  if (parsed.pathname !== "/" || parsed.search || parsed.hash || trimmed.includes("?") || trimmed.includes("#")) {
+    return undefined;
+  }
+  const withoutScheme = trimmed.slice(parsed.protocol.length + 2);
+  if (withoutScheme.endsWith("//")) return undefined;
+  return parsed.origin;
+}
+
+/**
+ * Normalize the initial user-configured baseUrl: accepts a safe same-origin
+ * relative path (such as Vite proxy "/api") or a validated absolute origin.
+ */
+export function normalizeInitialBase(raw: string): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "/api";
+  if (/^\/(?![/\\])[^\s?#@\\]*$/.test(trimmed)) {
+    return trimmed.replace(/\/+$/, "");
+  }
+  const origin = normalizePeerOrigin(trimmed, false);
+  if (origin) return origin;
+  return "/api";
+}
+
+export class WebBrainClient {
+  private baseUrl: string;
+  private token?: string;
+  private readonly requireHttps: boolean;
+  private readonly seeds = new Set<string>();
+  private readonly trustedOrigins = new Set<string>();
+
+  constructor(config: BrainConnectionConfig) {
+    this.baseUrl = normalizeInitialBase(config.baseUrl);
+    this.token = config.token?.trim() || undefined;
+    const loc = (globalThis as { location?: { protocol?: string; origin?: string } }).location;
+    this.requireHttps = this.baseUrl.startsWith("https://") || ((this.baseUrl === "" || this.baseUrl.startsWith("/")) && loc?.protocol === "https:");
+    this.seeds.add(this.baseUrl);
+    if (this.baseUrl.startsWith("http://") || this.baseUrl.startsWith("https://")) {
+      const ownOrigin = normalizePeerOrigin(this.baseUrl, this.requireHttps);
+      if (ownOrigin) this.trustedOrigins.add(ownOrigin);
+    } else if (loc?.origin) {
+      const sameOrigin = normalizePeerOrigin(loc.origin, this.requireHttps);
+      if (sameOrigin) this.trustedOrigins.add(sameOrigin);
+    }
+    for (const rawPeer of config.allowedPeerOrigins ?? []) {
+      if (typeof rawPeer !== "string") continue;
+      const norm = normalizePeerOrigin(rawPeer, this.requireHttps);
+      if (norm) this.trustedOrigins.add(norm);
+    }
+  }
+
+  get activeBaseUrl(): string {
+    return this.baseUrl;
+  }
+
+  private headers(extra: Record<string, string> = {}): Record<string, string> {
+    return {
+      ...(this.token ? { Authorization: `Bearer ${this.token}` } : {}),
+      ...extra,
+    };
+  }
+
+  async locate(): Promise<BrainHealth> {
+    const visited = new Set<string>();
+    const pending: string[] = [];
+    const queued = new Set<string>();
+    let authError: WebBrainAuthError | null = null;
+    const enqueue = (target: string, front = false) => {
+      if (visited.has(target) || queued.has(target)) return;
+      queued.add(target);
+      if (front) pending.unshift(target);
+      else pending.push(target);
+    };
+    const rememberSeed = (target: string) => {
+      if (this.seeds.size < MAX_PEER_SEEDS) this.seeds.add(target);
+    };
+
+    enqueue(this.baseUrl);
+    for (const seed of this.seeds) enqueue(seed);
+
+    let sawCrossOriginNetworkError = false;
+    while (pending.length > 0 && visited.size < MAX_LOCATE_PEERS) {
+      const target = pending.shift()!;
+      if (visited.has(target)) continue;
+      visited.add(target);
+      try {
+        const res = await fetch(`${target}/health`, {
+          headers: this.headers(),
+          redirect: "error",
+          signal: AbortSignal.timeout(3000),
+        });
+        if (!res.ok) {
+          if (isAuthStatus(res.status) && !authError) {
+            authError = await parseAuthErrorFromResponse(res);
+          } else {
+            await res.body?.cancel().catch(() => {});
+          }
+          continue;
+        }
+        const health = (await res.json()) as BrainHealth;
+        if (typeof health.leaderHostUrl === "string" && health.leaderHostUrl) {
+          const norm = normalizePeerOrigin(health.leaderHostUrl, this.requireHttps);
+          if (norm && this.trustedOrigins.has(norm)) {
+            rememberSeed(norm);
+            enqueue(norm, true);
+          }
+        }
+        for (const peer of health.peerHostUrls ?? []) {
+          if (typeof peer === "string" && peer) {
+            const norm = normalizePeerOrigin(peer, this.requireHttps);
+            if (norm && this.trustedOrigins.has(norm)) {
+              rememberSeed(norm);
+              enqueue(norm);
+            }
+          }
+        }
+        if (health.executable && health.activationId) {
+          this.baseUrl = target;
+          return health;
+        }
+      } catch (err) {
+        if (err instanceof TypeError && isCrossOriginTarget(target)) {
+          sawCrossOriginNetworkError = true;
+        }
+        // Try next known peer
+      }
+    }
+    if (authError !== null) {
+      throw authError;
+    }
+    if (sawCrossOriginNetworkError) {
+      throw new WebBrainConnectError(CORS_CONNECT_ERROR_MESSAGE, true);
+    }
+    throw new WebBrainConnectError(UNAVAILABLE_CONNECT_ERROR_MESSAGE, false);
+  }
+
+  private async jsonRequest<T>(path: string, body?: unknown): Promise<T> {
+    await this.locate();
+    const url = `${this.baseUrl}${path}`;
+    let res: Response;
+    try {
+      res = await fetch(url, {
+        method: body === undefined ? "GET" : "POST",
+        headers: this.headers(body === undefined ? {} : { "Content-Type": "application/json" }),
+        redirect: "error",
+        ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        signal: AbortSignal.timeout(15000),
+      });
+    } catch (err) {
+      wrapFetchTypeError(err, url);
+    }
+    if (isAuthStatus(res.status)) {
+      throw await parseAuthErrorFromResponse(res);
+    }
+    const parsed = await res.json().catch(() => ({}));
+    if (!res.ok) {
+      const serverMsg =
+        (typeof (parsed as any)?.message === "string" && (parsed as any).message.trim()) ||
+        (typeof (parsed as any)?.error === "string" && (parsed as any).error.trim()) ||
+        undefined;
+      throw new Error(serverMsg || `HTTP ${res.status}`);
+    }
+    return parsed as T;
+  }
+
+  async listSessions(): Promise<BrainSessionSummary[]> {
+    const res = await this.jsonRequest<{ sessions: BrainSessionSummary[] }>("/sessions");
+    return res.sessions ?? [];
+  }
+
+  async createSession(config: Record<string, unknown> = {}): Promise<string> {
+    const res = await this.jsonRequest<{ sessionId: string }>("/sessions", { config });
+    return res.sessionId;
+  }
+
+  async sendInput(
+    sessionId: string,
+    text: string,
+    operationId: string,
+    lane?: "steer" | "followUp",
+  ): Promise<void> {
+    await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/input`, {
+      text,
+      operationId,
+      ...(lane ? { lane } : {}),
+    });
+  }
+
+  async abortSession(sessionId: string): Promise<void> {
+    await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/abort`, {});
+  }
+
+  async clearQueue(sessionId: string, operationId: string): Promise<void> {
+    await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/clear-queue`, { operationId });
+  }
+
+  async configureSession(sessionId: string, changes: Record<string, unknown>): Promise<Record<string, any>> {
+    return this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/config`, changes);
+  }
+
+  async fetchModels(): Promise<BrainCatalog> {
+    return this.jsonRequest<BrainCatalog>("/models");
+  }
+
+  async fetchNodes(probe = true): Promise<BrainNodeInfo[]> {
+    const res = await this.jsonRequest<{ nodes: BrainNodeInfo[] }>(`/nodes${probe ? "?probe=1" : ""}`);
+    return res.nodes ?? [];
+  }
+
+  async onboardStatus(): Promise<OnboardStatus> {
+    return this.jsonRequest<OnboardStatus>("/onboard/status");
+  }
+
+  async onboardInvite(): Promise<OnboardInviteResult> {
+    return this.jsonRequest<OnboardInviteResult>("/onboard/invite", {});
+  }
+
+  async onboardRevoke(invite?: string): Promise<OnboardStatus> {
+    return this.jsonRequest<OnboardStatus>("/onboard/revoke", invite ? { invite } : { all: true });
+  }
+
+  async fetchMediaBlobUrl(sessionId: string, node: string, remotePath: string, signal?: AbortSignal): Promise<string> {
+    await this.locate();
+    const url = `${this.baseUrl}/sessions/${encodeURIComponent(sessionId)}/media?node=${encodeURIComponent(node)}&path=${encodeURIComponent(remotePath)}`;
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: this.headers(), redirect: "error", signal });
+    } catch (err) {
+      wrapFetchTypeError(err, url, signal);
+    }
+    if (isAuthStatus(res.status)) {
+      throw await parseAuthErrorFromResponse(res);
+    }
+    if (!res.ok) {
+      throw new Error(`Media fetch failed (${res.status})`);
+    }
+    const blob = await res.blob();
+    return URL.createObjectURL(blob);
+  }
+
+  /**
+   * Subscribe to the session's AG-UI SSE stream with automatic leader
+   * discovery, activation monitoring, and failover reconnection.
+   */
+  subscribeSession(sessionId: string, callbacks: SubscribeCallbacks): () => void {
+    const lifetime = new AbortController();
+
+    let backoffMs = SSE_BACKOFF_INITIAL_MS;
+    let reportedConnectErr: string | null = null;
+
+    void (async () => {
+      while (!lifetime.signal.aborted) {
+        const conn = new AbortController();
+        const abortConn = () => conn.abort();
+        lifetime.signal.addEventListener("abort", abortConn, { once: true });
+        let monitor: ReturnType<typeof globalThis.setInterval> | undefined;
+        let checking = false;
+        let consecutiveHealthFailures = 0;
+        let authFailedError: WebBrainAuthError | null = null;
+        let reportedUnauthorized = false;
+        let stopReconnectLoop = false;
+        const MAX_TRANSIENT_HEALTH_FAILURES = 3;
+
+        const emitUnauthorizedOnce = (err: WebBrainAuthError) => {
+          stopReconnectLoop = true;
+          if (reportedUnauthorized || lifetime.signal.aborted) return;
+          reportedUnauthorized = true;
+          callbacks.onStatus("unauthorized");
+          callbacks.onAuthError?.(err);
+        };
+
+        try {
+          callbacks.onStatus("reconnecting");
+          const health = await this.locate();
+          if (lifetime.signal.aborted) break;
+          const activationId = health.activationId;
+          const base = this.baseUrl;
+
+          const eventsUrl = `${base}/sessions/${encodeURIComponent(sessionId)}/events`;
+          let res: Response;
+          try {
+            res = await fetch(eventsUrl, {
+              headers: this.headers(),
+              redirect: "error",
+              signal: conn.signal,
+            });
+          } catch (err) {
+            wrapFetchTypeError(err, eventsUrl, conn.signal);
+          }
+          if (isAuthStatus(res.status)) {
+            throw await parseAuthErrorFromResponse(res);
+          }
+          if (!res.ok || !res.body) {
+            await res.body?.cancel().catch(() => {});
+            throw new Error(`SSE HTTP ${res.status}`);
+          }
+          if (conn.signal.aborted || lifetime.signal.aborted) {
+            await res.body.cancel().catch(() => {});
+            break;
+          }
+
+          reportedConnectErr = null;
+          callbacks.onStatus("connected", health);
+          const reader = res.body.getReader();
+
+          monitor = globalThis.setInterval(() => {
+            if (checking || conn.signal.aborted || lifetime.signal.aborted) return;
+            checking = true;
+            void fetch(`${base}/health`, { headers: this.headers(), redirect: "error", signal: AbortSignal.timeout(2000) })
+              .then(async (r) => {
+                if (conn.signal.aborted || lifetime.signal.aborted) return;
+                if (isAuthStatus(r.status)) {
+                  const err = await parseAuthErrorFromResponse(r);
+                  if (!conn.signal.aborted && !lifetime.signal.aborted) {
+                    authFailedError ??= err;
+                    conn.abort();
+                  }
+                  return;
+                }
+                if (r.status === 503) {
+                  conn.abort();
+                  return;
+                }
+                if (!r.ok) {
+                  consecutiveHealthFailures++;
+                  if (consecutiveHealthFailures >= MAX_TRANSIENT_HEALTH_FAILURES) {
+                    conn.abort();
+                  }
+                  return;
+                }
+                const cur = (await r.json()) as BrainHealth;
+                if (conn.signal.aborted || lifetime.signal.aborted) return;
+                consecutiveHealthFailures = 0;
+                if (!cur.executable || cur.activationId !== activationId) {
+                  conn.abort();
+                }
+              })
+              .catch(() => {
+                if (conn.signal.aborted || lifetime.signal.aborted) return;
+                consecutiveHealthFailures++;
+                if (consecutiveHealthFailures >= MAX_TRANSIENT_HEALTH_FAILURES) {
+                  conn.abort();
+                }
+              })
+              .finally(() => {
+                checking = false;
+              });
+          }, 1500);
+
+          const decoder = new TextDecoder();
+          let pending = "";
+          try {
+            while (!conn.signal.aborted && !lifetime.signal.aborted) {
+              const { value, done } = await reader.read();
+              if (conn.signal.aborted || lifetime.signal.aborted) break;
+              pending += decoder.decode(value, { stream: !done });
+              let nl: number;
+              while ((nl = pending.indexOf("\n")) >= 0) {
+                const line = pending.slice(0, nl);
+                pending = pending.slice(nl + 1);
+                if (!line.startsWith("data: ")) continue;
+                try {
+                  const parsed = JSON.parse(line.slice(6));
+                  backoffMs = SSE_BACKOFF_INITIAL_MS;
+                  consecutiveHealthFailures = 0;
+                  callbacks.onEvent(parsed);
+                } catch {
+                  // Ignore malformed frame
+                }
+              }
+              if (done) break;
+            }
+          } finally {
+            await reader.cancel().catch(() => {});
+          }
+
+          if (authFailedError !== null) {
+            emitUnauthorizedOnce(authFailedError);
+            break;
+          }
+        } catch (err) {
+          if (err instanceof WebBrainAuthError) {
+            emitUnauthorizedOnce(err);
+            break;
+          }
+          if (authFailedError !== null) {
+            emitUnauthorizedOnce(authFailedError);
+            break;
+          }
+          if (!lifetime.signal.aborted) {
+            callbacks.onStatus("offline");
+            if (err instanceof WebBrainConnectError && err.needsSettings && err.message !== reportedConnectErr) {
+              reportedConnectErr = err.message;
+              callbacks.onConnectError?.(err);
+            }
+          }
+        } finally {
+          if (monitor !== undefined) globalThis.clearInterval(monitor);
+          conn.abort();
+          lifetime.signal.removeEventListener("abort", abortConn);
+        }
+
+        if (stopReconnectLoop || authFailedError !== null) {
+          if (authFailedError !== null) {
+            emitUnauthorizedOnce(authFailedError);
+          }
+          break;
+        }
+
+        if (!lifetime.signal.aborted) {
+          const delay = backoffMs;
+          backoffMs = Math.min(SSE_BACKOFF_MAX_MS, backoffMs * 2);
+          await new Promise<void>((resolve) => {
+            const done = () => {
+              globalThis.clearTimeout(timer);
+              lifetime.signal.removeEventListener("abort", done);
+              resolve();
+            };
+            const timer = globalThis.setTimeout(done, delay);
+            lifetime.signal.addEventListener("abort", done, { once: true });
+          });
+        }
+      }
+    })();
+
+    return () => {
+      lifetime.abort();
+    };
+  }
+}

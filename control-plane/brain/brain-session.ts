@@ -1,0 +1,1038 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  validateToolArguments,
+  type Api,
+  type AssistantMessage,
+  type Context,
+  type Message,
+  type Model,
+  type ModelThinkingLevel,
+  type ThinkingLevel,
+  type ToolCall,
+} from "@earendil-works/pi-ai";
+import {
+  createHecatosToolContext,
+  toPiAiTool,
+  type HecatosSessionWaitResult,
+  type HecatosToolContext,
+  type HecatosToolRegistry,
+} from "../runtime/tool-contract.ts";
+import {
+  attachCommittedMessageReceipt,
+  committedMessageReceipt,
+  type CommittedProjection,
+  type ProjectionAttachableSession,
+} from "./committed-projection.ts";
+import type { LlmProvider, LlmStreamFn } from "./llm-provider.ts";
+import { withToolStageContext } from "./managed-runtime.ts";
+import { notifyCommandSlotSettled } from "../node-gateway.ts";
+import { StageCoordinator, StageHeadConflictError } from "./stage-coordinator.ts";
+import { eventBatchSize, StageConflictError, type CompactContextResult, type QueueLane, type StageReceipt } from "./stage-store.ts";
+import {
+  buildDeterministicCompactionSummary,
+  estimateHistoryTokens,
+  generateCompactionSummaryMessage,
+  selectCompactionCutPlan,
+} from "./context-compaction.ts";
+import { convertHistoryToLlmMessages, toUserContentBlocks } from "./history-messages.ts";
+import { BRAIN_INTERNAL_CUSTOM_TOKEN, TRUSTED_CUSTOM_TYPES } from "./untrusted-tags.ts";
+import { invocationId, latestToolInvocation, toolInvocations } from "./tool-invocations.ts";
+
+export { BRAIN_INTERNAL_CUSTOM_TOKEN, buildDeterministicCompactionSummary, convertHistoryToLlmMessages };
+
+export interface BrainBackendGuards {
+  assertReady: () => Promise<void>;
+  assertExecution: () => void;
+  assertDispatchReady: () => Promise<void>;
+  canConsumeQueue: (lane: QueueLane) => boolean;
+}
+
+export interface BrainToolGateResult {
+  block?: boolean;
+  reason?: string;
+  terminate?: boolean;
+}
+
+export interface BrainSessionCompactionOptions {
+  enabled?: boolean | (() => boolean);
+  maxHotMessages?: number;
+  keepRecentMessages?: number;
+  thresholdRatio?: number;
+  summaryTimeoutMs?: number;
+  onCompacted?: (result: CompactContextResult) => void;
+}
+
+export interface BrainSessionOptions {
+  sessionId: string;
+  cwd: string;
+  projection: CommittedProjection;
+  coordinator: StageCoordinator;
+  llmProvider: LlmProvider;
+  toolRegistry: HecatosToolRegistry;
+  activeTools: string[];
+  model?: Model<Api>;
+  thinkingLevel?: ModelThinkingLevel;
+  systemPrompt: string;
+  formatSystemPrompt?: (prompt: string) => string;
+  backend: BrainBackendGuards;
+  compaction?: BrainSessionCompactionOptions;
+  transformContext?: (messages: any[]) => Promise<any[]>;
+  beforeToolCall?: (
+    event: { toolCallId: string; toolName: string; input: any },
+    ctx: HecatosToolContext,
+  ) => Promise<BrainToolGateResult | undefined>;
+}
+
+function sha256Text(text: string): string {
+  return createHash("sha256").update(text).digest("hex");
+}
+
+function sha256Json(value: unknown): string {
+  return sha256Text(JSON.stringify(value) ?? "null");
+}
+
+function abortError(): Error {
+  const err = new Error("Aborted");
+  err.name = "AbortError";
+  return err;
+}
+
+function isAbortError(error: unknown): boolean {
+  return error instanceof Error && (error.name === "AbortError" || error.message === "Aborted");
+}
+
+function isInfrastructureBarrierError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let hop = 0; hop <= 2 && cur && typeof cur === "object"; hop++) {
+    const code = (cur as any).code;
+    if (
+      code === "STAGE_COMMIT_UNAVAILABLE"
+      || code === "STAGE_COMMIT_CONFLICT"
+      || code === "NODE_OUTCOME_UNKNOWN"
+    ) {
+      return true;
+    }
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+function createErrorAssistantMessage(model: Model<Api>, errorMessage: string, stopReason: "error" | "aborted"): AssistantMessage {
+  return {
+    role: "assistant",
+    content: [{ type: "text", text: "" }],
+    api: model.api,
+    provider: model.provider,
+    model: model.id,
+    usage: {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+    },
+    stopReason,
+    errorMessage,
+    timestamp: Date.now(),
+  };
+}
+
+/**
+ * Native Raft-first BrainSession: zero Pi SDK patches, single authoritative
+ * projection, write-before-side-effect stage barriers, and native event inbox.
+ */
+export class BrainSession implements ProjectionAttachableSession {
+  readonly sessionId: string;
+  readonly cwd: string;
+  readonly projection: CommittedProjection;
+  readonly coordinator: StageCoordinator;
+  private _llmProvider: LlmProvider;
+  readonly toolRegistry: HecatosToolRegistry;
+  readonly backend: BrainBackendGuards;
+
+  private _model: Model<Api> | undefined;
+  private _thinkingLevel: ModelThinkingLevel;
+  private _systemPrompt: string;
+  private _activeTools: string[];
+  private _isStreaming = false;
+  private _activated = false;
+  private _disposed = false;
+  private _pendingQueueTakeOpId?: string;
+  private _turnAbort?: AbortController;
+  private _activeRun?: Promise<void>;
+  private _waiter?: {
+    resolve: (result: HecatosSessionWaitResult) => void;
+    reject: (error: Error) => void;
+    startedAt: number;
+    timer: ReturnType<typeof setTimeout>;
+    cleanup: () => void;
+  };
+  private readonly listeners = new Set<(event: any) => void>();
+  private readonly formatSystemPrompt?: (prompt: string) => string;
+  private readonly transformContext?: (messages: any[]) => Promise<any[]>;
+  private readonly beforeToolCall?: BrainSessionOptions["beforeToolCall"];
+  private readonly _compactionEnabled: boolean | (() => boolean);
+  private readonly _maxHotMessages: number;
+  private readonly _keepRecentMessages: number;
+  private readonly _compactionThresholdRatio: number;
+  private readonly _summaryTimeoutMs: number;
+  private readonly _onCompacted?: (result: CompactContextResult) => void;
+  private _lastCompactedHead = 0;
+
+  /** Lightweight agent facade for test stream/auth hooks and state inspection. */
+  readonly agent: {
+    streamFunction?: LlmStreamFn;
+    getApiKey?: (provider: string) => Promise<string | undefined>;
+    readonly state: {
+      messages: any[];
+      model: Model<Api> | undefined;
+      thinkingLevel: ModelThinkingLevel;
+      systemPrompt: string;
+      readonly tools: any[];
+    };
+    abort: () => void;
+  };
+
+  constructor(options: BrainSessionOptions) {
+    this.sessionId = options.sessionId;
+    this.cwd = options.cwd;
+    this.projection = options.projection;
+    this.coordinator = options.coordinator;
+    this._llmProvider = options.llmProvider;
+    this.toolRegistry = options.toolRegistry;
+    this.backend = options.backend;
+    this._model = options.model;
+    this._thinkingLevel = options.thinkingLevel ?? "off";
+    this.formatSystemPrompt = options.formatSystemPrompt;
+    this._systemPrompt = this.formatSystemPrompt
+      ? this.formatSystemPrompt(options.systemPrompt)
+      : options.systemPrompt;
+    this._activeTools = [...options.activeTools];
+    this.transformContext = options.transformContext;
+    this.beforeToolCall = options.beforeToolCall;
+    this._compactionEnabled = options.compaction?.enabled ?? true;
+    this._maxHotMessages = options.compaction?.maxHotMessages ?? 80;
+    this._keepRecentMessages = options.compaction?.keepRecentMessages ?? 6;
+    this._compactionThresholdRatio = options.compaction?.thresholdRatio ?? 0.75;
+    this._summaryTimeoutMs = options.compaction?.summaryTimeoutMs ?? 20_000;
+    this._onCompacted = options.compaction?.onCompacted;
+
+    const self = this;
+    this.agent = {
+      streamFunction: undefined,
+      getApiKey: undefined,
+      state: {
+        get messages() { return self.projection.history; },
+        set messages(_v: any[]) { /* Authoritative history lives in CommittedProjection. */ },
+        get model() { return self._model; },
+        set model(v: Model<Api> | undefined) { self._model = v; },
+        get thinkingLevel() { return self._thinkingLevel; },
+        set thinkingLevel(v: ModelThinkingLevel) { self._thinkingLevel = v; },
+        get systemPrompt() { return self._systemPrompt; },
+        set systemPrompt(v: string) { self._systemPrompt = v; },
+        get tools() { return self.toolRegistry.list(self._activeTools); },
+      },
+      abort: () => {
+        void self.abort();
+      },
+    };
+  }
+
+  get model(): Model<Api> | undefined { return this._model; }
+  get thinkingLevel(): ModelThinkingLevel { return this._thinkingLevel; }
+  get systemPrompt(): string { return this._systemPrompt; }
+  get isStreaming(): boolean { return this._isStreaming; }
+  get isIdle(): boolean { return !this._isStreaming && !this._waiter; }
+  get messages(): any[] { return this.projection.history; }
+  get llmProvider(): LlmProvider { return this._llmProvider; }
+  setLlmProvider(provider: LlmProvider): void { this._llmProvider = provider; }
+
+  getActiveToolNames(): string[] {
+    return [...this._activeTools];
+  }
+
+  setActiveToolsByName(names: string[]): void {
+    this._activeTools = [...names];
+  }
+
+  syncFromProjection(projection: CommittedProjection): void {
+    if (projection.config.model) this._model = projection.config.model;
+    if (projection.config.thinkingLevel) this._thinkingLevel = projection.config.thinkingLevel;
+    if (Array.isArray(projection.config.tools)) this._activeTools = [...projection.config.tools];
+    if (typeof projection.config.systemPrompt === "string") {
+      this._systemPrompt = this.formatSystemPrompt
+        ? this.formatSystemPrompt(projection.config.systemPrompt)
+        : projection.config.systemPrompt;
+    }
+  }
+
+  subscribe(listener: (event: any) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private emit(event: any): void {
+    for (const listener of [...this.listeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Subscriber errors must not break the Raft turn loop.
+      }
+    }
+  }
+
+  activateCommittedSession(): void {
+    this._activated = true;
+  }
+
+  private _wakeSeq = 0;
+
+  private wakeWaiter(reason: "event" | "user_input"): void {
+    this._wakeSeq++;
+    const w = this._waiter;
+    if (!w) return;
+    this._waiter = undefined;
+    w.cleanup();
+    w.resolve({ reason, waitedMs: Math.max(0, Date.now() - w.startedAt) });
+  }
+
+  async waitForSessionEvent(timeoutMs: number, signal?: AbortSignal): Promise<HecatosSessionWaitResult> {
+    if (signal?.aborted) throw abortError();
+    const startedAt = Date.now();
+    for (;;) {
+      const seqBefore = this._wakeSeq;
+      if (signal?.aborted) throw abortError();
+      const queue = await this.coordinator.readQueue(this.sessionId, "main");
+      if (signal?.aborted) throw abortError();
+      if (queue.steer.length > 0) return { reason: "user_input", waitedMs: Math.max(0, Date.now() - startedAt) };
+      if (queue.events.length > 0) return { reason: "event", waitedMs: Math.max(0, Date.now() - startedAt) };
+      if (this._wakeSeq !== seqBefore) continue;
+
+      const remainingMs = Math.max(0, timeoutMs - (Date.now() - startedAt));
+      if (remainingMs === 0) return { reason: "timeout", waitedMs: Math.max(0, Date.now() - startedAt) };
+
+      return new Promise<HecatosSessionWaitResult>((resolve, reject) => {
+        const cleanup = () => {
+          clearTimeout(timer);
+          signal?.removeEventListener("abort", onAbort);
+        };
+        const onAbort = () => {
+          if (this._waiter?.resolve === resolve) this._waiter = undefined;
+          cleanup();
+          reject(abortError());
+        };
+        const timer = setTimeout(() => {
+          if (this._waiter?.resolve === resolve) this._waiter = undefined;
+          cleanup();
+          resolve({ reason: "timeout", waitedMs: Math.max(0, Date.now() - startedAt) });
+        }, remainingMs);
+        signal?.addEventListener("abort", onAbort, { once: true });
+        this._waiter = { resolve, reject, startedAt, timer, cleanup };
+      });
+    }
+  }
+
+  async steer(
+    text: string,
+    images?: any[],
+    options?: { operationId?: string; timestamp?: number },
+  ): Promise<void> {
+    const message = {
+      role: "user",
+      content: [{ type: "text", text }, ...(images ?? [])],
+      timestamp: options?.timestamp ?? Date.now(),
+    };
+    await this.coordinator.enqueueQueuedMessage(
+      this.sessionId,
+      "main",
+      "steer",
+      message,
+      options?.operationId ?? randomUUID(),
+      text,
+    );
+    this.wakeWaiter("user_input");
+  }
+
+  async followUp(
+    text: string,
+    images?: any[],
+    options?: { operationId?: string; timestamp?: number },
+  ): Promise<void> {
+    const message = {
+      role: "user",
+      content: [{ type: "text", text }, ...(images ?? [])],
+      timestamp: options?.timestamp ?? Date.now(),
+    };
+    await this.coordinator.enqueueQueuedMessage(
+      this.sessionId,
+      "main",
+      "followUp",
+      message,
+      options?.operationId ?? randomUUID(),
+      text,
+    );
+  }
+
+  async postEvent(
+    message: { customType: string; content: any; display?: boolean; details?: any; timestamp?: number },
+    options?: { deliveryId?: string; timestamp?: number },
+  ): Promise<{ sessionId: string; deliveryId: string; accepted: true }> {
+    this.backend.assertExecution();
+    if (TRUSTED_CUSTOM_TYPES.has(String(message.customType ?? ""))) {
+      throw new Error(`Reserved internal customType "${message.customType}" cannot be posted via external postEvent`);
+    }
+    const deliveryId = options?.deliveryId
+      ?? (typeof message.details?.deliveryId === "string" ? message.details.deliveryId : undefined)
+      ?? `event-${randomUUID()}`;
+    const timestamp = options?.timestamp
+      ?? (typeof message.details?.deliveryTimestamp === "number" ? message.details.deliveryTimestamp : undefined)
+      ?? message.timestamp
+      ?? Date.now();
+    const customMsg = {
+      role: "custom",
+      customType: message.customType,
+      content: message.content,
+      display: message.display ?? true,
+      details: message.details,
+      timestamp,
+    };
+    const existing = await this.coordinator.lookupQueuedEvent(deliveryId);
+    if (!existing) {
+      await this.coordinator.enqueueQueuedMessage(this.sessionId, "main", "events", customMsg, deliveryId);
+      this.wakeWaiter("event");
+    }
+    return { sessionId: this.sessionId, deliveryId, accepted: true };
+  }
+
+  async sendCustomMessage(
+    message: { customType: string; content: any; display?: boolean; details?: any; timestamp?: number },
+    options?: { triggerTurn?: boolean; deliverAs?: string; internalAuthToken?: symbol },
+  ): Promise<void> {
+    this.backend.assertExecution();
+    const customTypeStr = String(message.customType ?? "");
+    if (customTypeStr === "context-compaction") {
+      throw new Error(`Reserved customType "context-compaction" can only be produced by session compaction`);
+    }
+    if (customTypeStr === "brain-takeover" && options?.internalAuthToken !== BRAIN_INTERNAL_CUSTOM_TOKEN) {
+      throw new Error(`Reserved customType "brain-takeover" requires internal Brain Host authorization`);
+    }
+    const details = message.details as Record<string, any> | undefined;
+    const watcherMessage = ["node-bg-result", "node-worker-result", "node-worker-input-required"].includes(String(message.customType));
+    const deliveryId = watcherMessage && typeof details?.deliveryId === "string" && details.deliveryId.startsWith("watcher-")
+      ? details.deliveryId
+      : undefined;
+    const timestamp = deliveryId && typeof details?.deliveryTimestamp === "number" && Number.isSafeInteger(details.deliveryTimestamp)
+      ? details.deliveryTimestamp
+      : (message.timestamp ?? Date.now());
+    const customMsg = {
+      role: "custom",
+      customType: message.customType,
+      content: message.content,
+      display: message.display ?? true,
+      details: message.details,
+      timestamp,
+    };
+    const immediate = options?.triggerTurn !== false;
+    const receipt = await this.coordinator.commit(
+      this.sessionId,
+      "main",
+      "external_event",
+      customMsg,
+      immediate ? customMsg : undefined,
+      deliveryId ? `${this.sessionId}:external:${deliveryId}` : undefined,
+    );
+    if (immediate) {
+      this.emitMessageEnd(customMsg, receipt);
+    }
+    if (options?.triggerTurn) {
+      await this.runTurnLoop();
+    }
+  }
+
+  async clearQueueCommitted(operationId?: string): Promise<{ steering: string[]; followUp: string[] }> {
+    this.backend.assertExecution();
+    const receipt = await this.coordinator.clearQueuedUserMessages(
+      this.sessionId,
+      "main",
+      operationId ?? randomUUID(),
+    );
+    if (receipt.queueEffect?.kind === "clear") {
+      return { steering: [...receipt.queueEffect.steering], followUp: [...receipt.queueEffect.followUp] };
+    }
+    return { steering: [], followUp: [] };
+  }
+
+  private async takeNextQueueBatch(allowFollowUp = true): Promise<boolean> {
+    if (this._disposed) return false;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (this._disposed) return false;
+      const queue = await this.coordinator.readQueue(this.sessionId, "main");
+      let lane: QueueLane | undefined;
+      let itemIds: string[] = [];
+
+      // Match Raft FSM / StageStore priority: steer ALWAYS precedes events and followUp.
+      if (queue.steer.length > 0) {
+        if (this.backend.canConsumeQueue("steer")) {
+          lane = "steer";
+          const all = queue.modes?.steer === "all";
+          itemIds = all ? queue.steer.map((i) => i.itemId) : [queue.steer[0].itemId];
+        }
+      } else if (queue.events.length > 0 && this.backend.canConsumeQueue("events")) {
+        lane = "events";
+        const count = eventBatchSize(queue.events);
+        itemIds = queue.events.slice(0, count).map((i) => i.itemId);
+      } else if (allowFollowUp && queue.followUp.length > 0 && this.backend.canConsumeQueue("followUp")) {
+        lane = "followUp";
+        const all = queue.modes?.followUp === "all";
+        itemIds = all ? queue.followUp.map((i) => i.itemId) : [queue.followUp[0].itemId];
+      }
+
+      if (!lane || itemIds.length === 0) return false;
+
+      const opId = `${this.sessionId}:take:${lane}:${randomUUID()}`;
+      this._pendingQueueTakeOpId = opId;
+      try {
+        const receipt = await this.coordinator.takeQueuedMessages(this.sessionId, "main", lane, itemIds, opId);
+        this._pendingQueueTakeOpId = undefined;
+        this.emitTakenMessages(receipt);
+        return true;
+      } catch (error) {
+        // Only clear _pendingQueueTakeOpId on a definitive StageConflictError (never committed).
+        // On StageCommitUnavailableError (lost ACK), retain _pendingQueueTakeOpId so
+        // resumePendingQueueTake() can reconcile the confirmed receipt on recovery.
+        if (error instanceof StageConflictError) {
+          this._pendingQueueTakeOpId = undefined;
+          if (
+            attempt < 2 &&
+            !(error instanceof StageHeadConflictError) &&
+            /steer queue has priority|does not match (?:the )?committed queue head/i.test(error.message)
+          ) {
+            continue;
+          }
+        }
+        throw error;
+      }
+    }
+    return false;
+  }
+
+  private emitTakenMessages(receipt: StageReceipt): void {
+    if (receipt.queueEffect?.kind !== "take") return;
+    for (const item of receipt.queueEffect.items) {
+      this.emitMessageEnd(item.message, receipt, item.itemId);
+    }
+  }
+
+  private emitMessageEnd(message: unknown, receipt?: StageReceipt, itemId?: string): void {
+    if (!message || typeof message !== "object") return;
+    if (receipt && !committedMessageReceipt(message)) {
+      attachCommittedMessageReceipt(message, receipt.stageId, receipt.index, itemId);
+    }
+    this.emit({ type: "message_end", message });
+  }
+
+  async resumePendingQueueTake(autoRun = true): Promise<boolean> {
+    if (!this._pendingQueueTakeOpId || this._isStreaming || this._disposed) return false;
+    const stageId = this._pendingQueueTakeOpId;
+    const confirmed = this.projection.stages.find((s) => s.stage.stageId === stageId);
+    this._pendingQueueTakeOpId = undefined;
+    if (!confirmed || confirmed.receipt.queueEffect?.kind !== "take" || confirmed.receipt.queueEffect.items.length === 0) {
+      return false;
+    }
+    this.emitTakenMessages(confirmed.receipt);
+    if (autoRun) {
+      await this.runTurnLoop();
+    }
+    return true;
+  }
+
+  async continueTurn(): Promise<void> {
+    if (this._isStreaming || this._disposed) return;
+    await this.runTurnLoop();
+  }
+
+  async resumeCommittedQueue(): Promise<boolean> {
+    if (!this._activated || this._isStreaming || this._disposed) return false;
+    this.backend.assertExecution();
+    const took = await this.takeNextQueueBatch();
+    if (!took) return false;
+    await this.runTurnLoop();
+    return true;
+  }
+
+  async abort(): Promise<void> {
+    if (this._waiter) {
+      const w = this._waiter;
+      this._waiter = undefined;
+      w.cleanup();
+      w.reject(abortError());
+    }
+    this._turnAbort?.abort();
+    const running = this._activeRun;
+    if (running) {
+      await running.catch(() => {});
+    }
+  }
+
+  dispose(): void {
+    this._disposed = true;
+    this._activated = false;
+    if (this._waiter) {
+      const w = this._waiter;
+      this._waiter = undefined;
+      w.cleanup();
+      w.reject(abortError());
+    }
+    this._turnAbort?.abort();
+    this.listeners.clear();
+  }
+
+  private buildToolContext(): HecatosToolContext {
+    return createHecatosToolContext({
+      sessionId: this.sessionId,
+      cwd: this.cwd,
+      model: this._model,
+      getBranch: () => this.projection.manager.getBranch(),
+      hasUI: false,
+      resolveModel: (provider, id) => this.llmProvider.getModel(provider, id),
+      waitForSessionEvent: (timeoutMs, signal) => this.waitForSessionEvent(timeoutMs, signal),
+    });
+  }
+
+  private runTurnLoop(): Promise<void> {
+    if (this._activeRun) return this._activeRun;
+    const task = this.executeTurnLoop().finally(() => {
+      if (this._activeRun === task) this._activeRun = undefined;
+    });
+    this._activeRun = task;
+    return task;
+  }
+
+  private async executeTurnLoop(): Promise<void> {
+    if (this._disposed) return;
+    this._isStreaming = true;
+    const controller = new AbortController();
+    this._turnAbort = controller;
+    const signal = controller.signal;
+    this.emit({ type: "agent_start" });
+
+    try {
+      while (!signal.aborted && !this._disposed) {
+        await this.backend.assertReady();
+        this.backend.assertExecution();
+        const model = this._model;
+        if (!model) throw new Error("managed session needs an available model before execution");
+
+        await this.maybeCompactContext(model, signal);
+        if (signal.aborted || this._disposed) break;
+
+        let historyMessages = structuredClone(this.projection.history);
+        if (this.transformContext) {
+          historyMessages = await this.transformContext(historyMessages);
+        }
+        const llmMessages = convertHistoryToLlmMessages(historyMessages);
+        const tools = this.toolRegistry.toPiAiTools(this._activeTools);
+        const context: Context = {
+          systemPrompt: this._systemPrompt,
+          messages: llmMessages,
+          ...(tools.length > 0 ? { tools } : {}),
+        };
+        const reasoning: ThinkingLevel | undefined = this._thinkingLevel && this._thinkingLevel !== "off"
+          ? this._thinkingLevel as ThinkingLevel
+          : undefined;
+
+        // 1. Commit generation_context stage BEFORE provider dispatch.
+        const generationCommitment: Record<string, unknown> = {
+          model: {
+            provider: model.provider,
+            id: model.id,
+            api: model.api,
+            ...(model.baseUrl ? { baseUrl: model.baseUrl } : {}),
+          },
+          ...(reasoning !== undefined ? { reasoning } : {}),
+          historyHead: this.projection.index,
+          messageCount: llmMessages.length,
+          messagesSha256: sha256Json(llmMessages),
+          systemPromptSha256: sha256Text(this._systemPrompt),
+          toolNames: [...this._activeTools],
+          toolsSha256: sha256Json(tools),
+        };
+        await this.coordinator.commit(
+          this.sessionId,
+          "main",
+          "generation_context",
+          generationCommitment,
+        );
+
+        // 2. Async auth resolution (with post-auth dispatch fencing).
+        // Do NOT pass auth.auth.apiKey as an override when using llmProvider.stream():
+        // pi-ai treats an explicit apiKey override as short-circuiting OAuth toAuth(),
+        // which would drop OAuth-derived baseUrl/headers (e.g. GitHub Copilot proxy-ep).
+        let apiKey: string | undefined;
+        let authError: AssistantMessage | undefined;
+        try {
+          if (typeof this.agent.getApiKey === "function") {
+            apiKey = await this.agent.getApiKey(model.provider);
+          } else if (!this.agent.streamFunction) {
+            await this.llmProvider.getAuth(model);
+          }
+        } catch (error) {
+          if (signal.aborted || this._disposed || isAbortError(error)) {
+            break;
+          }
+          if (isInfrastructureBarrierError(error)) {
+            throw error;
+          }
+          const msg = error instanceof Error ? error.message : String(error);
+          authError = createErrorAssistantMessage(model, msg, "error");
+        }
+        if (signal.aborted || this._disposed) break;
+        await this.backend.assertDispatchReady();
+
+        // 3. Stream assistant response (or surface auth failure as a committed error message).
+        let assistantMsg: AssistantMessage | undefined = authError;
+        let startedMessage = false;
+        if (!assistantMsg) {
+          const streamFn = this.agent.streamFunction ?? ((m, c, o) => this.llmProvider.stream(m, c, o));
+          const eventStream = streamFn(model, context, {
+            reasoning,
+            signal,
+            ...(apiKey !== undefined ? { apiKey } : {}),
+            sessionId: this.sessionId,
+          });
+
+          try {
+            for await (const ev of eventStream) {
+              if (ev.type === "start") {
+                startedMessage = true;
+                this.emit({ type: "message_start", message: ev.partial });
+              } else if (
+                ev.type === "text_start" || ev.type === "text_delta" || ev.type === "text_end"
+                || ev.type === "thinking_start" || ev.type === "thinking_delta" || ev.type === "thinking_end"
+                || ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
+              ) {
+                this.emit({ type: "message_update", assistantMessageEvent: ev, message: ev.partial });
+              } else if (ev.type === "done") {
+                assistantMsg = ev.message;
+              } else if (ev.type === "error") {
+                assistantMsg = ev.error;
+              }
+            }
+            if (!assistantMsg) {
+              assistantMsg = await eventStream.result();
+            }
+          } catch (error) {
+            if (signal.aborted || this._disposed || isAbortError(error)) {
+              break;
+            }
+            if (isInfrastructureBarrierError(error)) {
+              throw error;
+            }
+            const msg = error instanceof Error ? error.message : String(error);
+            assistantMsg = createErrorAssistantMessage(model, msg, "error");
+          }
+        }
+
+        if (!startedMessage && assistantMsg) {
+          this.emit({ type: "message_start", message: assistantMsg });
+        }
+        if (signal.aborted || this._disposed) break;
+        if (!assistantMsg) break;
+
+        // 4. Commit assistant_message stage.
+        this.backend.assertExecution();
+        const assistantReceipt = await this.coordinator.commit(
+          this.sessionId,
+          "main",
+          "assistant_message",
+          assistantMsg,
+          assistantMsg,
+        );
+        const assistantStageId = assistantReceipt.stageId;
+        this.emitMessageEnd(assistantMsg, assistantReceipt);
+
+        if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
+          break;
+        }
+
+        const toolCalls = (Array.isArray(assistantMsg.content) ? assistantMsg.content : [])
+          .filter((b): b is ToolCall => Boolean(b && typeof b === "object" && b.type === "toolCall"));
+
+        if (toolCalls.length === 0) {
+          // Check if higher-priority events/steer arrived while streaming.
+          if (this._activated && !signal.aborted && !this._disposed && await this.takeNextQueueBatch()) {
+            continue;
+          }
+          break;
+        }
+
+        // 5. Execute tool call batch with gate + validation + stage barriers.
+        let terminated = false;
+        for (const tc of toolCalls) {
+          if (signal.aborted || this._disposed) {
+            terminated = true;
+            break;
+          }
+          const callInstanceId = typeof tc.id === "string" ? invocationId(assistantStageId, tc.id) : undefined;
+          const ctx = this.buildToolContext();
+          const tool = this.toolRegistry.get(tc.name);
+          const isToolActive = this._activeTools.includes(tc.name);
+
+          // 5a. Pre-stage gate (e.g., Subagent fail-closed gate: zero Raft dirty write on block).
+          if (this.beforeToolCall) {
+            const verdict = await this.beforeToolCall(
+              { toolCallId: tc.id, toolName: tc.name, input: tc.arguments },
+              ctx,
+            );
+            if (verdict?.block) {
+              const errMsg = verdict.reason || `Tool "${tc.name}" blocked by policy`;
+              await this.commitToolResult(tc.id, tc.name, {
+                content: [{ type: "text", text: errMsg }],
+                details: { blocked: true },
+                isError: true,
+              }, callInstanceId);
+              if (verdict.terminate) {
+                terminated = true;
+                break;
+              }
+              continue;
+            }
+          }
+
+          if (!tool || !isToolActive) {
+            await this.commitToolResult(tc.id, tc.name, {
+              content: [{ type: "text", text: `Tool "${tc.name}" is not available in this session.` }],
+              details: {},
+              isError: true,
+            }, callInstanceId);
+            continue;
+          }
+
+          // 5b. Schema validation before tool_call stage commit.
+          let validatedArgs: any;
+          try {
+            validatedArgs = validateToolArguments(toPiAiTool(tool), tc);
+          } catch (error) {
+            const msg = error instanceof Error ? error.message : String(error);
+            await this.commitToolResult(tc.id, tc.name, {
+              content: [{ type: "text", text: msg }],
+              details: {},
+              isError: true,
+            }, callInstanceId);
+            continue;
+          }
+
+          // 5c. Commit tool_call stage BEFORE executing tool.
+          this.backend.assertExecution();
+          await this.coordinator.commit(
+            this.sessionId,
+            "main",
+            "tool_call",
+            {
+              ...(callInstanceId ? { callInstanceId } : {}),
+              toolCallId: tc.id,
+              toolName: tc.name,
+              input: validatedArgs,
+            },
+            undefined,
+            `${this.sessionId}:tool:${callInstanceId ?? tc.id}`,
+          );
+
+          this.emit({ type: "tool_execution_start", toolCallId: tc.id, toolName: tc.name, args: validatedArgs });
+
+          // 5d. Execute tool and commit tool_result; always notify command-lane slot settlement.
+          let result: { content: any[]; details?: any; isError?: boolean };
+          try {
+            try {
+              result = await withToolStageContext(
+                this.sessionId,
+                tc.id,
+                () => tool.execute(
+                  tc.id,
+                  validatedArgs,
+                  signal,
+                  (partial) => this.emit({ type: "tool_execution_update", toolCallId: tc.id, toolName: tc.name, partialResult: partial }),
+                  ctx,
+                ),
+                callInstanceId,
+              );
+            } catch (error) {
+              if (isInfrastructureBarrierError(error)) {
+                throw error;
+              }
+              if (tc.name === "session_wait" && (signal.aborted || isAbortError(error))) {
+                const interruptedMsg = {
+                  role: "toolResult",
+                  toolCallId: tc.id,
+                  ...(callInstanceId ? { callInstanceId } : {}),
+                  toolName: tc.name,
+                  content: [{ type: "text", text: "Session wait interrupted." }],
+                  details: { interrupted: true },
+                  isError: true,
+                  timestamp: Date.now(),
+                };
+                if (!this._disposed) {
+                  this.emit({
+                    type: "tool_execution_end",
+                    toolCallId: tc.id,
+                    toolName: tc.name,
+                    result: { content: interruptedMsg.content, details: interruptedMsg.details, isError: true },
+                    isError: true,
+                  });
+                  try {
+                    const waitReceipt = await this.coordinator.commit(
+                      this.sessionId,
+                      "main",
+                      "tool_result",
+                      interruptedMsg,
+                      interruptedMsg,
+                      `${this.sessionId}:wait-interrupted:${callInstanceId ?? tc.id}`,
+                    );
+                    this.emitMessageEnd(interruptedMsg, waitReceipt);
+                  } catch {
+                    // Best-effort on shutdown/abort.
+                  }
+                }
+                terminated = true;
+                break;
+              }
+              if (signal.aborted || this._disposed || isAbortError(error)) {
+                terminated = true;
+                break;
+              }
+              result = {
+                content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
+                details: {},
+                isError: true,
+              };
+            }
+
+            if (this._disposed) {
+              terminated = true;
+              break;
+            }
+
+            this.emit({
+              type: "tool_execution_end",
+              toolCallId: tc.id,
+              toolName: tc.name,
+              result,
+              isError: Boolean(result.isError),
+            });
+
+            // 5e. Commit tool_result stage.
+            await this.commitToolResult(tc.id, tc.name, result, callInstanceId);
+          } finally {
+            if (callInstanceId) notifyCommandSlotSettled(callInstanceId);
+          }
+        }
+
+        if (terminated || signal.aborted || this._disposed) break;
+
+        // If events or steer arrived during tool execution, consume them before next model turn
+        // (do NOT consume followUp mid-tool-loop).
+        if (this._activated) {
+          await this.takeNextQueueBatch(false);
+        }
+      }
+    } finally {
+      this._isStreaming = false;
+      if (this._turnAbort === controller) this._turnAbort = undefined;
+      this.emit({ type: "agent_end" });
+      this.emit({ type: "agent_settled" });
+    }
+  }
+
+  private async maybeCompactContext(model: Model<Api>, signal: AbortSignal): Promise<void> {
+    const compactionEnabled = typeof this._compactionEnabled === "function"
+      ? this._compactionEnabled()
+      : this._compactionEnabled;
+    if (!compactionEnabled || !this.coordinator.supportsContextCompaction()) return;
+    if (this.sessionId.startsWith("subagent-")) return;
+    const currentHead = this.projection.index;
+    if (currentHead <= this._lastCompactedHead) return;
+    const history = this.projection.history;
+    const contextWindow = typeof (model as any).contextWindow === "number" && (model as any).contextWindow > 0
+      ? (model as any).contextWindow
+      : 128_000;
+    const overMessageLimit = history.length > this._maxHotMessages;
+    const overTokenLimit = estimateHistoryTokens(history) > contextWindow * this._compactionThresholdRatio;
+    if (!overMessageLimit && !overTokenLimit) return;
+
+    const plan = selectCompactionCutPlan({
+      history,
+      stages: this.projection.stages,
+      compactedBefore: this.projection.compactedBeforeIndex,
+      currentHead,
+      keepRecentMessages: this._keepRecentMessages,
+    });
+    if (!plan) {
+      this._lastCompactedHead = currentHead;
+      return;
+    }
+
+    const summaryMessage = await generateCompactionSummaryMessage({
+      sessionId: this.sessionId,
+      model,
+      llmProvider: this.llmProvider,
+      hasCustomStreamOverride: Boolean(this.agent.streamFunction),
+      summaryTimeoutMs: this._summaryTimeoutMs,
+      signal,
+      plan,
+    });
+    if (signal.aborted || this._disposed) return;
+    this.backend.assertExecution();
+
+    try {
+      const res = await this.coordinator.compactContext(
+        this.sessionId,
+        "main",
+        plan.chosenCutIndex,
+        summaryMessage,
+      );
+      this._lastCompactedHead = res.receipt.head;
+      this._onCompacted?.(res);
+    } catch (error) {
+      if (error instanceof StageHeadConflictError) throw error;
+      if (error instanceof StageConflictError) {
+        this._lastCompactedHead = currentHead;
+        return;
+      }
+      throw error;
+    }
+  }
+
+  private async commitToolResult(
+    toolCallId: string,
+    toolName: string,
+    result: { content: any[]; details?: any; isError?: boolean },
+    knownCallInstanceId?: string,
+  ): Promise<void> {
+    this.backend.assertExecution();
+    const callInstanceId = knownCallInstanceId
+      ?? latestToolInvocation(this.projection.stages, toolCallId)?.id
+      ?? latestToolInvocation(await this.coordinator.readStages(this.sessionId, "main"), toolCallId)?.id;
+    const message = {
+      role: "toolResult",
+      toolCallId,
+      ...(callInstanceId ? { callInstanceId } : {}),
+      toolName,
+      content: result.content,
+      details: result.details ?? {},
+      isError: Boolean(result.isError),
+      timestamp: Date.now(),
+    };
+    const receipt = await this.coordinator.commit(
+      this.sessionId,
+      "main",
+      "tool_result",
+      message,
+      message,
+    );
+    if (callInstanceId) notifyCommandSlotSettled(callInstanceId);
+    this.emitMessageEnd(message, receipt);
+  }
+}
+
+export { committedMessageReceipt };

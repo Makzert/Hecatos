@@ -1,0 +1,119 @@
+{
+  "schemaVersion": 1,
+  "producer": "go",
+  "description": "两端互认契约 fixture 清单。payload 由 node-agent（Go）构造函数单向权威生成，control-plane/node-gateway.ts 为消费端。格式、再生命令与本机差异注记见 contracts/README.md。",
+  "cases": [
+    {
+      "id": "health.capabilities-linux-full",
+      "file": "health/capabilities-linux-full.json",
+      "kind": "health",
+      "endpoint": "/health",
+      "httpStatus": 200
+    },
+    {
+      "id": "health.capabilities-windows-ads",
+      "file": "health/capabilities-windows-ads.json",
+      "kind": "health",
+      "endpoint": "/health",
+      "httpStatus": 200
+    },
+    {
+      "id": "command-status.succeeded-exec-at-most-once",
+      "file": "command-status/succeeded-exec-at-most-once.json",
+      "kind": "command-status",
+      "endpoint": "/command/status",
+      "httpStatus": 200
+    },
+    {
+      "id": "command-status.unknown-idempotent-mutation-after-crash",
+      "file": "command-status/unknown-idempotent-mutation-after-crash.json",
+      "kind": "command-status",
+      "endpoint": "/command/status",
+      "httpStatus": 200
+    },
+    {
+      "id": "command-head.blocked-by-upload",
+      "file": "command-head/blocked-by-upload.json",
+      "kind": "command-head",
+      "endpoint": "/command/head",
+      "httpStatus": 200
+    },
+    {
+      "id": "journal-conflict.request-hash-mismatch-409",
+      "file": "journal-conflict/request-hash-mismatch-409.json",
+      "kind": "journal-conflict",
+      "endpoint": "/write",
+      "httpStatus": 409
+    },
+    {
+      "id": "journal-replay.write-finished-idempotent-200",
+      "file": "journal-replay/write-finished-idempotent-200.json",
+      "kind": "journal-replay",
+      "endpoint": "/write",
+      "httpStatus": 200
+    },
+    {
+      "id": "transfer-resume.resumed-upload-with-ranges",
+      "file": "transfer-resume/resumed-upload-with-ranges.json",
+      "kind": "transfer-resume",
+      "endpoint": "/transfer/upload/start",
+      "httpStatus": 200
+    },
+    {
+      "id": "transfer-upload-status.mid-upload-ranges",
+      "file": "transfer-upload-status/mid-upload-ranges.json",
+      "kind": "transfer-upload-status",
+      "endpoint": "/transfer/upload/status",
+      "httpStatus": 200
+    },
+    {
+      "id": "upload-reconcile.in-flight-session-lost-409",
+      "file": "upload-reconcile/in-flight-session-lost-409.json",
+      "kind": "upload-reconcile",
+      "endpoint": "/transfer/upload/start",
+      "httpStatus": 409
+    },
+    {
+      "id": "bg-status.terminal-done-truncated-tail",
+      "file": "bg-status/terminal-done-truncated-tail.json",
+      "kind": "bg-status",
+      "endpoint": "/bg/status",
+      "httpStatus": 200
+    },
+    {
+      "id": "journal-observe.inflight-write-409",
+      "file": "journal-observe/inflight-write-409.json",
+      "kind": "journal-observe",
+      "endpoint": "/write",
+      "httpStatus": 409
+    },
+    {
+      "id": "file-publication.directory-sync-failure-500",
+      "file": "file-publication/directory-sync-failure-500.json",
+      "kind": "file-publication",
+      "endpoint": "/write",
+      "httpStatus": 500
+    },
+    {
+      "id": "mutation-queue.busy-409",
+      "file": "mutation-queue/busy-409.json",
+      "kind": "mutation-queue",
+      "endpoint": "/write",
+      "httpStatus": 409
+    },
+    {
+      "id": "mutation-queue.draining-409",
+      "file": "mutation-queue/draining-409.json",
+      "kind": "mutation-queue",
+      "endpoint": "/write",
+      "httpStatus": 409
+    },
+    {
+      "id": "mutation-queue.queue-full-429",
+      "file": "mutation-queue/queue-full-429.json",
+      "kind": "mutation-queue",
+      "endpoint": "/write",
+      "httpStatus": 429
+    }
+  ]
+}

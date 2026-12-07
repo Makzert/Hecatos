@@ -1,0 +1,127 @@
+import type { TSchema, Tool } from "@earendil-works/pi-ai";
+
+export interface HecatosTextContent {
+  type: "text";
+  text: string;
+}
+
+export interface HecatosImageContent {
+  type: "image";
+  data: string;
+  mimeType: string;
+}
+
+export type HecatosContentBlock = HecatosTextContent | HecatosImageContent;
+
+export interface HecatosToolResult<TDetails = any> {
+  content: HecatosContentBlock[];
+  details?: TDetails;
+  isError?: boolean;
+}
+
+export interface HecatosSessionWaitResult {
+  reason: "event" | "user_input" | "timeout";
+  waitedMs: number;
+}
+
+export interface HecatosToolContext {
+  sessionId: string;
+  cwd?: string;
+  model?: any;
+  thinkingLevel?: string;
+  getBranch(): readonly any[];
+  hasUI?: boolean;
+  confirm?(title: string, message: string): Promise<boolean>;
+  notify?(message: string, level?: "info" | "warning" | "error"): void;
+  resolveModel?(provider: string, id: string): any;
+  waitForSessionEvent?(timeoutMs: number, signal?: AbortSignal): Promise<HecatosSessionWaitResult>;
+}
+
+export interface HecatosToolDefinition<TParams extends TSchema = TSchema> {
+  name: string;
+  label: string;
+  description: string;
+  promptSnippet?: string;
+  promptGuidelines?: string[];
+  parameters: TParams;
+  execute(
+    toolCallId: string,
+    params: any,
+    signal: AbortSignal | undefined,
+    onUpdate: ((partial: HecatosToolResult<any>) => void) | undefined,
+    ctx: HecatosToolContext,
+  ): Promise<HecatosToolResult<any>>;
+}
+
+export function createHecatosToolContext(input: {
+  sessionId: string;
+  cwd?: string;
+  model?: any;
+  thinkingLevel?: string;
+  getBranch?: () => readonly any[];
+  hasUI?: boolean;
+  confirm?: (title: string, message: string) => Promise<boolean>;
+  notify?: (message: string, level?: "info" | "warning" | "error") => void;
+  resolveModel?: (provider: string, id: string) => any;
+  waitForSessionEvent?: (timeoutMs: number, signal?: AbortSignal) => Promise<HecatosSessionWaitResult>;
+}): HecatosToolContext {
+  const hasUI = Boolean(input.hasUI);
+  const confirm = input.confirm ?? (async () => false);
+  const notify = input.notify ?? (() => {});
+  const getBranch = input.getBranch ?? (() => []);
+  return {
+    sessionId: input.sessionId,
+    cwd: input.cwd,
+    model: input.model,
+    thinkingLevel: input.thinkingLevel,
+    getBranch,
+    hasUI,
+    confirm,
+    notify,
+    resolveModel: input.resolveModel,
+    waitForSessionEvent: input.waitForSessionEvent,
+  };
+}
+
+export function toPiAiTool(tool: HecatosToolDefinition): Tool {
+  return {
+    name: tool.name,
+    description: tool.description,
+    parameters: tool.parameters,
+  };
+}
+
+/** Harness-independent tool registry for Hecatos's native Brain runtime and adapters. */
+export class HecatosToolRegistry {
+  private readonly tools = new Map<string, HecatosToolDefinition>();
+
+  register(tool: HecatosToolDefinition): void {
+    this.tools.set(tool.name, tool);
+  }
+
+  get(name: string): HecatosToolDefinition | undefined {
+    return this.tools.get(name);
+  }
+
+  has(name: string): boolean {
+    return this.tools.has(name);
+  }
+
+  names(): string[] {
+    return [...this.tools.keys()];
+  }
+
+  list(filterNames?: readonly string[]): HecatosToolDefinition[] {
+    if (!filterNames) return [...this.tools.values()];
+    const selected: HecatosToolDefinition[] = [];
+    for (const name of filterNames) {
+      const t = this.tools.get(name);
+      if (t) selected.push(t);
+    }
+    return selected;
+  }
+
+  toPiAiTools(filterNames?: readonly string[]): Tool[] {
+    return this.list(filterNames).map(toPiAiTool);
+  }
+}

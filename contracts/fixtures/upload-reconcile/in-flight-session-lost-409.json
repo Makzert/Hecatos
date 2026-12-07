@@ -1,0 +1,36 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "upload-reconcile",
+    "endpoint": "/transfer/upload/start",
+    "httpStatus": 409,
+    "id": "upload-reconcile.in-flight-session-lost-409",
+    "description": "journal 中 upload 命令仍在途但内存 upload 会话已因重启丢失：重发同 commandId+body 得到 409 in_flight_session_lost，指示调用方先 reconcile 到 canceled 再换新 commandId 重试，绝不静默产生第二个副作用。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal_http.go",
+      "symbol": "resumeUploadReconcile",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "全部四键均为权威契约（resumeUploadReconcile 的字面输出，kind 参数取 upload）；本 fixture 无占位字段。"
+  },
+  "expectedParsedKeys": {
+    "payload.conflict": "=true",
+    "payload.reason": "=\"in_flight_session_lost\"",
+    "payload.message": "string",
+    "payload.recover": "string"
+  },
+  "assert": {
+    "goProbe": "probeResumeUploadReconcile",
+    "tsAssert": "conflict=true 且 reason=in_flight_session_lost，message/recover 为 string"
+  },
+  "payload": {
+    "conflict": true,
+    "reason": "in_flight_session_lost",
+    "message": "the upload command is still in flight in the journal but its in-memory upload session is gone (node-agent restarted); reconcile the command to canceled and retry with a new commandId",
+    "recover": "POST /command/reconcile with reconcileStatus=canceled, expectedStatus matching the journal status, and a reason; then re-issue the upload with a new commandId"
+  }
+}

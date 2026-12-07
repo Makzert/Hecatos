@@ -1,0 +1,77 @@
+{
+  "meta": {
+    "schemaVersion": 1,
+    "kind": "journal-replay",
+    "endpoint": "/write",
+    "httpStatus": 200,
+    "id": "journal-replay.write-finished-idempotent-200",
+    "description": "幂等变更（write）命令完成后同一 commandId+body 重放：begin 返回 200 且体被 replayed:true 显式标记，durable 结果原样合并返回，副作用绝不二次执行。",
+    "producer": "go",
+    "consumers": [
+      "control-plane/node-gateway.ts"
+    ],
+    "generatedFrom": {
+      "file": "node-agent/journal_http.go",
+      "symbol": "replayPayload",
+      "commit": "391b0cb"
+    },
+    "volatileNote": "标识/哈希/时间/preview 为占位定值；replayed/message 两键与合并自 journalCommandMap 的 status/kind/operationClass/effectiveClass/retry 是权威契约。request 为重放的相同请求体。注意 replayed 为 producer-only 字段：TS 网关经 /command/status 查询消费结果，不重发同 commandId，也不直接读取该布尔；该键作为契约文档字段维护。"
+  },
+  "request": {
+    "path": "/data/hand/out/fixture-replay.txt",
+    "content": "hello",
+    "commandId": "cmd-fixture-replay-0001",
+    "commandSessionId": "pi-session-fixture",
+    "streamId": "pi-stream-hecatos",
+    "commandSeq": 1
+  },
+  "expectedParsedKeys": {
+    "payload.replayed": "=true",
+    "payload.message": "string",
+    "payload.status": "=\"succeeded\"",
+    "payload.kind": "=\"write\"",
+    "payload.operationClass": "=\"idempotent-mutation\"",
+    "payload.effectiveClass": "=\"idempotent-mutation\"",
+    "payload.retry.autoRetry": "=false",
+    "payload.retry.queryRecover": "=true",
+    "payload.retry.reconcileAllowed": "=true",
+    "payload.retry.reconcileOnly": "=false",
+    "payload.retry.note": "string",
+    "payload.commandId": "string",
+    "payload.streamId": "string",
+    "payload.commandSeq": "integer",
+    "payload.requestHash": "string",
+    "payload.result": "string"
+  },
+  "assert": {
+    "goProbe": "probeReplayedIdempotent",
+    "tsAssert": "replayed=true 且 durable 记录键（status/kind/operationClass/effectiveClass/retry）合并于同一体内"
+  },
+  "payload": {
+    "replayed": true,
+    "message": "idempotent command already finished; returning existing result without re-executing",
+    "streamId": "pi-stream-hecatos",
+    "commandSeq": 1,
+    "commandId": "cmd-fixture-replay-0001",
+    "commandSessionId": "pi-session-fixture",
+    "kind": "write",
+    "operationClass": "idempotent-mutation",
+    "effectiveClass": "idempotent-mutation",
+    "retry": {
+      "autoRetry": false,
+      "queryRecover": true,
+      "reconcileAllowed": true,
+      "reconcileOnly": false,
+      "note": "recorded-result replay; query /command/status; in-flight recovery is operation-specific, never automatic re-execution"
+    },
+    "requestHash": "bb22cc33dd44ee55ff6600112233445566778899aabbccddeeff00112233aa11",
+    "preview": "/data/hand/out/fixture-replay.txt",
+    "status": "succeeded",
+    "timedOut": false,
+    "createdAt": "2026-08-27T00:00:00Z",
+    "updatedAt": "2026-08-27T00:00:00Z",
+    "startedAt": "2026-08-27T00:00:00Z",
+    "finishedAt": "2026-08-27T00:00:00Z",
+    "result": "{\"path\":\"/data/hand/out/fixture-replay.txt\",\"bytes\":5}"
+  }
+}

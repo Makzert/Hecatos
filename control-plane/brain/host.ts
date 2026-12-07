@@ -1,0 +1,1350 @@
+import { randomUUID } from "node:crypto";
+import { homedir } from "node:os";
+import { isAbsolute, join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
+import { isDeepStrictEqual } from "node:util";
+import {
+  activateManagedGatewaySession,
+  attachManagedGatewaySession,
+  getSharedGatewayServices,
+  hasActiveGatewayActivityForSession,
+  restoreManagedGatewayReservations,
+} from "../node-gateway.ts";
+import { appendHecatosContext, appendUntrustedRemoteEventRule } from "../hecatos-context.ts";
+import { sleep } from "../gateway/execution-policy.ts";
+import { callNode } from "../gateway/node-client.ts";
+import { getNode } from "../gateway/nodes-config.ts";
+import { registerHecatosGatewayTools } from "../gateway/tools/index.ts";
+import { HecatosToolRegistry } from "../runtime/tool-contract.ts";
+import { BRAIN_INTERNAL_CUSTOM_TOKEN, BrainSession } from "./brain-session.ts";
+import { createBrainHostServer } from "./host-server.ts";
+export { createBrainHostServer };
+import { parseHostArgs, runBrainHostMain } from "./host-cli.ts";
+export { parseHostArgs };
+import { HostNodesController } from "./host-nodes.ts";
+import { HostCredentialsController, type CredentialMode } from "./host-credentials.ts";
+import {
+  finalizeAndRetireHostSubagent,
+  finalizeAndRetireHostSubagentOnReconciliation,
+  isSubagentClosing as checkSubagentClosing,
+  reconciliationLaneContext,
+  runHostSubagentBatch,
+  type HostSubagentsContext,
+  type PendingSubagentRetireHint,
+  type SubagentRetireOutcomeHint,
+  type SubagentRetireResult,
+} from "./host-subagents.ts";
+import {
+  captureHostSessionState,
+  compactEligibleHostHistory,
+  createHostSessionNow,
+  DEFAULT_HOST_TOOLS,
+  deleteHostSession,
+  disposeAllHostSessions,
+  disposeSingleHostSession,
+  ensureHostSessionLoaded,
+  evictIdleHostSessions,
+  resolveHostSessionModel,
+  VALID_THINKING_LEVELS,
+  withSessionPin,
+  type HostLifecycleContext,
+  type HostLifecycleState,
+} from "./host-lifecycle.ts";
+import { CommittedProjection, committedMessageReceipt } from "./committed-projection.ts";
+import {
+  applyHostFact,
+  finalizeConfirmedHostRecoveryCalls,
+  findErrorCause,
+  reconcileHostBgRetentionHolds,
+  shouldContinueHistory,
+} from "./host-recovery.ts";
+import type {
+  BrainLeadership,
+  BrainRecoveryView,
+  BrainSessionInfo,
+  BrainStageStore,
+  DeleteSessionResult,
+} from "./http-stage-store.ts";
+import {
+  isMcpExecSessionInFlight,
+  isMcpInternalSessionId,
+  reconcileMcpExecSession,
+  withMcpNodeLock,
+} from "./mcp-fencing.ts";
+import type { RaftCredentialStore } from "./credentials/index.ts";
+import type { LlmProvider } from "./llm-provider.ts";
+import { NodeOutcomeUnknownError, registerSessionExecution, registerSessionStageCoordinator, unregisterSessionStageCoordinator, sessionIsRecovering, setSessionRecovering, withNodeFenceToken } from "./managed-runtime.ts";
+import { toolInvocations } from "./tool-invocations.ts";
+import { buildRecoveryContext } from "./recovery-context.ts";
+import { clearOriginalRecoveryCalls, getOriginalRecoveryCalls, recoveryOperations, setOriginalRecoveryCalls } from "./recovery-actions.ts";
+import { StageCommitUnavailableError, StageConflictError } from "./stage-store.ts";
+import { AppliedFeed, type AppliedFact } from "./applied-feed.ts";
+import { ReplicaRuntime, type ReplicaRuntimeOptions } from "./replica-runtime.ts";
+import { StageCoordinator, StageHeadConflictError } from "./stage-coordinator.ts";
+import { runDetachedSubagentContext } from "../subagents/detached-context.ts";
+import {
+  reconcileSubagentOnTakeover,
+  registerManagedSubagentHost,
+} from "../subagents/managed-runner.ts";
+import { createSubagentGateHandler, createSubagentTurnTransform } from "../subagents/gate.ts";
+import { createSubagentToolDefinition } from "../subagents/tool.ts";
+import {
+  isSubagentSessionId,
+  type ManagedSubagentConfigMeta,
+  type SubagentTaskOutcome,
+  type ValidatedSubagentTask,
+} from "../subagents/types.ts";
+
+export interface HostedSession {
+  session: BrainSession;
+  projection: CommittedProjection;
+  coordinator: StageCoordinator;
+  token: string;
+  createdAtIndex: number;
+  lastCompactedPublishedIndex?: number;
+  setOriginalCalls(calls: Iterable<string>): void;
+  cleanupRegistrations(): void;
+  retire(): void;
+  unsubscribe(): void;
+  draining?: Promise<void>;
+  drainRequested?: boolean;
+  recoveringTransport?: Promise<void>;
+  activating?: Promise<void>;
+  pendingOutcome?: NodeOutcomeUnknownError;
+  receiptTimer?: ReturnType<typeof setTimeout>;
+  receiptAttempts?: number;
+  receiptBlocked?: boolean;
+}
+
+export interface BrainHostOptions {
+  store: BrainStageStore;
+  identity?: ReplicaRuntimeOptions;
+  cwd?: string;
+  agentDir?: string;
+  llmProvider?: LlmProvider;
+  /** Explicitly permit controller-local file tools (node_upload/node_download/node_update). Default false (cluster-safe). */
+  allowLocalResources?: boolean;
+  configureSession?: (session: BrainSession) => void;
+  onError?: (error: unknown) => void;
+  /** Consensus API URL -> that replica's Brain-host API URL. */
+  peerHosts?: Record<string, string>;
+  /** Periodic FSM history compaction interval in ms (default 60s; 0 disables periodic timer). */
+  compactionIntervalMs?: number;
+  /** Periodic background retry interval in ms for unresolved cluster /mcp slots (default 15s; 0 disables). */
+  mcpReconcileIntervalMs?: number;
+  /** Maximum hot user sessions kept loaded in Host RAM before LRU eviction (default 64). */
+  maxHotSessions?: number;
+  /** Idle duration in ms before an eligible hot user session is unloaded from RAM (default 15m). */
+  idleSessionUnloadMs?: number;
+  /** Maximum durable user sessions retained in Raft before oldest idle ones are auto-deleted (default 200; 0 disables). */
+  maxUserSessions?: number;
+  /** Per-session hot message threshold triggering auto compaction_checkpoint (default 80). */
+  maxHotMessages?: number;
+  /** Optional env map override for HECATOS_CREDENTIALS_KEY / HECATOS_CREDENTIALS_KEY_FILE (defaults to process.env). */
+  credentialsEnv?: NodeJS.ProcessEnv;
+  /** Base retry delay in ms for transient capability-change credential upgrades (default 1000). */
+  capabilitiesRetryBaseMs?: number;
+}
+
+/** A replica-local Pi host; every machine runs one, only the verified leader executes. */
+export class ManagedBrainHost {
+  readonly runtime: ReplicaRuntime;
+  readonly sessions = new Map<string, HostedSession>();
+  readonly sessionCatalog = new Map<string, BrainSessionInfo>();
+  private readonly loadingSessions = new Map<string, Promise<HostedSession>>();
+  private readonly sessionLastActive = new Map<string, number>();
+  private readonly sessionSubscribers = new Map<string, number>();
+  private readonly activeSessionOps = new Map<string, number>();
+  private readonly deletingSessions = new Set<string>();
+  private readonly lifecycleState: HostLifecycleState = { lastCompactedTerm: 0 };
+  private reconciliation = Promise.resolve();
+  readonly appliedFeed = new AppliedFeed();
+  private appliedAbort?: AbortController;
+  private appliedTask?: Promise<void>;
+  private reconcileTimer?: ReturnType<typeof setTimeout>;
+  private reconcileAttempts = 0;
+  private compactionTimer?: ReturnType<typeof setInterval>;
+  private mcpReconcileTimer?: ReturnType<typeof setInterval>;
+  private mcpReconciling?: Promise<void>;
+  private readonly unresolvedMcpSessions = new Set<string>();
+  private incarnationEpoch = 0;
+  private listeners = new Set<(event: unknown) => void>();
+  private readonly sequences = new Map<string, number>();
+  readonly closingSubagents = new Set<string>();
+  private readonly recoveringBySession = new Map<string, Promise<void>>();
+  private readonly subagentErrors = new Map<string, unknown>();
+  private readonly pendingSubagentRetireHints = new Map<string, PendingSubagentRetireHint>();
+  private unregisterSubagentHost?: () => void;
+  private stopRoleListener?: () => void;
+  private stopCapabilitiesListener?: () => void;
+  private stopped = false;
+  private readonly cwd: string;
+  private readonly agentDir: string;
+  private readonly nodes: HostNodesController;
+  private readonly credentials: HostCredentialsController;
+  private readonly lifecycleCtx: HostLifecycleContext;
+  private readonly subagentsCtx: HostSubagentsContext;
+
+  constructor(readonly options: BrainHostOptions) {
+    this.runtime = new ReplicaRuntime(options.store, 3000, options.identity);
+    this.cwd = resolve(options.cwd ?? process.cwd());
+    this.agentDir = options.agentDir ?? join(homedir(), ".pi", "agent");
+    this.nodes = new HostNodesController({
+      store: options.store,
+      runtime: this.runtime,
+      agentDir: options.agentDir,
+    });
+    this.credentials = new HostCredentialsController({
+      options,
+      runtime: this.runtime,
+      agentDir: this.agentDir,
+      sessions: this.sessions,
+      isStopped: () => this.stopped,
+      getIncarnationEpoch: () => this.incarnationEpoch,
+      report: (error, sessionId) => this.report(error, sessionId),
+    });
+    this.lifecycleCtx = {
+      cwd: this.cwd,
+      options,
+      runtime: this.runtime,
+      sessions: this.sessions,
+      sessionCatalog: this.sessionCatalog,
+      loadingSessions: this.loadingSessions,
+      sessionLastActive: this.sessionLastActive,
+      sessionSubscribers: this.sessionSubscribers,
+      activeSessionOps: this.activeSessionOps,
+      deletingSessions: this.deletingSessions,
+      closingSubagents: this.closingSubagents,
+      recoveringBySession: this.recoveringBySession,
+      subagentErrors: this.subagentErrors,
+      pendingSubagentRetireHints: this.pendingSubagentRetireHints,
+      appliedFeed: this.appliedFeed,
+      state: this.lifecycleState,
+      isStopped: () => this.stopped,
+      getIncarnationEpoch: () => this.incarnationEpoch,
+      touchSession: (sessionId) => this.touchSession(sessionId),
+      syncCatalogConfig: (sessionId, config, branchId) => this.syncCatalogConfig(sessionId, config, branchId),
+      nextSequence: (sessionId) => this.nextSequence(sessionId),
+      resolveLlmProvider: () => this.credentials.resolveLlmProvider(),
+      buildSession: (view, token) => this.buildSession(view, token),
+      activate: (hosted, takeover) => this.activate(hosted, takeover),
+      publish: (event) => this.publish(event),
+      report: (error, sessionId) => this.report(error, sessionId),
+      maybeUpgradeFromReadOnly: (leadership) => this.credentials.maybeUpgradeFromReadOnly(leadership),
+    };
+    this.subagentsCtx = {
+      cwd: this.cwd,
+      store: options.store,
+      runtime: this.runtime,
+      sessions: this.sessions,
+      closingSubagents: this.closingSubagents,
+      recoveringBySession: this.recoveringBySession,
+      subagentErrors: this.subagentErrors,
+      pendingSubagentRetireHints: this.pendingSubagentRetireHints,
+      isStopped: () => this.stopped,
+      getReconciliation: () => this.reconciliation,
+      setReconciliation: (next) => { this.reconciliation = next; },
+      ensureSubagentDriverRegistered: () => this.ensureSubagentDriverRegistered(),
+      createSession: (config, sessionId, signal) => this.createSession(config, sessionId, signal),
+      admit: (sessionId, text, operationId, timestamp, lane, images) =>
+        this.admit(sessionId, text, operationId, timestamp, lane, images),
+      syncCatalogConfig: (sessionId, config, branchId) => this.syncCatalogConfig(sessionId, config, branchId),
+      publish: (event) => this.publish(event),
+      requestReconcile: () => this.requestReconcile(),
+      scheduleReceiptRecovery: (hosted) => this.scheduleReceiptRecovery(hosted),
+    };
+  }
+
+  private nextSequence(sessionId: string): number {
+    const sequence = (this.sequences.get(sessionId) ?? 0) + 1;
+    this.sequences.set(sessionId, sequence);
+    return sequence;
+  }
+
+  private touchSession(sessionId: string): void {
+    if (this.sessions.has(sessionId) || this.sessionCatalog.has(sessionId)) {
+      this.sessionLastActive.set(sessionId, Date.now());
+    }
+  }
+
+  private syncCatalogConfig(sessionId: string, config: Record<string, any>, branchId = "main"): void {
+    const existing = this.sessionCatalog.get(sessionId);
+    this.sessionCatalog.set(sessionId, {
+      ...(existing ?? { sessionId, branchId }),
+      config: structuredClone(config),
+    });
+  }
+
+  hasKnownSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId) || this.sessionCatalog.has(sessionId);
+  }
+
+  acquireSessionSubscriber(sessionId: string): () => void {
+    this.touchSession(sessionId);
+    this.sessionSubscribers.set(sessionId, (this.sessionSubscribers.get(sessionId) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const prev = this.sessionSubscribers.get(sessionId) ?? 0;
+      if (prev <= 1) this.sessionSubscribers.delete(sessionId);
+      else this.sessionSubscribers.set(sessionId, prev - 1);
+      this.touchSession(sessionId);
+    };
+  }
+
+  async ensureSessionLoaded(sessionId: string): Promise<HostedSession> {
+    return ensureHostSessionLoaded(this.lifecycleCtx, sessionId);
+  }
+
+  /** Safely unload idle user sessions from Host RAM without deleting Raft history (P0-3). */
+  async evictIdleHotSessions(): Promise<string[]> {
+    return evictIdleHostSessions(this.lifecycleCtx);
+  }
+
+  async deleteSession(sessionId: string): Promise<DeleteSessionResult> {
+    return deleteHostSession(this.lifecycleCtx, sessionId);
+  }
+
+  /** Capture runtime/config synchronously, with the same clock as SSE events. */
+  captureState(sessionId: string, branchHead?: number, fallbackConfig?: Record<string, any>) {
+    return captureHostSessionState(this.lifecycleCtx, sessionId, branchHead, fallbackConfig);
+  }
+
+  getRaftCredentialStore(): RaftCredentialStore | undefined {
+    return this.credentials.getRaftCredentialStore();
+  }
+
+  getCredentialMode(): CredentialMode | undefined {
+    return this.credentials.getCredentialMode();
+  }
+
+  private isSubagentClosing(id: string, hosted?: HostedSession): boolean {
+    return checkSubagentClosing(this.subagentsCtx, id, hosted);
+  }
+
+  private ensureSubagentDriverRegistered(): void {
+    this.unregisterSubagentHost ??= registerManagedSubagentHost({
+      hasParentSession: (parentSessionId) => this.sessions.has(parentSessionId),
+      runSubagentBatch: (parentSessionId, parentToolCallId, tasks, signal, onUpdate) =>
+        this.runSubagentBatch(parentSessionId, parentToolCallId, tasks, signal, onUpdate),
+    });
+  }
+
+  onEvent(listener: (event: unknown) => void): () => void {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  }
+
+  private publish(event: unknown): void {
+    const e = event as { type?: unknown; sessionId?: unknown } | null;
+    if (e && typeof e === "object" && typeof e.sessionId === "string" && isSubagentSessionId(e.sessionId) && e.type !== "subagent_lifecycle") {
+      return;
+    }
+    for (const listener of this.listeners) listener(event);
+  }
+
+  private report(error: unknown, sessionId?: string): void {
+    this.options.onError?.(error);
+    this.publish({
+      type: "host_error",
+      error: error instanceof Error ? error.message : String(error),
+      ...(sessionId ? { sessionId } : {}),
+    });
+  }
+
+  private reportSession(hosted: HostedSession, error: unknown): void {
+    const id = hosted.session.sessionId;
+    if (this.stopped || this.sessions.get(id) !== hosted || this.runtime.ownerToken !== hosted.token) return;
+    if (this.isSubagentClosing(id, hosted)) return;
+    const unknown = findErrorCause(error, NodeOutcomeUnknownError) ?? hosted.pendingOutcome;
+    if (unknown) {
+      if (!hosted.recoveringTransport && !this.recoveringBySession.has(id)) {
+        this.publish({
+          type: "operation_unknown",
+          sessionId: id,
+          leadership: this.runtime.activationId,
+          operationRef: unknown.operationRef,
+        });
+        const epoch = this.incarnationEpoch;
+        const recovery = this.reconciliation.then(() => this.recoverTransport(hosted, unknown, epoch));
+        this.reconciliation = recovery.catch((failure) => {
+          if (!this.stopped && epoch === this.incarnationEpoch) {
+            this.runtime.close();
+            this.report(failure, id);
+            this.requestReconcile();
+          }
+        });
+        hosted.recoveringTransport = recovery;
+        this.recoveringBySession.set(id, recovery);
+        void recovery.catch(() => {}).finally(() => {
+          if (hosted.recoveringTransport === recovery) hosted.recoveringTransport = undefined;
+          if (this.recoveringBySession.get(id) === recovery) this.recoveringBySession.delete(id);
+        });
+      }
+      return;
+    }
+    const unavailable = findErrorCause(error, StageCommitUnavailableError);
+    const headConflict = findErrorCause(error, StageHeadConflictError);
+    if (isSubagentSessionId(id) && !unavailable && !headConflict) {
+      this.subagentErrors.set(id, error);
+    }
+    this.report(error, id);
+    if (unavailable) this.scheduleReceiptRecovery(hosted);
+    if (headConflict) {
+      this.runtime.close();
+      this.requestReconcile();
+    }
+  }
+
+  private scheduleReceiptRecovery(hosted: HostedSession): void {
+    const id = hosted.session.sessionId;
+    if (this.closingSubagents.has(id) || hosted.receiptTimer || this.stopped || this.sessions.get(id) !== hosted) return;
+    hosted.receiptBlocked = true;
+    const epoch = this.incarnationEpoch;
+    const current = () => !this.stopped && !this.closingSubagents.has(id) && epoch === this.incarnationEpoch && this.sessions.get(id) === hosted && this.runtime.ownerToken === hosted.token;
+    const delay = Math.min(3000, 250 * 2 ** Math.min(hosted.receiptAttempts ?? 0, 4));
+    hosted.receiptTimer = setTimeout(() => {
+      hosted.receiptTimer = undefined;
+      const task = this.reconciliation.then(() =>
+        reconciliationLaneContext.run(true, async () => {
+          if (!current()) return;
+          this.runtime.assertExecution();
+          if (this.closingSubagents.has(id)) return;
+          if (isSubagentSessionId(id) && this.isSubagentClosing(id, hosted)) {
+            const saved = this.pendingSubagentRetireHints.get(id);
+            const meta = hosted.projection.config?.subagent;
+            await finalizeAndRetireHostSubagentOnReconciliation(
+              this.subagentsCtx,
+              id,
+              saved?.parentSessionId ?? meta?.parentSessionId ?? "",
+              saved?.outcomeHint ?? {
+                startedAt: meta?.createdAt ?? Date.now(),
+                maxTurns: meta?.maxTurns ?? 12,
+              },
+            );
+            hosted.receiptAttempts = 0;
+            return;
+          }
+          if (hosted.session.isStreaming) {
+            this.scheduleReceiptRecovery(hosted);
+            return;
+          }
+          if (this.isSubagentClosing(id, hosted)) return;
+          await this.resume(id);
+          hosted.receiptAttempts = 0;
+        }),
+      );
+      this.reconciliation = task.catch((error) => {
+        if (!current()) return;
+        hosted.receiptAttempts = (hosted.receiptAttempts ?? 0) + 1;
+        this.report(error, id);
+        if (error instanceof StageHeadConflictError) {
+          this.runtime.close();
+          this.requestReconcile();
+        } else {
+          this.scheduleReceiptRecovery(hosted);
+        }
+      });
+    }, delay);
+    hosted.receiptTimer.unref();
+  }
+
+  private async recoverTransport(hosted: HostedSession, error: NodeOutcomeUnknownError, epoch: number): Promise<void> {
+    const id = hosted.session.sessionId;
+    const current = () => !this.stopped && !this.isSubagentClosing(id, hosted) && this.incarnationEpoch === epoch && this.runtime.ownerToken === hosted.token;
+    if (!current() || this.sessions.get(id) !== hosted) return;
+    const operations = recoveryOperations(hosted.projection.stages, id);
+    const original = operations.find((item) => item.operationRef === error.operationRef);
+    const control = operations.filter((item) => item.toolCallId === error.toolCallId).at(-1);
+    if (original && control && original.callInstanceId !== control.callInstanceId) {
+      // This closes only the recovery RPC's own call, never the original business operation.
+      const message = {
+        role: "toolResult",
+        toolCallId: error.toolCallId,
+        callInstanceId: control.callInstanceId,
+        toolName: control.toolName ?? "recovery",
+        content: [{ type: "text", text: JSON.stringify({ status: "unknown", operationRef: original.operationRef }) }],
+        details: { outcomeUnknown: true, operationRef: original.operationRef },
+        isError: false,
+        timestamp: hosted.projection.index,
+      };
+      await hosted.coordinator.commit(id, "main", "tool_result", message, message, `${id}:control-unknown:${control.callInstanceId}`);
+    }
+    if (!current() || this.sessions.get(id) !== hosted) return;
+    disposeSingleHostSession(this.lifecycleCtx, id, hosted, { preserveReservations: true, clearTracking: false });
+    const view = await this.options.store.recoveryView(id);
+    if (!current()) return;
+    const restored = await this.buildSession(view, hosted.token);
+    if (!current()) {
+      disposeSingleHostSession(this.lifecycleCtx, id, restored, { preserveReservations: true, clearTracking: false });
+      return;
+    }
+    restoreManagedGatewayReservations(id, restored.projection.stages, {
+      activationId: this.runtime.activationId,
+      complete: true,
+      head: view.history.head,
+    });
+    await this.activate(restored, true);
+  }
+
+  async start(): Promise<void> {
+    this.stopped = false;
+    // Fail closed immediately on malformed HECATOS_CREDENTIALS_KEY / HECATOS_CREDENTIALS_KEY_FILE permissions.
+    if (!this.options.llmProvider) {
+      this.credentials.ensureCredentialsKeyLoaded();
+    }
+    this.nodes.enterClusterModeOnStart();
+    try {
+      this.ensureSubagentDriverRegistered();
+      this.stopRoleListener = this.runtime.onChange((info) => {
+        this.requestReconcile(info);
+      });
+      this.stopCapabilitiesListener = this.runtime.onCapabilitiesChanged((info) => {
+        void this.credentials.handleCapabilitiesChanged(info).catch((error) => {
+          if (!this.stopped) this.report(error);
+        });
+      });
+      const compactMs = this.options.compactionIntervalMs ?? 60_000;
+      if (compactMs > 0) {
+        this.compactionTimer = setInterval(() => {
+          void this.compactEligibleHistory();
+        }, compactMs);
+        this.compactionTimer.unref();
+      }
+      const mcpReconcileMs = this.options.mcpReconcileIntervalMs ?? 15_000;
+      if (mcpReconcileMs > 0) {
+        this.mcpReconcileTimer = setInterval(() => {
+          void this.reconcileUnresolvedMcpSessions();
+        }, mcpReconcileMs);
+        this.mcpReconcileTimer.unref();
+      }
+      await this.runtime.start();
+      this.nodes.syncClusterModeAfterStart(this.runtime.leadership);
+      await this.reconciliation;
+    } catch (error) {
+      this.nodes.leaveClusterMode();
+      throw error;
+    }
+  }
+
+  markMcpSessionUnresolved(sessionId: string): void {
+    if (isMcpInternalSessionId(sessionId)) {
+      this.unresolvedMcpSessions.add(sessionId);
+    }
+  }
+
+  clearUnresolvedMcpSession(sessionId: string): void {
+    this.unresolvedMcpSessions.delete(sessionId);
+  }
+
+  /** Periodic background retry for unresolved `runtime:mcp-exec:*` slots after node recovery (H-6). */
+  async reconcileUnresolvedMcpSessions(): Promise<void> {
+    if (this.mcpReconciling) return this.mcpReconciling;
+    if (this.stopped || !this.runtime.executable || !this.runtime.ownerToken || this.unresolvedMcpSessions.size === 0) {
+      return;
+    }
+    const token = this.runtime.ownerToken;
+    const targets = [...this.unresolvedMcpSessions];
+    this.mcpReconciling = (async () => {
+      for (const sid of targets) {
+        if (this.stopped || !this.runtime.executable || this.runtime.ownerToken !== token) return;
+        if (isMcpExecSessionInFlight(sid)) continue;
+        try {
+          await withMcpNodeLock(sid, async () => {
+            if (this.stopped || !this.runtime.executable || this.runtime.ownerToken !== token) return;
+            if (isMcpExecSessionInFlight(sid)) return;
+            const rec = await reconcileMcpExecSession(sid, this.options.store, token, {
+              assertReady: this.runtime.assertExecution,
+              activationId: this.runtime.activationId,
+            });
+            if (rec.unresolved === 0) {
+              this.unresolvedMcpSessions.delete(sid);
+            }
+          });
+        } catch (error) {
+          // Best-effort retry; keep session tracked for next interval, but surface unexpected failures.
+          if (
+            !this.stopped &&
+            this.runtime.executable &&
+            this.runtime.ownerToken === token &&
+            !(error instanceof StageCommitUnavailableError)
+          ) {
+            this.report(error, sid);
+          }
+        }
+      }
+    })().finally(() => {
+      this.mcpReconciling = undefined;
+    });
+    return this.mcpReconciling;
+  }
+
+  /** Best-effort bounded FSM compaction of retired subagents and old-term retired host records. */
+  async compactEligibleHistory(): Promise<void> {
+    return compactEligibleHostHistory(this.lifecycleCtx);
+  }
+
+  private requestReconcile(info = this.runtime.leadership): void {
+    if (this.stopped) return;
+    this.incarnationEpoch++;
+    this.credentials.clearCapabilitiesRetryTimer();
+    if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+    this.reconcileTimer = undefined;
+    this.reconciliation = this.reconciliation.then(async () => {
+      await this.reconcile(info);
+      this.reconcileAttempts = 0;
+      if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+      this.reconcileTimer = undefined;
+    }).catch((error) => {
+      this.runtime.close();
+      this.report(error);
+      if (!this.stopped) {
+        const delay = Math.min(3000, 250 * 2 ** Math.min(this.reconcileAttempts++, 4));
+        this.reconcileTimer = setTimeout(() => {
+          this.reconcileTimer = undefined;
+          this.requestReconcile();
+        }, delay);
+        this.reconcileTimer.unref();
+      }
+    });
+  }
+
+  private async reconcile(info: BrainLeadership | undefined): Promise<void> {
+    this.credentials.clearCapabilitiesRetryTimer();
+    await this.stopApplied();
+    await this.disposeSessions();
+    this.nodes.stopOwnedOnboarding();
+    this.unresolvedMcpSessions.clear();
+    this.nodes.unmount();
+    this.appliedFeed.reset();
+    this.credentials.resetForReconcile(info);
+    this.nodes.syncClusterModeForReconcile(this.stopped, info);
+    if (this.stopped || !info || info.role !== "leader" || info.retiring || !this.runtime.ownerToken || info.term !== this.runtime.leadership?.term || info.index !== this.runtime.leadership?.index) return;
+    this.ensureSubagentDriverRegistered();
+    const token = this.runtime.ownerToken;
+    await this.nodes.hydrate(info, token);
+    await this.credentials.reconcileOnLeaderReady(info);
+    let committed = false;
+    try {
+      if (this.runtime.ownerToken !== token || this.stopped) return;
+      const sessions = await this.options.store.listSessions();
+      const nonRetiredSubagents: string[] = [];
+      const mcpExecSessions: string[] = [];
+      for (const item of sessions) {
+        this.sessionCatalog.set(item.sessionId, structuredClone(item));
+        if (isMcpInternalSessionId(item.sessionId)) {
+          mcpExecSessions.push(item.sessionId);
+          continue;
+        }
+        if (item.sessionId.startsWith("runtime:")) continue;
+        if (isSubagentSessionId(item.sessionId)) {
+          if (item.config?.subagent?.state === "retired") continue;
+          nonRetiredSubagents.push(item.sessionId);
+          continue;
+        }
+        const sum = item.summary;
+        const mustWarm =
+          !sum ||
+          sum.hasPendingQueue ||
+          sum.hasOpenToolCall ||
+          sum.needsContinuation ||
+          Boolean(sum.hasActiveHold || sum.hasActiveBgWatcher) ||
+          hasActiveGatewayActivityForSession(item.sessionId);
+        if (!mustWarm) continue;
+        if (this.runtime.ownerToken !== token || this.stopped) return;
+        const view = await this.options.store.recoveryView(item.sessionId);
+        await this.buildSession(view, token);
+      }
+      for (const hosted of this.sessions.values()) {
+        restoreManagedGatewayReservations(hosted.session.sessionId, hosted.projection.stages, {
+          activationId: this.runtime.activationId,
+          complete: true,
+          head: hosted.projection.index,
+        });
+      }
+      for (const subId of nonRetiredSubagents) {
+        if (this.runtime.ownerToken !== token || this.stopped) return;
+        const view = await this.options.store.recoveryView(subId);
+        await withNodeFenceToken(this.runtime.fenceToken, () =>
+          reconcileSubagentOnTakeover(view, this.options.store, token, this.runtime.activationId),
+        );
+      }
+      for (const mcpSid of mcpExecSessions) {
+        if (this.runtime.ownerToken !== token || this.stopped) return;
+        const rec = await withMcpNodeLock(mcpSid, () =>
+          reconcileMcpExecSession(mcpSid, this.options.store, token, {
+            activationId: this.runtime.activationId,
+          }),
+        );
+        if (rec.unresolved > 0) {
+          this.unresolvedMcpSessions.add(mcpSid);
+        }
+      }
+      if (this.runtime.ownerToken !== token || this.stopped) return;
+      this.runtime.open(token);
+      this.nodes.claimOnboardingOwnership();
+      committed = true;
+    } finally {
+      if (!committed) {
+        await this.disposeSessions();
+        this.nodes.unmount();
+        this.nodes.stopOwnedOnboarding();
+        this.unresolvedMcpSessions.clear();
+      }
+    }
+    if (this.runtime.leadership && !this.stopped) {
+      await this.credentials.handleCapabilitiesChanged(this.runtime.leadership).catch((error) => {
+        if (!this.stopped) this.report(error);
+      });
+    }
+    this.startApplied();
+    for (const hosted of this.sessions.values()) {
+      await this.activate(hosted, true);
+    }
+    this.publish({ type: "leader_ready", leadership: this.runtime.leadership });
+    void this.compactEligibleHistory();
+  }
+
+  private async buildSession(view: BrainRecoveryView, token: string): Promise<HostedSession> {
+    const epoch = this.incarnationEpoch;
+    const assertCurrent = () => {
+      if (this.stopped || epoch !== this.incarnationEpoch || this.runtime.ownerToken !== token || this.runtime.leadership?.role !== "leader" || this.runtime.leadership.retiring) {
+        throw new StageCommitUnavailableError("host-incarnation", new Error("Host changed during session restoration"));
+      }
+    };
+    assertCurrent();
+    if (view.config.sdkVersion && !["0.84.2", "hecatos-native-1"].includes(view.config.sdkVersion)) throw new Error("committed session SDK version is incompatible");
+    if (view.config.protocolVersion && view.config.protocolVersion !== 1) throw new Error("committed session protocol version is incompatible");
+    const llmProvider = await this.credentials.resolveLlmProvider();
+    assertCurrent();
+    const selectedModel = await resolveHostSessionModel(llmProvider, view.config);
+    assertCurrent();
+    const cwd = view.config.cwd ?? this.cwd;
+    if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("committed session cwd must be an absolute project identity");
+    const projection = new CommittedProjection(view.sessionId, view.config);
+    projection.installSnapshot(
+      view.stages,
+      view.config,
+      view.history.head,
+      view.compactedBeforeIndex ?? 0,
+      view.compactedBaseConfig,
+    );
+    const coordinator = new StageCoordinator(this.options.store, token);
+    coordinator.seedHead(view.sessionId, view.branchId, view.history.head);
+    let execution: Parameters<typeof registerSessionExecution>[1];
+    let originalCalls: ReadonlySet<string> = new Set();
+    let cleanupExecution = () => {};
+    let detachGateway = () => {};
+    const cleanupRegistrations = () => {
+      stopUnavailable();
+      detachGateway();
+      cleanupExecution();
+      unregisterSessionStageCoordinator(view.sessionId, coordinator);
+      clearOriginalRecoveryCalls(view.sessionId, originalCalls);
+    };
+    const stopUnavailable = coordinator.onUnavailable(() => {
+      const hosted = this.sessions.get(view.sessionId);
+      if (hosted?.coordinator === coordinator) this.scheduleReceiptRecovery(hosted);
+    });
+    const unproject = coordinator.onCommitted((committed) => {
+      projection.applyCommittedStage(committed);
+      if (committed.stage.kind === "context_change") {
+        this.syncCatalogConfig(view.sessionId, projection.config, view.branchId);
+      }
+      if (
+        ["node_request", "tool_result"].includes(committed.stage.kind)
+        || (committed.stage.kind === "context_change" && (committed.stage.payload as any)?.action === "node_request_not_dispatched")
+      ) {
+        restoreManagedGatewayReservations(view.sessionId, projection.stages, { activationId: this.runtime.activationId });
+      }
+      const originals = getOriginalRecoveryCalls(view.sessionId);
+      setSessionRecovering(view.sessionId, recoveryOperations(projection.stages, view.sessionId).some((item) => originals.has(item.callInstanceId)), execution);
+    });
+    const uncompact = coordinator.onCompacted(({ checkpoint, pruneUpToIndex }) => {
+      projection.applyCompaction(checkpoint, pruneUpToIndex);
+      restoreManagedGatewayReservations(view.sessionId, projection.stages, {
+        activationId: this.runtime.activationId,
+        complete: true,
+        head: checkpoint.receipt.head,
+      });
+    });
+    let active = true;
+    const assertExecution = () => {
+      if (!active) throw new StageCommitUnavailableError("host-activation", new Error("retired host activation"));
+      this.runtime.assertExecution();
+      if (this.runtime.ownerToken !== token) throw new StageCommitUnavailableError("host-activation", new Error("stale Brain leadership capability"));
+    };
+    const pending = recoveryOperations(view.stages, view.sessionId);
+    execution = {
+      assertReady: assertExecution,
+      assertDispatchReady: async () => {
+        await this.runtime.assertBackendReady();
+        assertExecution();
+      },
+      capabilities: () => this.runtime.leadership?.capabilities,
+      activationId: this.runtime.activationId,
+      fenceToken: this.runtime.fenceToken,
+      recovering: pending.length > 0,
+      ...(this.options.allowLocalResources ? { allowLocalResources: true } : {}),
+      onOutcomeUnknown: (error) => {
+        if (!active || epoch !== this.incarnationEpoch || this.runtime.ownerToken !== token) return;
+        active = false;
+        const hosted = this.sessions.get(view.sessionId);
+        if (hosted) hosted.pendingOutcome = error;
+        const originals = new Set(getOriginalRecoveryCalls(view.sessionId));
+        const operation = recoveryOperations(projection.stages, view.sessionId).find((item) => item.operationRef === error.operationRef);
+        originals.add(operation?.callInstanceId ?? toolInvocations(projection.stages).filter((call) => call.toolCallId === error.toolCallId).at(-1)?.id ?? error.toolCallId);
+        originalCalls = setOriginalRecoveryCalls(view.sessionId, originals);
+        setSessionRecovering(view.sessionId, true, execution);
+      },
+    };
+    const isSubagent = isSubagentSessionId(view.sessionId);
+    const subagentMeta = isSubagent ? (view.config.subagent as ManagedSubagentConfigMeta | undefined) : undefined;
+    cleanupExecution = registerSessionExecution(view.sessionId, execution);
+    registerSessionStageCoordinator(view.sessionId, coordinator);
+    originalCalls = setOriginalRecoveryCalls(view.sessionId, pending.map((item) => item.callInstanceId));
+
+    const defaultSystemPrompt = isSubagent
+      ? appendUntrustedRemoteEventRule("Use the remote Node tools to carry out the user's task.")
+      : appendHecatosContext("Use the remote Node tools to carry out the user's task. During takeover, verify original operations before deciding how to continue.");
+    const configuredTools: string[] = Array.isArray(view.config.tools) ? view.config.tools : DEFAULT_HOST_TOOLS;
+    const sessionTools = isSubagent ? configuredTools.filter((t) => t !== "subagent") : configuredTools;
+
+    const toolRegistry = new HecatosToolRegistry();
+    registerHecatosGatewayTools(toolRegistry, getSharedGatewayServices());
+    let createdSession: BrainSession | undefined;
+    if (!isSubagent) {
+      toolRegistry.register(createSubagentToolDefinition({
+        getActiveTools: () => createdSession?.getActiveToolNames() ?? sessionTools,
+        getThinkingLevel: () => createdSession?.thinkingLevel ?? "off",
+      }));
+    }
+
+    const subagentGate = isSubagent && subagentMeta
+      ? createSubagentGateHandler({
+          sessionId: view.sessionId,
+          mode: subagentMeta.mode,
+          allowedNodes: subagentMeta.allowedNodes,
+          effectiveTools: subagentMeta.effectiveTools,
+          maxTurns: subagentMeta.maxTurns,
+          deadlineAt: subagentMeta.deadlineAt,
+        })
+      : undefined;
+    const subagentTurnTransform = isSubagent && subagentMeta
+      ? createSubagentTurnTransform({
+          sessionId: view.sessionId,
+          maxTurns: subagentMeta.maxTurns,
+        })
+      : undefined;
+
+    try {
+      assertCurrent();
+      const session = new BrainSession({
+        sessionId: view.sessionId,
+        cwd,
+        projection,
+        coordinator,
+        llmProvider,
+        toolRegistry,
+        activeTools: sessionTools,
+        model: selectedModel,
+        thinkingLevel: view.config.thinkingLevel,
+        systemPrompt: view.config.systemPrompt ?? defaultSystemPrompt,
+        formatSystemPrompt: appendUntrustedRemoteEventRule,
+        backend: {
+          assertReady: async () => {
+            await this.runtime.assertBackendReady();
+            if (this.runtime.ownerToken !== token) throw new Error("leadership changed before restoration");
+          },
+          assertExecution,
+          assertDispatchReady: async () => {
+            await this.runtime.assertBackendReady();
+            assertExecution();
+          },
+          canConsumeQueue: (lane) => {
+            assertExecution();
+            return lane === "events" || lane === "steer" || !sessionIsRecovering(view.sessionId);
+          },
+        },
+        compaction: {
+          enabled: () => Boolean(
+            !isSubagent &&
+            this.runtime.leadership?.capabilities?.includes("context-compaction-v1") &&
+            typeof this.options.store.compactContext === "function",
+          ),
+          maxHotMessages: this.options.maxHotMessages ?? 80,
+          onCompacted: (res) => {
+            const cur = this.sessions.get(view.sessionId);
+            if (cur) cur.lastCompactedPublishedIndex = res.receipt.head;
+            this.publish({
+              type: "session_compacted",
+              clusterId: this.runtime.leadership?.clusterId,
+              leadership: this.runtime.activationId,
+              sessionId: view.sessionId,
+              compactedBeforeIndex: res.compactedBeforeIndex,
+              index: res.receipt.head,
+              sequence: this.nextSequence(view.sessionId),
+            });
+          },
+        },
+        beforeToolCall: subagentGate,
+        transformContext: async () => {
+          assertExecution();
+          const operations = recoveryOperations(projection.stages, view.sessionId);
+          const ctx = buildRecoveryContext(
+            projection.history,
+            operations,
+            { ownerToken: this.runtime.activationId!, index: projection.index },
+            projection.stages,
+          );
+          let messages = ctx.messages as any[];
+          if (subagentTurnTransform) {
+            messages = subagentTurnTransform(messages, view.sessionId);
+          }
+          return messages;
+        },
+      });
+      createdSession = session;
+      assertCurrent();
+      projection.attachSession(session);
+      if (!isSubagent) {
+        detachGateway = attachManagedGatewaySession(view.sessionId, {
+          postEvent: async (msg: any, opts?: any) => {
+            const receipt = await session.postEvent(msg, opts);
+            const currentHosted = this.sessions.get(view.sessionId);
+            if (currentHosted === hosted && !session.isStreaming && !this.stopped) {
+              void runDetachedSubagentContext(() => this.drain(hosted)).catch((error) =>
+                this.reportSession(hosted, error),
+              );
+            }
+            return receipt;
+          },
+        });
+      }
+      this.options.configureSession?.(session);
+      const unsubscribe = session.subscribe((event) => {
+        this.touchSession(view.sessionId);
+        if (isSubagent && event.type === "agent_start" && this.isSubagentClosing(view.sessionId, hosted)) {
+          queueMicrotask(() => { void session.abort().catch(() => {}); });
+          return;
+        }
+        const accepted = event.type === "message_end" ? committedMessageReceipt(event.message) : undefined;
+        const sequence = this.nextSequence(view.sessionId);
+        this.publish({
+          ...event,
+          clusterId: this.runtime.leadership?.clusterId,
+          leadership: this.runtime.activationId,
+          sessionId: view.sessionId,
+          generationId: this.generationId(projection),
+          index: accepted?.index ?? projection.index,
+          ...(accepted ? { stageId: accepted.stageId, messageId: accepted.messageId, ...(accepted.itemId ? { itemId: accepted.itemId } : {}) } : {}),
+          sequence,
+        });
+        if (event.type === "agent_settled") {
+          queueMicrotask(() => { void this.drain(hosted).catch((error) => this.reportSession(hosted, error)); });
+        }
+      });
+      const hosted: HostedSession = {
+        session,
+        projection,
+        coordinator,
+        token,
+        createdAtIndex: view.index,
+        setOriginalCalls: (calls) => { originalCalls = setOriginalRecoveryCalls(view.sessionId, calls); },
+        cleanupRegistrations,
+        retire: () => { active = false; },
+        unsubscribe: () => { unsubscribe(); unproject(); uncompact(); },
+      };
+      this.sessions.set(view.sessionId, hosted);
+      this.touchSession(view.sessionId);
+      assertCurrent();
+      if (!projection.config.model || !projection.config.cwd) {
+        const resolved = {
+          ...projection.config,
+          cwd,
+          model: session.model,
+          thinkingLevel: session.thinkingLevel,
+          tools: session.getActiveToolNames(),
+          systemPrompt: projection.config.systemPrompt ?? session.systemPrompt,
+        };
+        if (!resolved.model) throw new Error("managed session needs an available model before execution");
+        await coordinator.commit(view.sessionId, "main", "context_change", { action: "set_config", config: JSON.parse(JSON.stringify(resolved)) });
+      }
+      assertCurrent();
+      return hosted;
+    } catch (error) {
+      active = false;
+      unproject();
+      uncompact();
+      cleanupRegistrations();
+      createdSession?.agent.abort();
+      createdSession?.dispose();
+      if (this.sessions.get(view.sessionId)?.coordinator === coordinator) this.sessions.delete(view.sessionId);
+      throw error;
+    }
+  }
+
+  private generationId(projection: CommittedProjection): string | undefined {
+    return [...projection.stages].reverse().find((item) => item.stage.kind === "generation_context")?.stage.stageId;
+  }
+
+  private async activate(hosted: HostedSession, takeover: boolean): Promise<void> {
+    const id = hosted.session.sessionId;
+    if (this.isSubagentClosing(id, hosted)) return;
+    this.runtime.assertExecution();
+    await finalizeConfirmedHostRecoveryCalls(hosted, this.options.store);
+    if (this.isSubagentClosing(id, hosted)) return;
+    await activateManagedGatewaySession(id, hosted.projection.stages, {
+      reconcileRetentionHolds: (activeHoldIds) => reconcileHostBgRetentionHolds(hosted, activeHoldIds),
+    });
+    if (this.isSubagentClosing(id, hosted)) return;
+    const pending = recoveryOperations(hosted.projection.stages, id);
+    const needsContinuation = pending.length > 0 || shouldContinueHistory(hosted.projection.history);
+    // Keep automatic event consumption paused until the takeover model has its first turn.
+    if (takeover && needsContinuation) {
+      if (hosted.session.isStreaming || this.isSubagentClosing(id, hosted)) return;
+      const takeoverRun = runDetachedSubagentContext(async () => {
+        if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
+        await hosted.session.sendCustomMessage(
+          {
+            customType: "brain-takeover",
+            content: "继续接替当前会话；先处理待核实操作。",
+            display: true,
+            details: { leadership: this.runtime.activationId, deliveryTimestamp: hosted.projection.index },
+          },
+          { triggerTurn: true, internalAuthToken: BRAIN_INTERNAL_CUSTOM_TOKEN },
+        );
+      })
+        .then(() => {
+          if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
+          hosted.session.activateCommittedSession();
+          return this.drain(hosted);
+        })
+        .catch((error) => this.reportSession(hosted, error))
+        .finally(() => { if (hosted.activating === takeoverRun) hosted.activating = undefined; });
+      hosted.activating = takeoverRun;
+    } else {
+      hosted.session.activateCommittedSession();
+      void this.drain(hosted).catch((error) => this.reportSession(hosted, error));
+    }
+  }
+
+  private drain(hosted: HostedSession): Promise<void> {
+    const id = hosted.session.sessionId;
+    if (this.isSubagentClosing(id, hosted)) return Promise.resolve();
+    hosted.drainRequested = true;
+    if (hosted.draining) return hosted.draining;
+    const task = runDetachedSubagentContext(async () => {
+      while (hosted.drainRequested && !hosted.session.isStreaming && !hosted.receiptBlocked) {
+        hosted.drainRequested = false;
+        if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
+        this.runtime.assertExecution();
+        if (await hosted.session.resumeCommittedQueue()) hosted.drainRequested = true;
+      }
+    });
+    hosted.draining = task;
+    return task.finally(() => { if (hosted.draining === task) hosted.draining = undefined; });
+  }
+
+  async createSession(config: Record<string, any> = {}, sessionId: string = randomUUID(), signal?: AbortSignal): Promise<string> {
+    const run = this.reconciliation.then(() => createHostSessionNow(this.lifecycleCtx, config, sessionId, signal));
+    this.reconciliation = run.then(() => {}, () => {});
+    return run;
+  }
+
+  async admit(sessionId: string, text: string, operationId: string, timestamp?: number, lane: "steer" | "followUp" = "steer", images?: any[]): Promise<void> {
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      const prior = hosted.projection.stages.find((item) => item.stage.stageId === operationId);
+      if (prior) {
+        const payload = prior.stage.payload as any;
+        if (prior.stage.kind !== "queued_input" || payload?.message?.role !== "user" || payload.lane !== lane
+          || !isDeepStrictEqual(payload.message.content, [{ type: "text", text }, ...(images ?? [])])) {
+          throw new Error("operationId reused for different input");
+        }
+        return;
+      }
+      if (lane === "followUp") await hosted.session.followUp(text, images, { operationId, timestamp });
+      else await hosted.session.steer(text, images, { operationId, timestamp });
+      let activeHosted = hosted;
+      if (this.sessions.get(sessionId) !== activeHosted) {
+        activeHosted = await this.ensureSessionLoaded(sessionId);
+      }
+      if (!activeHosted.session.isStreaming) {
+        void runDetachedSubagentContext(() => this.drain(activeHosted)).catch((error) => this.reportSession(activeHosted, error));
+      }
+    });
+  }
+
+  async runSubagentBatch(
+    parentSessionId: string,
+    parentToolCallId: string,
+    tasks: readonly ValidatedSubagentTask[],
+    parentSignal?: AbortSignal,
+    onUpdate?: (update: any) => void,
+  ): Promise<SubagentTaskOutcome[]> {
+    return runHostSubagentBatch(this.subagentsCtx, parentSessionId, parentToolCallId, tasks, parentSignal, onUpdate);
+  }
+
+  async finalizeAndRetireSubagent(
+    childId: string,
+    parentSessionId: string,
+    outcomeHint: SubagentRetireOutcomeHint,
+  ): Promise<SubagentRetireResult> {
+    return finalizeAndRetireHostSubagent(this.subagentsCtx, childId, parentSessionId, outcomeHint);
+  }
+
+  async resume(sessionId: string): Promise<void> {
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      await hosted.coordinator.reconcileUnresolved();
+      if (this.sessions.get(sessionId) !== hosted || this.runtime.ownerToken !== hosted.token) {
+        throw new StageCommitUnavailableError("resume", new Error("Host changed during receipt recovery"));
+      }
+      hosted.receiptBlocked = false;
+      if (hosted.receiptTimer) clearTimeout(hosted.receiptTimer);
+      hosted.receiptTimer = undefined;
+      if (isSubagentSessionId(sessionId) && this.isSubagentClosing(sessionId, hosted)) {
+        if (this.closingSubagents.has(sessionId)) {
+          // An outer finalizeAndRetireSubagent call is already waiting next on this.reconciliation!
+          return;
+        }
+        const saved = this.pendingSubagentRetireHints.get(sessionId);
+        const meta = hosted.projection.config?.subagent;
+        const pId = saved?.parentSessionId ?? meta?.parentSessionId ?? "";
+        const hint = saved?.outcomeHint ?? {
+          startedAt: meta?.createdAt ?? Date.now(),
+          maxTurns: meta?.maxTurns ?? 12,
+        };
+        if (reconciliationLaneContext.getStore() === true) {
+          await finalizeAndRetireHostSubagentOnReconciliation(this.subagentsCtx, sessionId, pId, hint);
+        } else {
+          await this.finalizeAndRetireSubagent(sessionId, pId, hint);
+        }
+        return;
+      }
+      const pending = recoveryOperations(hosted.projection.stages, sessionId);
+      hosted.setOriginalCalls(pending.map((item) => item.callInstanceId));
+      setSessionRecovering(sessionId, pending.length > 0);
+      if (await hosted.session.resumePendingQueueTake(false)) {
+        if (this.isSubagentClosing(sessionId, hosted)) return;
+        this.runtime.assertExecution();
+        await finalizeConfirmedHostRecoveryCalls(hosted, this.options.store);
+        if (this.isSubagentClosing(sessionId, hosted)) return;
+        await activateManagedGatewaySession(sessionId, hosted.projection.stages, {
+          reconcileRetentionHolds: (activeHoldIds) => reconcileHostBgRetentionHolds(hosted, activeHoldIds),
+        });
+        if (this.isSubagentClosing(sessionId, hosted)) return;
+        const resumedRun = runDetachedSubagentContext(async () => {
+          if (this.stopped || this.isSubagentClosing(sessionId, hosted) || this.sessions.get(sessionId) !== hosted) return;
+          await hosted.session.continueTurn();
+        })
+          .then(() => {
+            if (this.stopped || this.isSubagentClosing(sessionId, hosted) || this.sessions.get(sessionId) !== hosted) return;
+            hosted.session.activateCommittedSession();
+            return this.drain(hosted);
+          })
+          .catch((error) => this.reportSession(hosted, error))
+          .finally(() => { if (hosted.activating === resumedRun) hosted.activating = undefined; });
+        hosted.activating = resumedRun;
+        return;
+      }
+      await this.activate(hosted, true);
+    });
+  }
+
+  async configure(sessionId: string, changes: Record<string, any>): Promise<Record<string, any>> {
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      if (hosted.session.isStreaming || sessionIsRecovering(sessionId)) throw new Error("wait for this session's active/recovery turn before changing its configuration");
+      if (Object.keys(changes).some((key) => !["modelRef", "thinkingLevel", "tools", "systemPrompt"].includes(key))) throw new Error("unsupported managed configuration field");
+      const config = { ...hosted.projection.config, ...changes };
+      if (changes.modelRef) {
+        config.model = hosted.session.llmProvider.getModel(changes.modelRef.provider, changes.modelRef.id);
+        if (!config.model) throw new Error("requested remote model is unavailable");
+        if (!config.model.reasoning) config.thinkingLevel = "off";
+      }
+      if (changes.thinkingLevel !== undefined && !VALID_THINKING_LEVELS.has(changes.thinkingLevel)) throw new Error("invalid thinking level");
+      if (config.model && !config.model.reasoning) config.thinkingLevel = "off";
+      if (config.systemPrompt !== undefined && typeof config.systemPrompt !== "string") throw new Error("systemPrompt must be text");
+      if (config.tools && (!Array.isArray(config.tools) || config.tools.some((tool: unknown) => typeof tool !== "string" || !DEFAULT_HOST_TOOLS.includes(tool)))) throw new Error("invalid managed tool set");
+      await hosted.coordinator.commit(sessionId, "main", "context_change", { action: "set_config", config: JSON.parse(JSON.stringify(config)) });
+      return hosted.projection.config;
+    });
+  }
+
+  async clearQueue(sessionId: string, operationId?: string): Promise<unknown> {
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      return hosted.session.clearQueueCommitted(operationId);
+    });
+  }
+
+  async catalog(): Promise<unknown> {
+    this.runtime.assertExecution();
+    const llmProvider = await this.credentials.resolveLlmProvider();
+    const available = await llmProvider.listAvailableModels();
+    const names: Record<string, string> = {}, thinkingLevels: Record<string, string[]> = {}, thinkingLevelMaps: Record<string, unknown> = {};
+    for (const model of available) {
+      const key = `${model.provider}:${model.id}`;
+      names[key] = model.name;
+      thinkingLevels[key] = [...llmProvider.getSupportedThinkingLevels(model)];
+      if ((model as any).thinkingLevelMap) thinkingLevelMaps[key] = (model as any).thinkingLevelMap;
+    }
+    return {
+      models: names,
+      modelList: available.map(({ provider, id, name }) => ({ provider, id, name })),
+      defaultModel: null,
+      thinkingLevels,
+      thinkingLevelMaps,
+      thinkingLevelPins: {},
+    };
+  }
+
+  async readResult(sessionId: string, input: { node: string; resultId: string; section?: string; offset?: number; limit?: number }): Promise<unknown> {
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      const hasReference = (value: any): boolean => {
+        if (!value || typeof value !== "object") return false;
+        if (value.resultRef?.id === input.resultId && (!value.resultRef.node || value.resultRef.node === input.node)) return true;
+        return Object.values(value).some(hasReference);
+      };
+      if (!hosted.projection.stages.some(({ stage }) => hasReference(stage.payload))) throw new Error("result reference is not confirmed in this session");
+      const cfg = getNode(input.node);
+      if (!cfg) throw new Error("unknown result Node");
+      return callNode(cfg, "/result/read", { resultId: input.resultId, section: input.section ?? "payload", offset: input.offset ?? 0, limit: input.limit ?? 1024 });
+    });
+  }
+
+  async hasConfirmedMedia(sessionId: string, node: string, remotePath: string): Promise<boolean> {
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      let hosted = this.sessions.get(sessionId);
+      if (!hosted) {
+        if (!this.sessionCatalog.has(sessionId)) return false;
+        try {
+          hosted = await this.ensureSessionLoaded(sessionId);
+        } catch {
+          return false;
+        }
+      }
+      return hosted.projection.stages.some(({ stage }) => {
+        if (stage.kind !== "tool_result" || !stage.payload || typeof stage.payload !== "object") return false;
+        const payload = stage.payload as Record<string, any>;
+        if (payload.isError === true) return false;
+        if (payload.toolName !== "node_image" && payload.toolName !== "node_video") return false;
+        const details = payload.details;
+        return Boolean(
+          details &&
+          typeof details === "object" &&
+          details.node === node &&
+          details.path === remotePath &&
+          (details.mediaType === "image" || details.mediaType === "video"),
+        );
+      });
+    });
+  }
+
+  private startApplied(): void {
+    if (!this.runtime.leadership?.capabilities?.includes("applied-stream-v1")) return;
+    const lifetime = this.appliedAbort = new AbortController();
+    const token = this.runtime.ownerToken;
+    this.appliedTask = (async () => {
+      while (!lifetime.signal.aborted && token === this.runtime.ownerToken && !this.stopped) {
+        try {
+          for await (const event of this.options.store.applied(this.appliedFeed.cursor, lifetime.signal)) {
+            if (lifetime.signal.aborted || token !== this.runtime.ownerToken) break;
+            this.appliedFeed.consume(event as AppliedFact, (fact) => {
+              applyHostFact(
+                {
+                  runtime: this.runtime,
+                  nodes: this.nodes,
+                  credentials: this.credentials,
+                  sessions: this.sessions,
+                  sessionCatalog: this.sessionCatalog,
+                  sessionLastActive: this.sessionLastActive,
+                  disposeSingleSession: (id, hosted) => this.disposeSingleSession(id, hosted),
+                  syncCatalogConfig: (sid, cfg, branchId) => this.syncCatalogConfig(sid, cfg, branchId),
+                  nextSequence: (sid) => this.nextSequence(sid),
+                  publish: (ev) => this.publish(ev),
+                },
+                fact,
+              );
+            });
+          }
+        } catch (error) {
+          if (lifetime.signal.aborted) break;
+          // Facts are a cache, never a source of authority. A bad fact closes
+          // execution until an authoritative role/recovery check can rebuild it.
+          if (error instanceof StageConflictError) {
+            this.runtime.close();
+            lifetime.abort();
+            this.report(error);
+            this.requestReconcile();
+            return;
+          }
+          await this.runtime.check();
+        }
+        if (!lifetime.signal.aborted) {
+          await sleep(250, lifetime.signal);
+        }
+      }
+    })();
+  }
+
+  private async stopApplied(): Promise<void> {
+    this.appliedAbort?.abort();
+    const task = this.appliedTask;
+    this.appliedTask = undefined;
+    this.appliedAbort = undefined;
+    await task;
+  }
+
+  private disposeSingleSession(id: string, hosted: HostedSession): void {
+    disposeSingleHostSession(this.lifecycleCtx, id, hosted);
+  }
+
+  private async disposeSessions(): Promise<void> {
+    disposeAllHostSessions(this.lifecycleCtx);
+  }
+
+  async stop(): Promise<void> {
+    this.stopped = true;
+    this.stopRoleListener?.();
+    this.stopRoleListener = undefined;
+    this.stopCapabilitiesListener?.();
+    this.stopCapabilitiesListener = undefined;
+    this.unregisterSubagentHost?.();
+    this.unregisterSubagentHost = undefined;
+    this.credentials.stop();
+    if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
+    this.reconcileTimer = undefined;
+    if (this.compactionTimer) clearInterval(this.compactionTimer);
+    this.compactionTimer = undefined;
+    if (this.mcpReconcileTimer) clearInterval(this.mcpReconcileTimer);
+    this.mcpReconcileTimer = undefined;
+    this.unresolvedMcpSessions.clear();
+    await this.lifecycleState.compacting?.catch(() => {});
+    await this.mcpReconciling?.catch(() => {});
+    await this.runtime.stop().catch((error) => this.report(error));
+    await this.stopApplied();
+    await this.reconciliation;
+    await this.disposeSessions();
+    this.credentials.stop();
+    this.nodes.stopOwnedOnboarding();
+    this.nodes.unmount();
+    this.nodes.leaveClusterMode();
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(resolve(process.argv[1])).href) {
+  void runBrainHostMain({ createHost: (options) => new ManagedBrainHost(options) }).catch((error) => {
+    console.error(error);
+    process.exitCode = 1;
+  });
+}
