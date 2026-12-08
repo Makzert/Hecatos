@@ -6,7 +6,7 @@
 
 ```text
 Thin Clients (shared AG-UI REST + SSE protocol)
-  ├─ control-plane/cli/                极简原生终端 CLI（hecatos-cli.ts + cli-args.ts + cli-commands.ts）
+  ├─ control-plane/bin/ + cli/         极简原生终端 CLI（bin/hecatos.mjs + hecatos-cli.ts + cli-args.ts + cli-commands.ts）
   └─ web/                              Vite + React + @assistant-ui/react 极薄 Web 控制台
                                          │ HTTP + AG-UI SSE
                                          ▼
@@ -106,7 +106,7 @@ Node Runtime (node-agent/ — 单进程 Go 静态二进制，零外部依赖)
 | `control-plane/brain/host.ts` + `host-{lifecycle,recovery,subagents,nodes,credentials,server}.ts` + `ag-ui.ts` | `ManagedBrainHost`（Raft 节点注册表与凭据同步投影、AppliedFeed 事实消费、定期 `compact_history`、MCP 槽位对账）、AG-UI SSE、`/nodes`、`/onboard/*`、`/mcp` 与 `/sessions/:id/media` |
 | `control-plane/brain/mcp-fencing.ts` + `tls-fetch.ts` | 集群 `/mcp` `runtime:mcp-exec:<node>`（及受 `mcp-ctrl-compaction-v1` 门控的 `runtime:mcp-ctrl:<node>`）Raft 槽位围栏、可取消 `withMcpNodeLock`（与 `node_exec` 轮询解耦严守 55s MCP 契约）与自动对账器；基于 `node:https` 的私有 CA 信任 `fetch` |
 | `control-plane/brain/embedded-brain.ts` / `http-stage-store.ts` / `replica-runtime.ts` | 单机嵌入式 1 节点 Go `brain-service` 启动器、统一 `HttpStageStore`、`ReplicaRuntime` 自动续租（4s/15s TTL）与失活租约自愈接管 |
-| `control-plane/cli/` (`hecatos-cli.ts` / `cli-args.ts` / `cli-commands.ts`) | 极简原生终端 CLI（参数解析、单机内置 Host + 集群切主重连 + 交互斜杠命令） |
+| `control-plane/bin/hecatos.mjs` + `cli/` (`hecatos-cli.ts` / `cli-args.ts` / `cli-commands.ts`) | 极简原生终端 CLI（跨平台 `hecatos` 二进制入口、参数解析、单机内置 Host + 集群切主重连 + 交互斜杠命令） |
 | `control-plane/node-gateway.ts` + `gateway/` | 单实例服务图、18 个网关工具、command-lanes、transfer-v2、恢复编排、BG watcher 与 onboarding |
 | `control-plane/subagents/` | `subagent` 工具、单调权限门禁（含受限 `allowedNodes` 拦截无参数 `node_status({})`）、隔离上下文与无模型快速对账/接管 |
 | `web/` | Vite + React + `@assistant-ui/react` 极薄 Web 控制台（`ExternalStoreRuntime` + 可信 `allowedPeerOrigins` 故障切换） |

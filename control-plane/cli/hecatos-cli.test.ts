@@ -356,3 +356,149 @@ test("Hecatos CLI standalone local mode refuses non-loopback bind without --toke
     /Refusing to bind --local to non-loopback/,
   );
 });
+
+test("bin/hecatos.mjs executes in-process, survives symlinks & poisoned caller tsconfig/TSX_TSCONFIG_PATH, and reports missing dependencies cleanly", async () => {
+  const { execFile } = await import("node:child_process");
+  const { copyFileSync, mkdirSync, symlinkSync, writeFileSync } = await import("node:fs");
+  const { resolve } = await import("node:path");
+  const { promisify } = await import("node:util");
+  const execFileAsync = promisify(execFile);
+
+  const binPath = resolve(import.meta.dirname, "..", "bin", "hecatos.mjs");
+  const dir = mkdtempSync(join(tmpdir(), "hecatos-bin-test-"));
+
+  const runBin = async (
+    script: string,
+    args: string[],
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    nodeArgs: string[] = [],
+  ) => {
+    try {
+      const { stdout, stderr } = await execFileAsync(process.execPath, [...nodeArgs, script, ...args], {
+        cwd,
+        env,
+        timeout: 15_000,
+      });
+      return { code: 0, stdout, stderr };
+    } catch (err: any) {
+      return {
+        code: typeof err.code === "number" ? err.code : 1,
+        stdout: String(err.stdout ?? ""),
+        stderr: String(err.stderr ?? ""),
+      };
+    }
+  };
+
+  try {
+    // 1. Direct execution: --help exits 0; unknown flag exits 2; Node < 22 exits 1 with friendly version message
+    const oldNodePreload =
+      "data:text/javascript,Object.defineProperty(process.versions,'node',{value:'20.10.0'})";
+    const oldNodeRes = await runBin(binPath, ["--help"], dir, process.env, ["--import", oldNodePreload]);
+    assert.equal(oldNodeRes.code, 1);
+    assert.match(oldNodeRes.stderr, /Hecatos requires Node\.js 22\+ \(detected v20\.10\.0\)/);
+
+    const helpRes = await runBin(binPath, ["--help"], dir, process.env);
+    assert.equal(helpRes.code, 0, helpRes.stderr);
+    assert.match(helpRes.stdout, /Usage:\n\s+hecatos \[options\]/);
+
+    const badFlagRes = await runBin(binPath, ["--definitely-unknown-flag"], dir, process.env);
+    assert.equal(badFlagRes.code, 2);
+    assert.match(badFlagRes.stderr, /Unknown option/);
+
+    // 2. Poisoned caller cwd tsconfig.json + broken ambient TSX_TSCONFIG_PATH + symlink with NODE_PRESERVE_SYMLINKS=1
+    const projectDir = join(dir, "foreign-ts-project");
+    mkdirSync(join(projectDir, "poison"), { recursive: true });
+    writeFileSync(join(projectDir, "poison", "typebox.ts"), "throw new Error('hijacked typebox');\n");
+    writeFileSync(
+      join(projectDir, "tsconfig.json"),
+      JSON.stringify({
+        compilerOptions: {
+          baseUrl: ".",
+          paths: {
+            "*": ["./poison/*"],
+            typebox: ["./poison/typebox.ts"],
+          },
+        },
+      }),
+    );
+
+    const poisonedEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      NODE_PRESERVE_SYMLINKS: "1",
+      TSX_TSCONFIG_PATH: "./nonexistent-tsconfig.json",
+    };
+
+    const poisonedDirect = await runBin(binPath, ["--help"], projectDir, poisonedEnv);
+    assert.equal(poisonedDirect.code, 0, poisonedDirect.stderr);
+    assert.match(poisonedDirect.stdout, /Hecatos Terminal CLI/);
+
+    // Directory junction works unprivileged on Windows as well as macOS/Linux, and --preserve-symlinks-main
+    // keeps import.meta.url uncanonicalized on entry so realpathSync in bin/hecatos.mjs is genuinely exercised.
+    const junctionBinDir = join(dir, "junction-bin");
+    symlinkSync(resolve(binPath, ".."), junctionBinDir, "junction");
+    const junctionRes = await runBin(
+      join(junctionBinDir, "hecatos.mjs"),
+      ["--help"],
+      projectDir,
+      poisonedEnv,
+      ["--preserve-symlinks-main"],
+    );
+    assert.equal(junctionRes.code, 0, junctionRes.stderr);
+    assert.match(junctionRes.stdout, /Hecatos Terminal CLI/);
+
+    const symlinkDir = join(dir, "linked-bin");
+    mkdirSync(symlinkDir, { recursive: true });
+    const linkedScript = join(symlinkDir, "hecatos");
+    let symlinkCreated = false;
+    try {
+      symlinkSync(binPath, linkedScript);
+      symlinkCreated = true;
+    } catch (err: any) {
+      if (!(process.platform === "win32" && (err?.code === "EPERM" || err?.code === "EACCES"))) {
+        throw err;
+      }
+    }
+    if (symlinkCreated) {
+      const linkedRes = await runBin(linkedScript, ["--help"], projectDir, poisonedEnv, ["--preserve-symlinks-main"]);
+      assert.equal(linkedRes.code, 0, linkedRes.stderr);
+      assert.match(linkedRes.stdout, /Hecatos Terminal CLI/);
+    }
+
+    // 3. Isolated copy without node_modules reports clean install instruction and exits 1;
+    //    isolated copy with fake node_modules but missing tsconfig.json fails closed (never reads caller cwd tsconfig).
+    const isolatedPkgDir = join(dir, "isolated-no-deps");
+    const isolatedDir = join(isolatedPkgDir, "bin");
+    const isolatedHome = join(dir, "isolated-home");
+    mkdirSync(isolatedDir, { recursive: true });
+    mkdirSync(isolatedHome, { recursive: true });
+    const isolatedBin = join(isolatedDir, "hecatos.mjs");
+    copyFileSync(binPath, isolatedBin);
+
+    const missingDeps = await runBin(isolatedBin, ["--help"], isolatedHome, {
+      ...process.env,
+      NODE_PATH: "",
+      HOME: isolatedHome,
+      USERPROFILE: isolatedHome,
+    });
+    assert.equal(missingDeps.code, 1);
+    assert.match(missingDeps.stderr, /Install dependencies first: \(cd control-plane && npm ci\)/);
+    assert.doesNotMatch(missingDeps.stderr, /ERR_MODULE_NOT_FOUND/);
+
+    for (const dep of ["@earendil-works/pi-ai", "typebox"]) {
+      const depDir = join(isolatedPkgDir, "node_modules", dep);
+      mkdirSync(depDir, { recursive: true });
+      writeFileSync(join(depDir, "package.json"), JSON.stringify({ name: dep, version: "0.0.0" }));
+    }
+    symlinkSync(
+      resolve(import.meta.dirname, "..", "node_modules", "tsx"),
+      join(isolatedPkgDir, "node_modules", "tsx"),
+      "junction",
+    );
+    const missingTsconfig = await runBin(isolatedBin, ["--help"], projectDir, poisonedEnv);
+    assert.equal(missingTsconfig.code, 1);
+    assert.match(missingTsconfig.stderr, /Missing control-plane tsconfig\.json/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

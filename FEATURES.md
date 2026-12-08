@@ -5,8 +5,8 @@
 | 组件 | 当前标识 |
 |---|---|
 | Node Runtime (`node-agent`) | 默认源码版本 `0.4.0`；发布脚本注入 `0.4.0-<git 短哈希>`，单一 Go 静态二进制，无外部运行时依赖 |
-| 控制平面运行时 (`control-plane`) | `@hecatos/control-plane 0.2.0`（原生 Raft-first `BrainSession`，**0 Pi SDK 补丁**，仅依赖无补丁 `@earendil-works/pi-ai 0.84.2` + `typebox`） |
-| 终端 CLI (`./run-hecatos.sh`) | 极简原生 `readline` + ANSI CLI，单机自动启动嵌入式 1 节点 Go `brain-service`，集群自动切主重连 |
+| 控制平面运行时 (`control-plane`) | `@hecatos/control-plane 0.2.0`（原生 Raft-first `BrainSession`，**0 Pi SDK 补丁**，运行时仅依赖无补丁 `@earendil-works/pi-ai 0.84.2`、`typebox` 与 `tsx`） |
+| 终端 CLI (`hecatos` / `control-plane/bin/hecatos.mjs`) | 极简原生 `readline` + ANSI CLI，单机自动启动嵌入式 1 节点 Go `brain-service`，集群自动切主重连 |
 | Web 控制台 (`web/`) | `@hecatos/web 0.2.0`（Vite + React + `@assistant-ui/react`，消费 AG-UI REST/SSE） |
 | `gateway-bootstrap` | `0.1.0`（独立 Go 常驻引导守护进程） |
 | `brain-service` | Go Raft v2 分布式共识服务（静态 1/3/5 投票副本） |
@@ -82,7 +82,7 @@
 
 ## 5. 部署前提与主要上限
 
-- 控制平面仅依赖 Node 22+ 与无补丁 `@earendil-works/pi-ai`；CLI 通过根目录 `./run-hecatos.sh` 启动，Web 通过 `web/` 启动。
+- 控制平面仅依赖 Node 22+ 与无补丁 `@earendil-works/pi-ai`、`typebox`、`tsx`；CLI 通过 `hecatos`（`cd control-plane && npm link` 或 `node control-plane/bin/hecatos.mjs`）启动，Web 通过 `web/` 启动。
 - 成员节点只需对应平台的单个 `node-agent` Go 静态二进制（Linux/macOS/Windows × amd64/arm64），**零 Node.js 或其他外部运行时依赖**。
 - 节点默认端口 `18789`（默认绑定 `127.0.0.1`），`BrainHostServer` 默认端口 `9080`，`gateway-bootstrap` 默认端口 `8888`。
 - `/exec`、`/session/exec` 默认超时 120 秒、上限 600 秒；普通请求体与 `/read` 单次上限 1 MiB；stdout/stderr 内存环形缓冲全局上限 64 MiB，终态返回 24 KiB 内联 + 4 KiB 不可变头部预览（`\r` 折叠）并自动附带 `resultRef` 分页指引（完整输出持久保存在 Result Store）。

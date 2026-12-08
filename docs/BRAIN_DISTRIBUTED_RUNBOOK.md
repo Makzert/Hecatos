@@ -70,7 +70,7 @@ curl --fail --silent --show-error \
 
 ## 启动每副本的 Brain Host
 
-先在 `control-plane/` 执行 `npm ci`（零 Pi SDK 补丁，仅依赖原生 `@earendil-works/pi-ai` 与 `typebox`）。在多副本集群中，为全部 Brain Host 配置相同的静态 32 字节主密钥（`HECATOS_CREDENTIALS_KEY`：64 位 hex 或 32 字节 base64，或权限为 `0600`/`0400` 的 `HECATOS_CREDENTIALS_KEY_FILE`）即可启用 `credentials-registry-v1`：首次空表时自动将本机 `~/.pi/agent/auth.json` 经 **AES-256-GCM**（随机 12B Nonce + AAD 绑定 `clusterId + providerId`）加密迁移至 Raft（`brain-service` 与快照全程零明文），后续 OAuth 令牌刷新严格由当前多数派 Leader 单点执行并按 `providerId` `expectedRecordVersion` CAS 写回；若多节点集群未配置主密钥，Host 自动回退只读本地模式并禁止 OAuth 刷新与凭据写入以防多机双刷。节点清单与邀请码在具备 `nodes-registry-v1` 能力的集群中自动经 Raft 唯一权威复制（首次空表时自动幂等导入本地 `nodes.json` 并标记 `nodesMigrated`，之后跨副本一致同步），会话权威配置亦来自 Brain。
+先在 `control-plane/` 执行 `npm ci`（零 Pi SDK 补丁，运行时仅依赖原生 `@earendil-works/pi-ai`、`typebox` 与 `tsx`）。在多副本集群中，为全部 Brain Host 配置相同的静态 32 字节主密钥（`HECATOS_CREDENTIALS_KEY`：64 位 hex 或 32 字节 base64，或权限为 `0600`/`0400` 的 `HECATOS_CREDENTIALS_KEY_FILE`）即可启用 `credentials-registry-v1`：首次空表时自动将本机 `~/.pi/agent/auth.json` 经 **AES-256-GCM**（随机 12B Nonce + AAD 绑定 `clusterId + providerId`）加密迁移至 Raft（`brain-service` 与快照全程零明文），后续 OAuth 令牌刷新严格由当前多数派 Leader 单点执行并按 `providerId` `expectedRecordVersion` CAS 写回；若多节点集群未配置主密钥，Host 自动回退只读本地模式并禁止 OAuth 刷新与凭据写入以防多机双刷。节点清单与邀请码在具备 `nodes-registry-v1` 能力的集群中自动经 Raft 唯一权威复制（首次空表时自动幂等导入本地 `nodes.json` 并标记 `nodesMigrated`，之后跨副本一致同步），会话权威配置亦来自 Brain。
 
 ```sh
 export BRAIN_URL='http://127.0.0.1:18890'
@@ -91,7 +91,7 @@ npm run brain:host
 
 ### 单机 `--local` 嵌入式模式
 
-运行 `npm run brain:host:local`（或 `./run-hecatos.sh` 本地 CLI）时，宿主通过 `control-plane/brain/embedded-brain.ts` 自动拉起一个嵌入式 1 节点 Go `brain-service`（固定身份 `clusterId: "hecatos-local"`、`replicaId: "local-1"`、`startupMode: "bootstrap"`、`allowSingleNode: true`、`127.0.0.1:0` 临时 HTTP/Raft 端口、随机 ephemeral token、`dataDir` 指向本地 `stateDir`），轮询 `/v1/cluster/leadership` 直至 `role === "leader" && ready === true` 后才对外提供服务。二进制按 `HECATOS_BRAIN_SERVICE_BIN` → 预编译路径 / `PATH` → 按需原子 `go build` 缓存的顺序定位；关停时严格先执行 `host.stop()`（经 HTTP 退休 Host activation）再关闭嵌入式 Go 进程。单机与集群共用同一份 Go Raft 权威 FSM，旧 TS `LocalStageStore` 已移除。
+运行 `npm run brain:host:local`（或 `hecatos` / `node control-plane/bin/hecatos.mjs` 本地 CLI）时，宿主通过 `control-plane/brain/embedded-brain.ts` 自动拉起一个嵌入式 1 节点 Go `brain-service`（固定身份 `clusterId: "hecatos-local"`、`replicaId: "local-1"`、`startupMode: "bootstrap"`、`allowSingleNode: true`、`127.0.0.1:0` 临时 HTTP/Raft 端口、随机 ephemeral token、`dataDir` 指向本地 `stateDir`），轮询 `/v1/cluster/leadership` 直至 `role === "leader" && ready === true` 后才对外提供服务。二进制按 `HECATOS_BRAIN_SERVICE_BIN` → 预编译路径 / `PATH` → 按需原子 `go build` 缓存的顺序定位；关停时严格先执行 `host.stop()`（经 HTTP 退休 Host activation）再关闭嵌入式 Go 进程。单机与集群共用同一份 Go Raft 权威 FSM，旧 TS `LocalStageStore` 已移除。
 
 新 leader 先重建所有会话及未决序号保留位，再开执行门。接替模型先核实原操作；完整结果按原 toolCall 回填。未确认的预览可被新生成替换。
 

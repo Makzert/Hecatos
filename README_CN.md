@@ -68,15 +68,18 @@ Hecatos 把多机协同拆成三层：**操作入口 → 控制平面 → 成员
 (cd control-plane && npm ci)
 (cd web && npm ci)
 
+# Optional: link the `hecatos` CLI globally (or run `node control-plane/bin/hecatos.mjs` directly)
+(cd control-plane && npm link)
+
 # Option A: Local Terminal CLI (auto-starts embedded 1-node Go brain-service)
-./run-hecatos.sh
+hecatos
 
 # Option B: Local Brain Host + Web Console
 (cd control-plane && npm run brain:host:local)   # http://127.0.0.1:9080
 (cd web && npm run dev)                          # http://localhost:5173
 
 # Option C: Multi-replica Raft cluster (see docs/BRAIN_DISTRIBUTED_RUNBOOK.md)
-./run-hecatos.sh --url http://127.0.0.1:9080 --token "$BRAIN_HOST_TOKEN"
+hecatos --url http://127.0.0.1:9080 --token "$BRAIN_HOST_TOKEN"
 ```
 
 ### 2. 配置或接纳节点
@@ -125,13 +128,13 @@ powershell -ExecutionPolicy Bypass -Command "iwr -UseBasicParsing http://192.168
 
 ```bash
 # Run one prompt non-interactively and exit
-./run-hecatos.sh -p "Check disk usage on all nodes"
+hecatos -p "Check disk usage on all nodes"
 
 # Pick a specific model or resume an existing session
-./run-hecatos.sh -m deepseek/deepseek-chat --session <id>
+hecatos -m deepseek/deepseek-chat --session <id>
 
 # Expose Gateway MCP (/mcp) without Brain for external MCP clients
-./run-hecatos.sh --gateway-only --port 9080
+hecatos --gateway-only --port 9080
 ```
 
 **常用交互式斜杠命令：**
