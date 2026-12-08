@@ -622,3 +622,408 @@ test("R5 P1-1: step-down mid-ensureMcpSynced rejects /mcp and /mcp/status with 5
     }
   }
 });
+
+test("Cluster BrainHostServer /mcp survives Leader A -> Leader B failover and Leader B -> Leader A failback via Follower proxy without 404 session not found", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hecatos-mcp-failover-"));
+  const nodesFile = join(dir, "nodes.json");
+  writeFileSync(nodesFile, JSON.stringify({ nodes: [] }));
+  const prevNodesConfig = process.env.PI_NODES_CONFIG;
+  process.env.PI_NODES_CONFIG = nodesFile;
+
+  const store = new MemoryBrainStageStore();
+  const leaseHost = new ManagedBrainHost({ store, agentDir: dir, allowLocalResources: false });
+  await leaseHost.start();
+  const leasedOwnerToken = leaseHost.runtime.ownerToken!;
+  let leaderAChange: (() => void) | undefined;
+  let leaderBChange: (() => void) | undefined;
+
+  const hostA: any = {
+    options: { store, allowLocalResources: false, peerHosts: {} },
+    runtime: {
+      executable: true,
+      activationId: "act-leader-a-1" as string | undefined,
+      ownerToken: leasedOwnerToken,
+      leadership: { role: "leader" } as Record<string, unknown>,
+      assertExecution: () => {
+        if (!hostA.runtime.executable) throw new Error("Leader A not executable");
+      },
+      assertBackendReady: async () => {},
+      onChange: (fn: () => void) => {
+        leaderAChange = fn;
+        return () => {
+          leaderAChange = undefined;
+        };
+      },
+    },
+    onEvent: () => () => {},
+  };
+
+  const hostB: any = {
+    options: { store, allowLocalResources: false, peerHosts: {} },
+    runtime: {
+      executable: false,
+      activationId: undefined as string | undefined,
+      ownerToken: leasedOwnerToken,
+      leadership: { role: "follower", leaderHostUrl: "" } as Record<string, unknown>,
+      assertExecution: () => {
+        if (!hostB.runtime.executable) throw new Error("Leader B not executable");
+      },
+      assertBackendReady: async () => {},
+      onChange: (fn: () => void) => {
+        leaderBChange = fn;
+        return () => {
+          leaderBChange = undefined;
+        };
+      },
+    },
+    onEvent: () => () => {},
+  };
+
+  const serverA = createBrainHostServer(hostA as ManagedBrainHost, "host-tok", undefined, {
+    mcpEnabled: true,
+    persistMcpConfig: false,
+  });
+  const serverB = createBrainHostServer(hostB as ManagedBrainHost, "host-tok", undefined, {
+    persistMcpConfig: false,
+  });
+  await new Promise<void>((r) => serverA.listen(0, "127.0.0.1", r));
+  await new Promise<void>((r) => serverB.listen(0, "127.0.0.1", r));
+  const urlA = `http://127.0.0.1:${(serverA.address() as AddressInfo).port}`;
+  const urlB = `http://127.0.0.1:${(serverB.address() as AddressInfo).port}`;
+  hostB.runtime.leadership = { role: "follower", leaderHostUrl: urlA };
+
+  const followerHost: any = {
+    options: { allowLocalResources: false, peerHosts: {} },
+    runtime: {
+      executable: false,
+      activationId: undefined,
+      leadership: { role: "follower", leaderHostUrl: urlA },
+      onChange: () => () => {},
+    },
+    onEvent: () => () => {},
+  };
+  const followerServer = createBrainHostServer(followerHost as ManagedBrainHost, "host-tok", undefined, {
+    persistMcpConfig: false,
+  });
+  await new Promise<void>((r) => followerServer.listen(0, "127.0.0.1", r));
+  const followerUrl = `http://127.0.0.1:${(followerServer.address() as AddressInfo).port}`;
+  const auth = { authorization: "Bearer host-tok" };
+
+  try {
+    // 1. External MCP client (e.g. Antigravity) connects via Follower -> Leader A with protocol 2025-06-18
+    const initRes = await fetch(`${followerUrl}/mcp`, {
+      method: "POST",
+      headers: { ...auth, "content-type": "application/json" },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "initialize",
+        params: { protocolVersion: "2025-06-18", clientInfo: { name: "antigravity", version: "1.0" } },
+      }),
+    });
+    assert.equal(initRes.status, 200);
+    const sid = initRes.headers.get("mcp-session-id")!;
+    assert.ok(sid);
+    assert.equal(initRes.headers.get("mcp-protocol-version"), "2025-06-18");
+
+    // 2. Failover Leader A -> Leader B (Leader A onDemote closes its local sessions WITHOUT tombstoning)
+    hostA.runtime.executable = false;
+    hostA.runtime.activationId = undefined;
+    hostA.runtime.leadership = { role: "follower", leaderHostUrl: urlB };
+    leaderAChange?.();
+
+    hostB.runtime.executable = true;
+    hostB.runtime.activationId = "act-leader-b-2";
+    hostB.runtime.leadership = { role: "leader" };
+    leaderBChange?.();
+    followerHost.runtime.leadership = { role: "follower", leaderHostUrl: urlB };
+
+    // Client sends notifications/initialized + tools/list via Follower -> Leader B using the SAME sid (no re-init!)
+    const notifOnB = await fetch(`${followerUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "content-type": "application/json",
+        "mcp-session-id": sid,
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }),
+    });
+    assert.equal(notifOnB.status, 202);
+    assert.equal(notifOnB.headers.get("mcp-session-id"), sid);
+    assert.equal(notifOnB.headers.get("mcp-protocol-version"), "2025-06-18");
+
+    const listOnB = await fetch(`${followerUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "content-type": "application/json",
+        "mcp-session-id": sid,
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/list" }),
+    });
+    assert.equal(listOnB.status, 200);
+    assert.equal(listOnB.headers.get("mcp-session-id"), sid);
+    assert.equal(listOnB.headers.get("mcp-protocol-version"), "2025-06-18");
+    const listOnBJson = (await listOnB.json()) as any;
+    assert.ok(listOnBJson.result.tools.some((t: any) => t.name === "node_exec"));
+
+    const statusB = await fetch(`${urlB}/mcp/status`, { headers: auth }).then((r) => r.json() as any);
+    assert.equal(statusB.activeSessions, 1);
+
+    // 2b. P1 regression: step-down on Leader B mid-readRawBody(request) must reject with 503 leader_not_ready
+    //     and leak ZERO phantom sessions onto the demoted follower!
+    const { request: httpRequest } = await import("node:http");
+    const parsedUrlB = new URL(`${urlB}/mcp`);
+    const bodyJson = JSON.stringify({ jsonrpc: "2.0", id: 99, method: "ping" });
+    const half = Math.floor(bodyJson.length / 2);
+    const midUploadStepDown = await new Promise<{ status: number; body: any }>((resolveReq, rejectReq) => {
+      const req = httpRequest(
+        {
+          hostname: parsedUrlB.hostname,
+          port: Number(parsedUrlB.port),
+          path: "/mcp",
+          method: "POST",
+          headers: {
+            ...auth,
+            "content-type": "application/json",
+            "mcp-session-id": sid,
+            "mcp-protocol-version": "2025-06-18",
+          },
+        },
+        (res) => {
+          const chunks: Buffer[] = [];
+          res.on("data", (c) => chunks.push(Buffer.from(c)));
+          res.on("end", () => {
+            resolveReq({
+              status: res.statusCode ?? 0,
+              body: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+            });
+          });
+        },
+      );
+      req.on("error", rejectReq);
+      req.write(bodyJson.slice(0, half));
+      setTimeout(() => {
+        // Step down Leader B while readRawBody(request) is still awaiting remaining body chunks!
+        hostB.runtime.executable = false;
+        hostB.runtime.activationId = undefined;
+        hostB.runtime.leadership = { role: "follower", leaderHostUrl: "" };
+        leaderBChange?.();
+        req.end(bodyJson.slice(half));
+      }, 25);
+    });
+    assert.equal(midUploadStepDown.status, 503);
+    assert.equal(midUploadStepDown.body.error, "leader_not_ready");
+
+    // Promote B briefly to inspect /mcp/status and prove 0 phantom sessions were rehydrated during demotion, then fail back to A
+    hostB.runtime.executable = true;
+    hostB.runtime.activationId = "act-leader-b-verify";
+    hostB.runtime.leadership = { role: "leader" };
+    leaderBChange?.();
+    const statusBAfterStepDown = await fetch(`${urlB}/mcp/status`, { headers: auth }).then((r) => r.json() as any);
+    assert.equal(statusBAfterStepDown.activeSessions, 0, "demoted follower must not rehydrate phantom MCP sessions after step-down");
+
+    // 3. Failback Leader B -> Leader A: verify Leader A's earlier onDemote did NOT tombstone sid!
+    hostB.runtime.executable = false;
+    hostB.runtime.activationId = undefined;
+    hostB.runtime.leadership = { role: "follower", leaderHostUrl: urlA };
+    leaderBChange?.();
+
+    hostA.runtime.executable = true;
+    hostA.runtime.activationId = "act-leader-a-3";
+    hostA.runtime.leadership = { role: "leader" };
+    leaderAChange?.();
+    followerHost.runtime.leadership = { role: "follower", leaderHostUrl: urlA };
+
+    const pingBackOnA = await fetch(`${followerUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        ...auth,
+        "content-type": "application/json",
+        "mcp-session-id": sid,
+        "mcp-protocol-version": "2025-06-18",
+      },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "ping" }),
+    });
+    assert.equal(pingBackOnA.status, 200);
+    assert.equal(pingBackOnA.headers.get("mcp-session-id"), sid);
+    assert.equal(pingBackOnA.headers.get("mcp-protocol-version"), "2025-06-18");
+    assert.deepEqual(((await pingBackOnA.json()) as any).result, {});
+
+    // 4. Symmetric post-abort 503 for single request & 1-element batch vs 200 bgId preservation on post-/bg/start node_exec:
+    const { createServer: createHttpServer } = await import("node:http");
+    let markReadEntered!: () => void;
+    let readEntered = new Promise<void>((r) => {
+      markReadEntered = r;
+    });
+    let markBgStatusEntered!: () => void;
+    const bgStatusEntered = new Promise<void>((r) => {
+      markBgStatusEntered = r;
+    });
+    let seq = 0;
+    const slowNode = createHttpServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const c of req) chunks.push(Buffer.from(c));
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
+      const send = (status: number, data: unknown) => {
+        if (res.destroyed || res.writableEnded) return;
+        res.writeHead(status, { "content-type": "application/json" });
+        res.end(JSON.stringify(data));
+      };
+      if (req.url === "/health" || req.url === "/capabilities") {
+        send(200, {
+          status: "ok",
+          hostname: "slow-node",
+          os: "linux",
+          arch: "amd64",
+          version: "0.9.0",
+          mode: "full",
+          uptime: 10,
+          journalEpoch: "ep-1",
+          capabilities: ["command-journal-v1", "bg-io-v1", "journal-epoch-v1", "persistent-results-v1", "text-encoding-v1"],
+        });
+        return;
+      }
+      if (req.url === "/command/head") {
+        send(200, { streamId: body.streamId, headSeq: seq, nextSeq: seq + 1 });
+        return;
+      }
+      if (req.url === "/read") {
+        markReadEntered();
+        // Stall until caller aborts
+        return;
+      }
+      if (req.url === "/bg/start") {
+        seq = Math.max(seq, Number(body.commandSeq ?? seq + 1));
+        send(200, { bgId: "bg-keep-200", osPid: 4242, command: body.command, status: "running" });
+        return;
+      }
+      if (req.url === "/bg/status") {
+        markBgStatusEntered();
+        // Stall during pollNodeExecBgWait until demotion aborts requestAbort
+        return;
+      }
+      send(404, { error: "not_found" });
+    });
+    await new Promise<void>((r) => slowNode.listen(0, "127.0.0.1", r));
+    const slowNodeUrl = `http://127.0.0.1:${(slowNode.address() as AddressInfo).port}`;
+    const { getNodesConfigProvider, setNodesConfigProvider } = await import("./nodes-config.ts");
+    const prevProvider = getNodesConfigProvider();
+    setNodesConfigProvider(() => ({
+      nodes: [
+        {
+          name: "slow",
+          url: slowNodeUrl,
+          token: "tok",
+          allowInsecureHttp: true,
+          transport: "legacy-http",
+        },
+      ],
+    }));
+
+    try {
+      // 4a. Single tools/call (node_read) aborted mid-flight by Leader A step-down -> 503 leader_not_ready
+      const singleReadReq = fetch(`${urlA}/mcp`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json", "mcp-session-id": sid },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 40,
+          method: "tools/call",
+          params: { name: "node_read", arguments: { node: "slow", path: "/tmp/a.txt" } },
+        }),
+      });
+      await readEntered;
+      hostA.runtime.executable = false;
+      hostA.runtime.activationId = undefined;
+      hostA.runtime.leadership = { role: "follower", leaderHostUrl: "" };
+      leaderAChange?.();
+
+      const singleReadRes = await singleReadReq;
+      assert.equal(singleReadRes.status, 503);
+      assert.equal(((await singleReadRes.json()) as any).error, "leader_not_ready");
+
+      // Re-promote Leader A
+      hostA.runtime.executable = true;
+      hostA.runtime.activationId = "act-leader-a-4";
+      hostA.runtime.leadership = { role: "leader" };
+      leaderAChange?.();
+
+      // 4b. Single node_exec that ALREADY completed /bg/start and is aborted during pollNodeExecBgWait
+      //     by Leader A step-down MUST preserve 200 OK + bgId handle!
+      const bgExecReq = fetch(`${urlA}/mcp`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json", "mcp-session-id": sid },
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 41,
+          method: "tools/call",
+          params: { name: "node_exec", arguments: { node: "slow", command: "sleep 30", waitTimeout: 10_000 } },
+        }),
+      });
+      await bgStatusEntered;
+      hostA.runtime.executable = false;
+      hostA.runtime.activationId = undefined;
+      hostA.runtime.leadership = { role: "follower", leaderHostUrl: "" };
+      leaderAChange?.();
+
+      const bgExecRes = await bgExecReq;
+      assert.equal(bgExecRes.status, 200);
+      const bgExecJson = (await bgExecRes.json()) as any;
+      assert.equal(bgExecJson.result.isError, false);
+      assert.match(bgExecJson.result.content[0].text, /bg-keep-200/);
+
+      // Re-promote Leader A, then test 1-element batch [node_read] aborted mid-flight by POST /mcp/toggle OFF -> 503 mcp_disabled
+      hostA.runtime.executable = true;
+      hostA.runtime.activationId = "act-leader-a-5";
+      hostA.runtime.leadership = { role: "leader" };
+      leaderAChange?.();
+      readEntered = new Promise<void>((r) => {
+        markReadEntered = r;
+      });
+
+      const oneItemBatchReq = fetch(`${urlA}/mcp`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json", "mcp-session-id": sid },
+        body: JSON.stringify([
+          {
+            jsonrpc: "2.0",
+            id: 42,
+            method: "tools/call",
+            params: { name: "node_read", arguments: { node: "slow", path: "/tmp/b.txt" } },
+          },
+        ]),
+      });
+      await readEntered;
+      const disableRes = await fetch(`${urlA}/mcp/toggle`, {
+        method: "POST",
+        headers: { ...auth, "content-type": "application/json" },
+        body: JSON.stringify({ enabled: false }),
+      });
+      assert.equal(disableRes.status, 200);
+
+      const oneItemBatchRes = await oneItemBatchReq;
+      assert.equal(oneItemBatchRes.status, 503);
+      assert.equal(((await oneItemBatchRes.json()) as any).error, "mcp_disabled");
+    } finally {
+      setNodesConfigProvider(prevProvider);
+      slowNode.closeAllConnections();
+      await new Promise<void>((r) => slowNode.close(() => r()));
+    }
+  } finally {
+    followerServer.closeAllConnections();
+    serverB.closeAllConnections();
+    serverA.closeAllConnections();
+    await Promise.all([
+      new Promise<void>((r) => followerServer.close(() => r())),
+      new Promise<void>((r) => serverB.close(() => r())),
+      new Promise<void>((r) => serverA.close(() => r())),
+    ]);
+    await leaseHost.stop();
+    if (prevNodesConfig === undefined) delete process.env.PI_NODES_CONFIG;
+    else process.env.PI_NODES_CONFIG = prevNodesConfig;
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

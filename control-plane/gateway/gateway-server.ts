@@ -30,6 +30,8 @@ export interface GatewayServerOptions {
   mcpController?: McpToggleController;
   /** Optional custom GatewayServices (defaults to a fresh createGatewayServices() instance). */
   services?: GatewayServices;
+  /** Optional MCP session idle cache TTL override in ms (defaults to 2 hours). */
+  mcpSessionIdleTtlMs?: number;
 }
 
 export interface GatewayServerHandle {
@@ -60,7 +62,11 @@ export function createGatewayServer(options: GatewayServerOptions = {}): Gateway
       allowLocalResources,
       persistConfig: options.persistMcpConfig ?? false,
     });
-  const mcpHandler = createMcpGatewayHandler(services, mcpController);
+  const mcpHandler = createMcpGatewayHandler(
+    services,
+    mcpController,
+    options.mcpSessionIdleTtlMs !== undefined ? { sessionIdleTtlMs: options.mcpSessionIdleTtlMs } : {},
+  );
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
     const corsOrigin = resolveCorsOrigin(request, options.corsOrigin);

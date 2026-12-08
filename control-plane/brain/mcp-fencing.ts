@@ -126,6 +126,7 @@ export function createClusterMcpFencer(host: McpFencingHost): { wrapToolCall: Mc
   }) => {
     const targetNode = resolveMcpMutationTargetNode(toolName, rawArgs);
     if (!targetNode) {
+      host.runtime.assertExecution();
       return withNodeFenceToken(host.runtime.fenceToken, () =>
         withDirectGatewayContext(
           { allowLocalResources, explicitWaitMode: true, bypassRaftFencing: true },

@@ -229,11 +229,10 @@ export function createBrainHostServer(
   });
   const sseController = createHostSseController(host);
   const mcpFencer = mcpSync.useReplicatedMcpState ? createClusterMcpFencer(host) : undefined;
-  const mcpHandler = createMcpGatewayHandler(
-    services,
-    mcpController,
-    mcpFencer ? { wrapToolCall: mcpFencer.wrapToolCall } : {},
-  );
+  const mcpHandler = createMcpGatewayHandler(services, mcpController, {
+    ...(mcpFencer ? { wrapToolCall: mcpFencer.wrapToolCall } : {}),
+    ensureReady: mcpSync.ensureMcpSynced,
+  });
 
   const tlsCertFile = options.tlsCertFile?.trim() ?? "";
   const tlsKeyFile = options.tlsKeyFile?.trim() ?? "";

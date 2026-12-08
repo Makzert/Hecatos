@@ -41,6 +41,48 @@ export const MAX_MCP_SESSION_TOOL_INFLIGHT = 16;
 export const MAX_MCP_STATELESS_TOOL_INFLIGHT = 32;
 const MAX_JSONRPC_BATCH_SIZE = 32;
 const MCP_SESSION_IDLE_TTL_MS = 2 * 60 * 60 * 1000;
+const MAX_CLOSED_MCP_TOMBSTONES = 4096;
+const UUID_MCP_SESSION_ID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+function isValidMcpSessionId(value: string): boolean {
+  return UUID_MCP_SESSION_ID_RE.test(value);
+}
+
+function hasOwnRpcId(msg: Record<string, unknown>): boolean {
+  return Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+}
+
+function extractSingleRpcId(parsed: unknown): string | number | null {
+  if (!isPlainObject(parsed) || !hasOwnRpcId(parsed)) return null;
+  return isValidJsonRpcId(parsed.id) ? parsed.id : null;
+}
+
+function isSingleInitializeRequest(parsed: unknown): boolean {
+  return (
+    isPlainObject(parsed) &&
+    parsed.jsonrpc === "2.0" &&
+    parsed.method === "initialize" &&
+    hasOwnRpcId(parsed) &&
+    isValidJsonRpcId(parsed.id)
+  );
+}
+
+function isRehydratableRpcItem(item: unknown): boolean {
+  if (!isPlainObject(item)) return false;
+  if (item.jsonrpc !== "2.0" || typeof item.method !== "string" || !item.method) return false;
+  if (item.method === "initialize") return false;
+  return !hasOwnRpcId(item) || isValidJsonRpcId(item.id);
+}
+
+function canRehydrateForPayload(parsed: unknown): boolean {
+  return Array.isArray(parsed) ? parsed.some(isRehydratableRpcItem) : isRehydratableRpcItem(parsed);
+}
+
+function isNonErrorRpcResponse(res: JsonRpcResponse | undefined): boolean {
+  if (!res || res.error !== undefined) return false;
+  if (isPlainObject(res.result) && res.result.isError === true) return false;
+  return true;
+}
 
 class McpTooManySessionsError extends Error {
   constructor(readonly rpcId: string | number | null) {
@@ -61,6 +103,7 @@ interface McpSessionRecord {
   protocolVersion: string;
   createdAt: number;
   lastSeenAt: number;
+  activeRequests: Set<AbortController>;
   inFlight: Set<AbortController>;
 }
 
@@ -88,6 +131,10 @@ export interface McpGatewayHandlerOptions {
   }) => Promise<HecatosToolResult>;
   /** Minimum lock wait floor in ms for node_exec cluster lock contention (default 3000). */
   lockWaitFloorMs?: number;
+  /** Idle session cache TTL in ms before pruning inactive session records (default 2 hours; lazy rehydration transparently restores evicted UUID sessions). */
+  sessionIdleTtlMs?: number;
+  /** Optional post-body readiness/leadership check (used by BrainHostServer to close Raft step-down races during body upload). */
+  ensureReady?: () => Promise<void>;
 }
 
 export function createMcpGatewayHandler(
@@ -99,7 +146,14 @@ export function createMcpGatewayHandler(
     typeof options.lockWaitFloorMs === "number" && Number.isFinite(options.lockWaitFloorMs) && options.lockWaitFloorMs > 0
       ? Math.floor(options.lockWaitFloorMs)
       : 3_000;
+  const sessionIdleTtlMs =
+    typeof options.sessionIdleTtlMs === "number" && Number.isFinite(options.sessionIdleTtlMs) && options.sessionIdleTtlMs > 0
+      ? Math.floor(options.sessionIdleTtlMs)
+      : MCP_SESSION_IDLE_TTL_MS;
   const sessions = new Map<string, McpSessionRecord>();
+  // Best-effort process-local tombstones for explicitly closed/revoked sessions (DELETE /mcp or onDisable).
+  const closedSessions = new Set<string>();
+  const statelessActiveRequests = new Set<AbortController>();
   const statelessInFlight = new Set<AbortController>();
   let globalToolInFlight = 0;
   // Pre-build tool lookup map once for execution; tools/list rebuilds descriptions to reflect live nodes.json.
@@ -107,8 +161,24 @@ export function createMcpGatewayHandler(
     buildMcpToolList(services, controller.allowLocalResources).map((tool) => [tool.name, tool] as const),
   );
 
+  function rememberClosedSession(canonicalSid: string): void {
+    closedSessions.delete(canonicalSid);
+    closedSessions.add(canonicalSid);
+    while (closedSessions.size > MAX_CLOSED_MCP_TOMBSTONES) {
+      const oldest = closedSessions.values().next().value;
+      if (oldest === undefined) break;
+      closedSessions.delete(oldest);
+    }
+  }
+
+  function isSessionIdle(record: McpSessionRecord): boolean {
+    return record.activeRequests.size === 0 && record.inFlight.size === 0;
+  }
+
   function cleanupSessionState(mcpSessionId: string, record?: McpSessionRecord): void {
     if (record) {
+      for (const ac of record.activeRequests) ac.abort();
+      record.activeRequests.clear();
       for (const ac of record.inFlight) ac.abort();
       record.inFlight.clear();
     }
@@ -118,7 +188,7 @@ export function createMcpGatewayHandler(
 
   function pruneExpiredSessions(now = Date.now()): void {
     for (const [id, record] of sessions) {
-      if (record.inFlight.size === 0 && now - record.lastSeenAt > MCP_SESSION_IDLE_TTL_MS) {
+      if (isSessionIdle(record) && now - record.lastSeenAt > sessionIdleTtlMs) {
         sessions.delete(id);
         cleanupSessionState(id, record);
       }
@@ -131,7 +201,7 @@ export function createMcpGatewayHandler(
       let oldestId: string | undefined;
       let oldestSeen = Infinity;
       for (const [id, record] of sessions) {
-        if (record.inFlight.size === 0 && record.lastSeenAt < oldestSeen) {
+        if (isSessionIdle(record) && record.lastSeenAt < oldestSeen) {
           oldestSeen = record.lastSeenAt;
           oldestId = id;
         }
@@ -146,18 +216,27 @@ export function createMcpGatewayHandler(
     return true;
   }
 
-  function closeAllSessions(): void {
+  function clearActiveSessions(clearOptions: { tombstone: boolean }): void {
+    for (const ac of statelessActiveRequests) ac.abort();
+    statelessActiveRequests.clear();
     for (const ac of statelessInFlight) ac.abort();
     statelessInFlight.clear();
     services.commands.clearSession("mcp:stateless");
     for (const [id, record] of sessions) {
       sessions.delete(id);
+      if (clearOptions.tombstone) {
+        rememberClosedSession(id);
+      }
       cleanupSessionState(id, record);
     }
   }
 
+  function closeAllSessions(): void {
+    clearActiveSessions({ tombstone: false });
+  }
+
   controller.bindRuntimeHooks({
-    onDisable: closeAllSessions,
+    onDisable: () => clearActiveSessions({ tombstone: true }),
     getActiveSessions: () => {
       pruneExpiredSessions();
       return sessions.size;
@@ -175,7 +254,7 @@ export function createMcpGatewayHandler(
     if (!isPlainObject(msg)) {
       return jsonRpcError(null, -32600, "Invalid Request: expected JSON-RPC object");
     }
-    const hasId = Object.prototype.hasOwnProperty.call(msg, "id") && msg.id !== undefined;
+    const hasId = hasOwnRpcId(msg);
     if (hasId && !isValidJsonRpcId(msg.id)) {
       return jsonRpcError(null, -32600, "Invalid Request: id must be a string, finite number, or null");
     }
@@ -218,13 +297,15 @@ export function createMcpGatewayHandler(
       if (!evictOldestIdleIfNeeded()) {
         throw new McpTooManySessionsError(id);
       }
-      const newSessionId = randomUUID();
+      const newSessionId = randomUUID().toLowerCase();
+      closedSessions.delete(newSessionId);
       const now = Date.now();
       sessions.set(newSessionId, {
         id: newSessionId,
         protocolVersion,
         createdAt: now,
         lastSeenAt: now,
+        activeRequests: new Set(),
         inFlight: new Set(),
       });
       assignedHeaders["mcp-session-id"] = newSessionId;
@@ -531,14 +612,20 @@ export function createMcpGatewayHandler(
         sendJson(400, { error: "missing_mcp_session_id" });
         return;
       }
-      const record = sessions.get(sid);
+      if (!isValidMcpSessionId(sid)) {
+        sendJson(404, { error: "mcp_session_not_found" });
+        return;
+      }
+      const canonicalSid = sid.toLowerCase();
+      const record = sessions.get(canonicalSid);
+      rememberClosedSession(canonicalSid);
       if (!record) {
         sendJson(404, { error: "mcp_session_not_found" });
         return;
       }
-      sessions.delete(sid);
-      cleanupSessionState(sid, record);
-      sendJson(200, { closed: true, sessionId: sid });
+      sessions.delete(canonicalSid);
+      cleanupSessionState(canonicalSid, record);
+      sendJson(200, { closed: true, sessionId: record.id });
       return;
     }
 
@@ -562,6 +649,7 @@ export function createMcpGatewayHandler(
 
     pruneExpiredSessions();
     const requestAbort = new AbortController();
+    let trackedSessionRecord: McpSessionRecord | undefined;
     const socket = request.socket;
     const onClose = () => {
       if (!response.writableEnded) requestAbort.abort();
@@ -589,6 +677,13 @@ export function createMcpGatewayHandler(
         return;
       }
 
+      if (options.ensureReady) {
+        await options.ensureReady();
+        if (requestAbort.signal.aborted || response.destroyed) {
+          return;
+        }
+      }
+
       // Re-check after awaiting request body in case MCP was hot-toggled off mid-upload.
       if (!controller.isEnabled()) {
         sendJson(503, {
@@ -609,18 +704,18 @@ export function createMcpGatewayHandler(
       const incomingSid = headerValue(request, "mcp-session-id");
       let sessionRecord: McpSessionRecord | undefined;
       if (incomingSid) {
-        sessionRecord = sessions.get(incomingSid);
-        if (!sessionRecord) {
+        if (!isValidMcpSessionId(incomingSid)) {
           sendJson(404, jsonRpcError(null, -32001, "MCP session not found or expired; please re-initialize"));
           return;
         }
-        sessionRecord.lastSeenAt = Date.now();
-      }
-
-      const extraHeaders: Record<string, string> = {};
-      if (sessionRecord) {
-        extraHeaders["mcp-session-id"] = sessionRecord.id;
-        extraHeaders["mcp-protocol-version"] = sessionRecord.protocolVersion;
+        const canonicalSid = incomingSid.toLowerCase();
+        sessionRecord = sessions.get(canonicalSid);
+        if (sessionRecord) {
+          sessionRecord.lastSeenAt = Date.now();
+        } else if (!isSingleInitializeRequest(parsed) && closedSessions.has(canonicalSid)) {
+          sendJson(404, jsonRpcError(null, -32001, "MCP session not found or expired; please re-initialize"));
+          return;
+        }
       }
 
       if (Array.isArray(parsed)) {
@@ -635,11 +730,79 @@ export function createMcpGatewayHandler(
           );
           return;
         }
+      }
+
+      if (incomingSid && !sessionRecord && canRehydrateForPayload(parsed)) {
+        if (!evictOldestIdleIfNeeded()) {
+          throw new McpTooManySessionsError(extractSingleRpcId(parsed));
+        }
+        const requestedProto = headerValue(request, "mcp-protocol-version");
+        const protocolVersion =
+          requestedProto && (SUPPORTED_PROTOCOL_VERSIONS as readonly string[]).includes(requestedProto)
+            ? requestedProto
+            : DEFAULT_PROTOCOL_VERSION;
+        const now = Date.now();
+        const canonicalSid = incomingSid.toLowerCase();
+        sessionRecord = {
+          id: canonicalSid,
+          protocolVersion,
+          createdAt: now,
+          lastSeenAt: now,
+          activeRequests: new Set(),
+          inFlight: new Set(),
+        };
+        sessions.set(canonicalSid, sessionRecord);
+      }
+
+      if (sessionRecord) {
+        trackedSessionRecord = sessionRecord;
+        sessionRecord.activeRequests.add(requestAbort);
+      } else {
+        statelessActiveRequests.add(requestAbort);
+      }
+
+      const extraHeaders: Record<string, string> = {};
+      if (sessionRecord) {
+        extraHeaders["mcp-session-id"] = sessionRecord.id;
+        extraHeaders["mcp-protocol-version"] = sessionRecord.protocolVersion;
+      }
+
+      const checkServerAbort503 = async (): Promise<boolean> => {
+        if (
+          !requestAbort.signal.aborted ||
+          response.destroyed ||
+          request.aborted ||
+          (request.destroyed && !request.complete) ||
+          Boolean(socket?.destroyed)
+        ) {
+          return false;
+        }
+        if (!controller.isEnabled()) {
+          sendJson(503, {
+            error: "mcp_disabled",
+            message: "Gateway MCP endpoint is currently disabled. Enable it via POST /mcp/toggle or /mcp on.",
+          });
+          return true;
+        }
+        if (options.ensureReady) {
+          await options.ensureReady();
+        }
+        return false;
+      };
+
+      if (Array.isArray(parsed)) {
         const responses: JsonRpcResponse[] = [];
+        let abortedMidBatch = false;
         for (const item of parsed) {
-          if (requestAbort.signal.aborted) break;
+          if (requestAbort.signal.aborted) {
+            abortedMidBatch = true;
+            break;
+          }
           const res = await dispatchMessage(item, sessionRecord, extraHeaders, requestAbort, true);
           if (res !== undefined) responses.push(res);
+        }
+        if (abortedMidBatch || !responses.some(isNonErrorRpcResponse)) {
+          if (await checkServerAbort503()) return;
         }
         if (responses.length === 0) {
           if (!response.destroyed && !response.writableEnded) {
@@ -653,6 +816,9 @@ export function createMcpGatewayHandler(
       }
 
       const res = await dispatchMessage(parsed, sessionRecord, extraHeaders, requestAbort, false);
+      if (!isNonErrorRpcResponse(res)) {
+        if (await checkServerAbort503()) return;
+      }
       if (res === undefined) {
         if (!response.destroyed && !response.writableEnded) {
           response.writeHead(202, { ...corsHeaders, ...extraHeaders });
@@ -668,6 +834,13 @@ export function createMcpGatewayHandler(
       }
       throw error;
     } finally {
+      statelessActiveRequests.delete(requestAbort);
+      if (trackedSessionRecord) {
+        trackedSessionRecord.activeRequests.delete(requestAbort);
+        if (sessions.get(trackedSessionRecord.id) === trackedSessionRecord) {
+          trackedSessionRecord.lastSeenAt = Date.now();
+        }
+      }
       response.off("close", onClose);
       request.off("aborted", onClose);
       socket?.off("close", onClose);
