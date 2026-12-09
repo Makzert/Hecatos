@@ -19,6 +19,7 @@ import {
   callNodeHostReconcileProbe,
   callNodeSerialized,
   FENCED_NODE_PATHS,
+  invalidateNodeHealthCache,
   nodeFailureKind,
   NodeHttpError,
   type NodeConfig,
@@ -1481,7 +1482,7 @@ test("mutating tools: queueWaitMs/queuedMs passthrough on write/edit/upload/tran
   assert.equal(seenPayloads["/write"][0].queueWaitMs, 3200);
   assert.equal(healthHits, 1, "node_write must deduplicate /health to 1 call");
 
-  // 2. node_edit: queueWaitMs/queuedMs + /health dedup (1 /health call).
+  // 2. node_edit: queueWaitMs/queuedMs + unified /health 60s TTL cache (0 additional /health calls after w1!).
   healthHits = 0;
   const eRes = await tools.get("node_edit")!.execute("e1", {
     node: "node-a", path: "/tmp/a", edits: [{ oldText: "a", newText: "b" }], sourceEncoding: "utf8", queueWaitMs: 4100,
@@ -1489,7 +1490,7 @@ test("mutating tools: queueWaitMs/queuedMs passthrough on write/edit/upload/tran
   assert.equal(eRes.isError, false);
   assert.equal(eRes.details.queuedMs, 12);
   assert.equal(seenPayloads["/edit"][0].queueWaitMs, 4100);
-  assert.equal(healthHits, 1, "node_edit must deduplicate /health to 1 call");
+  assert.equal(healthHits, 0, "node_edit must reuse cached /health within 60s TTL");
 
   // 3. node_session(start & close): queueWaitMs/queuedMs.
   const sStart = await tools.get("node_session")!.execute("s1", { action: "start", node: "node-a", queueWaitMs: 2100 }, undefined, undefined, ctx);
@@ -1501,13 +1502,13 @@ test("mutating tools: queueWaitMs/queuedMs passthrough on write/edit/upload/tran
   assert.equal(sClose.details.queuedMs, 14);
   assert.equal(seenPayloads["/session/close"][0].queueWaitMs, 2200);
 
-  // 4. node_upload: defaults commit queueWaitMs to 25000 when omitted, respects explicit 0, and surfaces queuedMs.
+  // 4. node_upload: defaults commit queueWaitMs to 25000 when omitted, respects explicit 0, surfaces queuedMs, and reuses cached /health.
   healthHits = 0;
   const upDefault = await tools.get("node_upload")!.execute("u1", { node: "node-a", localPath: tmpFile, remotePath: "/dst/file.bin" }, undefined, undefined, ctx);
   assert.equal(upDefault.isError, false);
   assert.equal(upDefault.details.queuedMs, 15);
   assert.equal(seenPayloads["/transfer/upload/commit"][0].queueWaitMs, 25_000);
-  assert.equal(healthHits, 1, "node_upload must fetch /health only once");
+  assert.equal(healthHits, 0, "node_upload must reuse cached /health within 60s TTL");
 
   const upZero = await tools.get("node_upload")!.execute("u2", { node: "node-a", localPath: tmpFile, remotePath: "/dst/file.bin", queueWaitMs: 0 }, undefined, undefined, ctx);
   assert.equal(upZero.isError, false);
@@ -1521,8 +1522,9 @@ test("mutating tools: queueWaitMs/queuedMs passthrough on write/edit/upload/tran
   assert.equal(trRes.details.queuedMs, 15);
   assert.equal(seenPayloads["/transfer/upload/commit"][2].queueWaitMs, 9000);
 
-  // 6. node_bg(start, program) enforces exec-argv-v1 and deduplicates /health to 1 call.
+  // 6. node_bg(start, program) enforces exec-argv-v1 and deduplicates /health to 1 call on cold cache.
   missingExecArgv = true;
+  invalidateNodeHealthCache(nodeA);
   healthHits = 0;
   const bgNoArgv = await tools.get("node_bg")!.execute("bg1", {
     action: "start", node: "node-a", program: "python", args: ["-V"],
@@ -1531,6 +1533,7 @@ test("mutating tools: queueWaitMs/queuedMs passthrough on write/edit/upload/tran
   assert.match((bgNoArgv.content[0] as { text: string }).text, /does not support exec-argv-v1/);
   assert.equal(healthHits, 1, "node_bg(start) must deduplicate /health to 1 call");
   missingExecArgv = false;
+  invalidateNodeHealthCache(nodeA);
 
   // 7. node_update: updateStatus="not_attempted" + structured 409 fields on 409 & 429, "unknown" via tool execute on transport drop, and queueWaitMs/queuedMs on success!
   updateMode = "busy409";

@@ -261,6 +261,9 @@ func (j *commandJournal) maybeMaintenance() {
 			j.maintenanceRunning = false
 			j.maintenanceMu.Unlock()
 		}()
+		if walInfo, walErr := os.Stat(j.path + "-wal"); walErr == nil && walInfo.Size() > 4<<20 {
+			_, _ = j.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+		}
 		info, err := os.Stat(j.path)
 		if err != nil {
 			return
@@ -282,7 +285,7 @@ func (j *commandJournal) maybeMaintenance() {
 			}
 		}
 		_ = j.pruneOrphanedCommandTombstones()
-		_, _ = j.db.Exec(`PRAGMA wal_checkpoint(PASSIVE)`)
+		_, _ = j.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	}()
 }
 

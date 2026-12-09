@@ -36,6 +36,22 @@ export function imageMimeType(path: string, data?: Buffer): string | undefined {
   return undefined;
 }
 
+export function isWholeFileImageRead(params: Record<string, any>): boolean {
+  return (
+    params.resultRef === undefined &&
+    typeof params.path === "string" &&
+    imageMimeType(params.path) !== undefined &&
+    params.offset === undefined &&
+    params.limit === undefined &&
+    params.startLine === undefined &&
+    params.endLine === undefined &&
+    params.tailLines === undefined &&
+    params.grep === undefined &&
+    params.text === undefined &&
+    params.sourceEncoding === undefined
+  );
+}
+
 export async function loadRemoteImage(cfg: NodeConfig, remotePath: string, cachedHealth?: any): Promise<{ data: string; mimeType: string; bytes: number; sha256?: string }> {
   await requireTransferCapabilities(cfg, cachedHealth);
   const stat = await callNode(cfg, "/fs/stat", { path: remotePath, hash: true }, 30_000);

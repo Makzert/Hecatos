@@ -6,6 +6,7 @@ import { writeBgInput } from "./bg-resources.ts";
 import { McpToggleController } from "./mcp-config.ts";
 import { createMcpGatewayHandler } from "./mcp-server.ts";
 import { setNodesConfigProvider } from "./nodes-config.ts";
+import { invalidateNodeHealthCache } from "./node-client.ts";
 import type { NodeConfig } from "./node-types.ts";
 import { MODEL_RESULT_BYTES, modelResultBytes } from "./result-envelope.ts";
 import { createGatewayServices } from "./runtime.ts";
@@ -292,6 +293,7 @@ test("First-class sessionId + stdin over Cluster MCP: supports program/args, 300
 
   // 2. Rolling-upgrade guard: legacy node (!exec-session-stdin-v1) rejects sessionId + explicit cwd instead of running in wrong dir!
   nodeUpgraded = false;
+  invalidateNodeHealthCache(cfg);
   const legacyCwdAttempt = await callTool(12, "node_exec", {
     node: "sess-node",
     sessionId: "s-old",

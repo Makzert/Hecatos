@@ -138,7 +138,7 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 |---|---|---|
 | `GET/POST /health` | — | `{ ok, version, instanceId, binarySha256, journalEpoch, capabilities, hostname, os, arch, exe, uptime, mode, allowlistCount, addresses, mutationLane, runningBgCount, runningBgJobs }` |
 | `POST /exec` | `{ command? \| (program?, args?), env?, stdinData?, sessionId?, cwd?, timeout?, jobId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ stdout, stderr, exitCode, timedOut, truncated, reason?, jobId?, queuedMs?, error?, resultRef?, commandId?, commandSessionId? }` |
-| `POST /read` | `{ path, offset?, limit?, hash?, sourceEncoding?, text? }` | `{ path, offset, bytes, truncated, encoding, content, sha256? }` |
+| `POST /read` | `{ path, startLine?, endLine?, tailLines?, maxBytes?, grep?, isRegex?, caseSensitive?, contextLines?, offset?, limit?, hash?, sourceEncoding?, text? }` | `{ path, bytes, truncated, encoding, content, offset?, nextOffset?, eof?, startLine?, endLine?, totalLines?, nextLine?, lineNumbered?, tailWindowOffset?, matches?, filesScanned?, truncationReason?, sha256? }`（支持流式行号/`tailLines`、文件与目录内置 `grep` 及 UTF-8 对齐字节切片） |
 | `POST /write` | `{ path, content, encoding?, sourceEncoding?, expectedSha256?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ path, bytes, sha256, queuedMs? }`（冲突返回 409） |
 | `POST /edit` | `{ path, edits: [{ oldText, newText }], sourceEncoding?, expectedSha256?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ path, applied, sha256, queuedMs? }`（oldText 须唯一、edits 不重叠、二进制拒改） |
 | `POST /list` | `{ path }` | `{ path, entries: [{ name, type, size }] }` |
@@ -156,7 +156,7 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 | `POST /job/cancel` | `{ jobId? \| commandId? }` | `{ jobId, commandId, status, reason, canceled: true, finished, osPid, exitCode? }`（幂等整树取消） |
 | `POST /job/status` | `{ jobId? \| commandId? }` | 前台或后台任务的统一状态 |
 | `POST /fs/stat` | `{ path, hash? }` | `{ exists, type, size, mode, modifiedAt, sha256? }` |
-| `POST /fs/rm` | `{ path, recursive?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ removed, path, queuedMs? }`（拒绝删 `/` 及配置 `--root` 目录） |
+| `POST /fs/rm` | `{ path, recursive?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ removed, path, queuedMs?, journalBypassed? }`（拒绝删 `/` 及配置 `--root` 目录；`SQLITE_FULL` 盘满时经只读前置校验提供紧急清理通道，跨盘仍满无法补记日志时返回 `journalBypassed: "disk_full"`） |
 | `POST /fs/mv` | `{ src, dst, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ moved, src, dst, queuedMs? }`（跨设备/跨 root 自动 copy+delete；拒绝移动或覆盖 `--root` 目录） |
 | `POST /fs/cp` | `{ src, dst, recursive?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ copied, src, dst, queuedMs? }`（保留 ACL/xattr/ADS） |
 | `POST /transfer/upload/start` | `{ path, totalBytes, sha256?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ uploadId, totalBytes, sha256, receivedTotal, nextOffset }` |

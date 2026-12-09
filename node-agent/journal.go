@@ -14,11 +14,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -44,6 +46,12 @@ type commandJournal struct {
 	maintenanceMu      sync.Mutex
 	maintenanceRunning bool
 	lastMaintenance    time.Time
+	diskFullBypassMu   sync.RWMutex
+
+	// testInjectSqliteFull allows unit tests to deterministically inject SQLITE_FULL
+	// across begin/finish/fence/observation/post-delete commit without root mounts.
+	testInjectMu         sync.Mutex
+	testInjectSqliteFull func(op string) error
 }
 
 type journalHandle struct {
@@ -245,12 +253,14 @@ func openCommandJournal(stateDir string) (*commandJournal, error) {
 		_ = db.Close()
 		return nil, err
 	}
+	_, _ = db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 	return j, nil
 }
 
 func (j *commandJournal) configure() error {
 	for _, stmt := range []string{
 		`PRAGMA journal_mode=WAL`,
+		`PRAGMA journal_size_limit=4194304`,
 		`PRAGMA synchronous=FULL`,
 		`PRAGMA busy_timeout=5000`,
 		`PRAGMA foreign_keys=ON`,
@@ -450,6 +460,8 @@ func (j *commandJournal) precheckDuplicate(b reqBody, kind string) error {
 	if j == nil || j.db == nil {
 		return nil
 	}
+	j.diskFullBypassMu.RLock()
+	defer j.diskFullBypassMu.RUnlock()
 	if b.CommandId == nil || strings.TrimSpace(*b.CommandId) == "" {
 		return nil
 	}
@@ -500,7 +512,69 @@ func (j *commandJournal) precheckDuplicate(b reqBody, kind string) error {
 	}
 }
 
+func isSqliteFullError(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.ENOSPC) {
+		return true
+	}
+	var coded interface{ Code() int }
+	if errors.As(err, &coded) && (coded.Code()&0xff) == 13 {
+		return true
+	}
+	lower := strings.ToLower(err.Error())
+	return strings.Contains(lower, "database or disk is full") ||
+		strings.Contains(lower, "no space left on device") ||
+		strings.Contains(lower, "not enough space on the disk")
+}
+
+// tryReclaimWalOnFull truncates committed WAL frames back to 0 bytes so OS
+// filesystem blocks are returned immediately. Callers MUST ensure any active
+// *sql.Tx on this SetMaxOpenConns(1) DB has already been rolled back first.
+func (j *commandJournal) tryReclaimWalOnFull() {
+	if j == nil || j.db == nil {
+		return
+	}
+	_, _ = j.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+}
+
+func (j *commandJournal) setTestInjectSqliteFull(fn func(op string) error) {
+	if j == nil {
+		return
+	}
+	j.testInjectMu.Lock()
+	j.testInjectSqliteFull = fn
+	j.testInjectMu.Unlock()
+}
+
+func (j *commandJournal) injectedFullErr(op string) error {
+	if j == nil {
+		return nil
+	}
+	j.testInjectMu.Lock()
+	fn := j.testInjectSqliteFull
+	j.testInjectMu.Unlock()
+	if fn != nil {
+		return fn(op)
+	}
+	return nil
+}
+
 func (j *commandJournal) beginWithStatus(b reqBody, kind, initialStatus string) (*journalHandle, error) {
+	if j != nil {
+		j.diskFullBypassMu.RLock()
+		defer j.diskFullBypassMu.RUnlock()
+	}
+	h, err := j.beginWithStatusOnce(b, kind, initialStatus)
+	if err != nil && isSqliteFullError(err) {
+		j.tryReclaimWalOnFull()
+		return j.beginWithStatusOnce(b, kind, initialStatus)
+	}
+	return h, err
+}
+
+func (j *commandJournal) beginWithStatusOnce(b reqBody, kind, initialStatus string) (*journalHandle, error) {
 	if b.CommandId == nil || strings.TrimSpace(*b.CommandId) == "" {
 		return nil, errors.New("commandId is required")
 	}
@@ -509,6 +583,9 @@ func (j *commandJournal) beginWithStatus(b reqBody, kind, initialStatus string) 
 	}
 	if b.CommandSeq == nil || *b.CommandSeq <= 0 {
 		return nil, errors.New("commandSeq must be a positive integer")
+	}
+	if err := j.injectedFullErr("begin"); err != nil {
+		return nil, err
 	}
 	commandID := strings.TrimSpace(*b.CommandId)
 	streamID := strings.TrimSpace(*b.StreamId)
@@ -632,9 +709,164 @@ func (e *journalTerminalConflict) Error() string {
 	return fmt.Sprintf("journal terminal conflict: intended %s, durable %s", e.IntendedStatus, e.DurableStatus)
 }
 
+// validateReadOnlyForDiskFullBypass performs fail-closed read-only validation
+// of commandId, streamId, and commandSeq when SQLITE_FULL prevents opening a
+// write transaction prior to emergency /fs/rm cleanup.
+func (j *commandJournal) validateReadOnlyForDiskFullBypass(b reqBody, kind string) (map[string]any, int) {
+	if j == nil || j.db == nil {
+		return nil, 0
+	}
+	if b.CommandId == nil || strings.TrimSpace(*b.CommandId) == "" {
+		return map[string]any{"error": "commandId is required"}, http.StatusBadRequest
+	}
+	if b.StreamId == nil || strings.TrimSpace(*b.StreamId) == "" {
+		return map[string]any{"error": "streamId is required"}, http.StatusBadRequest
+	}
+	if b.CommandSeq == nil || *b.CommandSeq <= 0 {
+		return map[string]any{"error": "commandSeq must be a positive integer"}, http.StatusBadRequest
+	}
+	commandID := strings.TrimSpace(*b.CommandId)
+	streamID := strings.TrimSpace(*b.StreamId)
+	seq := *b.CommandSeq
+	hash, _ := journalRequest(b, kind)
+	class := kindOperationClass(kind)
+
+	var head int64
+	if err := j.db.QueryRow(`SELECT head_seq FROM streams WHERE stream_id=?`, streamID).Scan(&head); err != nil {
+		if !errors.Is(err, sql.ErrNoRows) {
+			return map[string]any{"error": "journal read failed: " + err.Error(), "errorCode": "command_journal_unavailable"}, http.StatusServiceUnavailable
+		}
+		head = 0
+	}
+
+	var existing journalCommand
+	if err := scanJournalCommand(j.db.QueryRow(`SELECT `+journalColumns+` FROM commands WHERE command_id=?`, commandID), &existing); err == nil {
+		if existing.RequestHash != hash {
+			payload, status := journalConflictPayload(&journalConflict{
+				Reason: "request_hash_mismatch", StreamID: streamID, ExpectedSeq: head + 1, ReceivedSeq: seq, HeadSeq: head,
+				Existing: &existing, ExpectedHash: existing.RequestHash, ReceivedHash: hash,
+			})
+			return payload, status
+		}
+		if class == classIdempotentMutation && (existing.Status == "succeeded" || existing.Status == "failed" || existing.Status == "timed_out" || existing.Status == "canceled") {
+			return replayPayload(&journalReplay{Existing: &existing}), http.StatusOK
+		}
+		if class == classIdempotentMutation && (existing.Status == "accepted" || existing.Status == "running" || existing.Status == "unknown") {
+			return resumePayload(&journalResume{Existing: &existing}), http.StatusConflict
+		}
+		payload, status := journalConflictPayload(&journalConflict{
+			Reason: "duplicate_command_id", StreamID: streamID, ExpectedSeq: head + 1, ReceivedSeq: seq, HeadSeq: head, Existing: &existing,
+		})
+		return payload, status
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return map[string]any{"error": "journal read failed: " + err.Error(), "errorCode": "command_journal_unavailable"}, http.StatusServiceUnavailable
+	}
+
+	if err := scanJournalCommand(j.db.QueryRow(`SELECT `+journalColumns+` FROM commands WHERE stream_id=? AND seq=?`, streamID, seq), &existing); err == nil {
+		payload, status := journalConflictPayload(&journalConflict{
+			Reason: "sequence_already_used", StreamID: streamID, ExpectedSeq: head + 1, ReceivedSeq: seq, HeadSeq: head, Existing: &existing,
+		})
+		return payload, status
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return map[string]any{"error": "journal read failed: " + err.Error(), "errorCode": "command_journal_unavailable"}, http.StatusServiceUnavailable
+	}
+
+	if seq != head+1 {
+		payload, status := journalConflictPayload(&journalConflict{
+			Reason: "sequence_gap", StreamID: streamID, ExpectedSeq: head + 1, ReceivedSeq: seq, HeadSeq: head,
+		})
+		return payload, status
+	}
+	return nil, 0
+}
+
+// recordCompletedSingleTx atomically inserts a terminal command row, stores its
+// finalResult, and advances streams.head_seq in a single SQLite transaction.
+// Used after an emergency disk-full /fs/rm frees disk space so head_seq never
+// splits from terminal completion if space is still tight.
+func (j *commandJournal) recordCompletedSingleTx(b reqBody, kind, status string, payload any, exitCode *int, timedOut bool, errText string) (*journalHandle, error) {
+	h, err := j.recordCompletedSingleTxOnce(b, kind, status, payload, exitCode, timedOut, errText)
+	if err != nil && isSqliteFullError(err) {
+		j.tryReclaimWalOnFull()
+		return j.recordCompletedSingleTxOnce(b, kind, status, payload, exitCode, timedOut, errText)
+	}
+	return h, err
+}
+
+func (j *commandJournal) recordCompletedSingleTxOnce(b reqBody, kind, status string, payload any, exitCode *int, timedOut bool, errText string) (*journalHandle, error) {
+	if err := j.injectedFullErr("recordCompleted"); err != nil {
+		return nil, err
+	}
+	commandID := strings.TrimSpace(*b.CommandId)
+	streamID := strings.TrimSpace(*b.StreamId)
+	seq := *b.CommandSeq
+	hash, preview := journalRequest(b, kind)
+	class := kindOperationClass(kind)
+	now := time.Now().UnixMilli()
+
+	tx, err := j.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`INSERT OR IGNORE INTO streams(stream_id, head_seq, updated_at) VALUES(?, 0, ?)`, streamID, now); err != nil {
+		return nil, err
+	}
+	var head int64
+	if err := tx.QueryRow(`SELECT head_seq FROM streams WHERE stream_id=?`, streamID).Scan(&head); err != nil {
+		return nil, err
+	}
+	if seq != head+1 {
+		return nil, &journalConflict{Reason: "sequence_gap", StreamID: streamID, ExpectedSeq: head + 1, ReceivedSeq: seq, HeadSeq: head}
+	}
+	if _, err := tx.Exec(
+		`INSERT INTO commands(stream_id, seq, command_id, command_session, kind, operation_class, request_hash, preview, status, exit_code, timed_out, error, result_json, started_at, finished_at, created_at, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		streamID, seq, commandID, valueOrEmpty(b.CommandSessionId), kind, string(class), hash, preview,
+		status, nullableInt(exitCode), boolInt(timedOut), journalText(errText, journalPreviewMax), "{}", now, now, now, now,
+	); err != nil {
+		return nil, err
+	}
+	summary, err := j.finalResult(tx, "command", commandID, resultRetention(kind), status, payload, status != "unknown")
+	if err != nil {
+		return nil, err
+	}
+	raw, err := json.Marshal(summary)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE commands SET result_json=? WHERE stream_id=? AND seq=?`, string(raw), streamID, seq); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE streams SET head_seq=?, updated_at=? WHERE stream_id=?`, seq, now, streamID); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	j.maybeMaintenance()
+	_ = j.gcResults()
+	return &journalHandle{streamID: streamID, seq: seq, commandID: commandID, commandSession: valueOrEmpty(b.CommandSessionId), kind: kind, class: class}, nil
+}
+
 func (j *commandJournal) finish(h *journalHandle, status string, payload any, exitCode *int, timedOut bool, errText string) error {
 	if h == nil {
 		return nil
+	}
+	err := j.finishOnce(h, status, payload, exitCode, timedOut, errText)
+	if err != nil && isSqliteFullError(err) {
+		j.tryReclaimWalOnFull()
+		return j.finishOnce(h, status, payload, exitCode, timedOut, errText)
+	}
+	return err
+}
+
+func (j *commandJournal) finishOnce(h *journalHandle, status string, payload any, exitCode *int, timedOut bool, errText string) error {
+	if h == nil {
+		return nil
+	}
+	if err := j.injectedFullErr("finish"); err != nil {
+		return err
 	}
 	tx, err := j.db.Begin()
 	if err != nil {
@@ -706,8 +938,20 @@ func boolInt(value bool) int {
 //   - incoming > seen (or unseen): atomically upserts and commits the new watermark;
 //   - incoming == seen: idempotent allow without writing.
 func (j *commandJournal) checkAndAdvanceFence(clusterID string, term, activationIndex int64) (stale bool, seenTerm, seenActivationIndex int64, err error) {
+	stale, seenTerm, seenActivationIndex, err = j.checkAndAdvanceFenceOnce(clusterID, term, activationIndex)
+	if err != nil && isSqliteFullError(err) {
+		j.tryReclaimWalOnFull()
+		return j.checkAndAdvanceFenceOnce(clusterID, term, activationIndex)
+	}
+	return stale, seenTerm, seenActivationIndex, err
+}
+
+func (j *commandJournal) checkAndAdvanceFenceOnce(clusterID string, term, activationIndex int64) (stale bool, seenTerm, seenActivationIndex int64, err error) {
 	if j == nil || j.db == nil {
 		return false, 0, 0, errors.New("command journal is closed")
+	}
+	if err := j.injectedFullErr("fence"); err != nil {
+		return false, 0, 0, err
 	}
 	tx, err := j.db.Begin()
 	if err != nil {

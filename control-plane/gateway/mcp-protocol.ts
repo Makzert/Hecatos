@@ -11,6 +11,7 @@ import { nodeNames } from "./nodes-config.ts";
 import { MODEL_RESULT_BYTES } from "./result-envelope.ts";
 import type { GatewayServices } from "./runtime.ts";
 import { buildRawGatewayTools, LOCAL_RESOURCE_TOOL_NAMES } from "./tools/index.ts";
+import { validateNodeReadArguments } from "./tools/files.ts";
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 export const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
@@ -288,6 +289,9 @@ export function validateToolArguments(tool: HecatosToolDefinition, args: Record<
         return "input exceeds 16 KiB limit";
       }
     }
+  }
+  if (tool.name === "node_read") {
+    return validateNodeReadArguments(args);
   }
   return undefined;
 }

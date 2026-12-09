@@ -1,5 +1,5 @@
 import { sessionIsRecovering } from "../brain/managed-runtime.ts";
-import { imageMimeType } from "../gateway/media.ts";
+import { isWholeFileImageRead } from "../gateway/media.ts";
 import type { NodeConfig } from "../gateway/node-types.ts";
 import { getNode } from "../gateway/nodes-config.ts";
 import { isSubagentCandidateTool, type SubagentMode } from "./types.ts";
@@ -257,13 +257,7 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
           const err = checkAllowedNode(targetNode, hasResultRef ? "resultRef.node" : "node");
           if (err) return { block: true, reason: err };
 
-          if (
-            !hasResultRef &&
-            typeof input.path === "string" &&
-            imageMimeType(input.path) !== undefined &&
-            input.offset === undefined &&
-            input.limit === undefined
-          ) {
+          if (isWholeFileImageRead(input)) {
             const modelSupportsImage = Array.isArray(ctx.model?.input) && ctx.model.input.includes("image");
             if (!effectiveTools.has("node_image_model") || !modelSupportsImage) {
               return {

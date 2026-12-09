@@ -1,8 +1,8 @@
-import { callAgentStatus, type NodeConfig } from "./node-client.ts";
+import { getCachedNodeHealth, type NodeConfig } from "./node-client.ts";
 
 export async function getNodeHealth(cfg: NodeConfig, cachedHealth?: any): Promise<any> {
   if (cachedHealth && typeof cachedHealth === "object") return cachedHealth;
-  return callAgentStatus(cfg);
+  return getCachedNodeHealth(cfg);
 }
 
 export async function requireNodeCapability(cfg: NodeConfig, capability: string, cachedHealth?: any): Promise<any> {

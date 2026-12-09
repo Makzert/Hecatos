@@ -20,11 +20,11 @@
 | `node_bg` | `status` / `read` / `write` / `kill` / `list`（运行时兼容 `start` / `cancel`），支持游标分页读输出、有序标准输入写入（支持 `eof: true` 关闭标准输入，允许省略 `input`）与进程树取消 | `cancel` 在 BrainSession 中抑制尚未投递的最终回执（MCP 下等价于 `kill`）；最多 64 个并行后台任务 + 64 MiB 全局尾部内存预算 |
 | `node_session` | `start` / `state` / `close` / `list`，在 Unix 与 Windows（POSIX / PowerShell / `cmd` 旁路元数据临时文件，零 `stdout` 污染）上保存持久 `cwd` 和创建时 `env`；同 `sessionId` 并发调用按有界会话租约串行（忙时返回 `409 session_busy`） | 每条命令仍在新进程内执行；显式传入的单次 `cwd`/`env` 覆盖不会改写会话持久状态；不保存交互式 PTY 状态，不跨节点重启持久化 |
 | `session_wait` | 等待本会话任意后台工具结果、已接受的用户 steer 或超时；等待期间不发起主 Agent 模型请求 | 必须单独占用工具批次；`timeoutMs` 为 `1–86400000` 毫秒；超时或停止等待不取消远端作业 |
-| `node_read` | 按字节范围读文件、可选整文件 SHA-256、大结果分页（`resultRef`）；合适的图片请求返回视觉附件 | 普通读有单次字节上限；图片路径走图片加载流程 |
+| `node_read` | 默认流式文本首屏（24 KiB 完整行内联，无需二次 `resultRef` 往返）、按行号分页（`startLine`/`endLine`）、日志尾部（`tailLines`）、文件/目录内置流式搜索（`grep`，支持正则、大小写与上下文行，自动跳过符号链接/二进制/超大目录）、UTF-8 码点对齐字节切片（`text: true` + `offset`/`limit`）、整文件 SHA-256、持久结果分页（`resultRef` 默认 24 KiB/页）；图片路径返回视觉附件 | 单次内联文本上限 24 KiB（适配 32 KiB 模型结果预算）；`> 16 MiB` 超大文件的 `tailLines` 采用反向窗口定位，不伪造全局行号 |
 | `node_write` | UTF-8/base64 写入、自动创建父目录、原子替换、可选 `expectedSha256` 冲突检查、源编码转换与 `queueWaitMs`/`queuedMs` | 不是目录级事务；权限/元数据行为依赖目标平台 |
 | `node_edit` | 精确文本替换、匹配唯一性检查、写入时冲突检测与 `queueWaitMs`/`queuedMs` | 不支持模糊补丁或语义编辑 |
-| `node_list` | 列目录及条目类型/大小 | 不等于递归搜索工具 |
-| `node_fs` | `stat` / `rm` / `mv` / `cp`；递归删除/复制需显式声明 `recursive: true`；变更类支持 `queueWaitMs`/`queuedMs` | 默认无项目根目录沙箱（可通过 `--root` 开启）；拒绝删除 `/` |
+| `node_list` | 列目录及条目类型/大小 | 不等于递归搜索工具（目录内容搜索请用 `node_read` 的 `grep`） |
+| `node_fs` | `stat` / `rm` / `mv` / `cp`；递归删除/复制需显式声明 `recursive: true`；变更类支持 `queueWaitMs`/`queuedMs`；目标盘 `SQLITE_FULL` 时 `rm` 支持只读前置校验下的紧急清理逃生通道 | 默认无项目根目录沙箱（可通过 `--root` 开启）；拒绝删除 `/` |
 | `node_upload` | 本地文件上传到节点（transfer-v2 分块、最终 SHA-256 校验，目标一致时跳过）；提交阶段默认 `queueWaitMs: 25000` 并透出 `queuedMs` | 单文件上限 256 MiB；分布式集群模式默认禁用（需使用 `node_transfer`），单机本地模式开启 |
 | `node_download` | 节点文件下载到本地（transfer-v2 分块、最终校验、临时文件提交） | 单文件上限 256 MiB；分布式集群模式默认禁用，单机本地模式开启 |
 | `node_transfer` | 节点间文件/目录复制，逐文件比对跳过未变化文件；目标提交阶段默认 `queueWaitMs: 25000` 并透出 `queuedMs` | 数据经控制平面内存分块转发；不承诺完整目录元数据、符号链接或空目录镜像 |

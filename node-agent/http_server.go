@@ -86,7 +86,7 @@ func (s *httpServer) routes() *http.ServeMux {
 	// POST /update { path, sha256 }. Agent verifies, replaces itself, restarts.
 	mux.HandleFunc("/update", s.handleHTTPUpdate)
 	mux.HandleFunc("/exec", s.execCommandEndpoint("exec", handleExec))
-	mux.HandleFunc("/read", s.jsonEndpoint(func(b reqBody) (map[string]any, int) { return handleReadWithConfig(s.cfg, b) }))
+	mux.HandleFunc("/read", s.handleHTTPRead)
 	mux.HandleFunc("/write", s.mutatingCommandEndpoint("write", func(b reqBody) (map[string]any, int) { return handleWriteWithConfig(s.cfg, b) }))
 	mux.HandleFunc("/edit", s.mutatingCommandEndpoint("edit", func(b reqBody) (map[string]any, int) { return handleEditWithConfig(s.cfg, b) }))
 	mux.HandleFunc("/list", s.jsonEndpoint(func(b reqBody) (map[string]any, int) { return handleListWithConfig(s.cfg, b) }))
@@ -116,7 +116,7 @@ func (s *httpServer) routes() *http.ServeMux {
 	mux.HandleFunc("/job/status", s.jsonEndpoint(handleJobStatus))
 	mux.HandleFunc("/fs/stat", s.jsonEndpoint(func(b reqBody) (map[string]any, int) { return handleFsStatWithConfig(s.cfg, b) }))
 	mux.HandleFunc("/uninstall", s.handleHTTPUninstall)
-	mux.HandleFunc("/fs/rm", s.mutatingCommandEndpoint("fs-rm", func(b reqBody) (map[string]any, int) { return handleFsRmWithConfig(s.cfg, b) }))
+	mux.HandleFunc("/fs/rm", s.handleHTTPFsRm)
 	mux.HandleFunc("/fs/mv", s.mutatingCommandEndpoint("fs-mv", func(b reqBody) (map[string]any, int) { return handleFsMvWithConfig(s.cfg, b) }))
 	mux.HandleFunc("/fs/cp", s.mutatingCommandEndpoint("fs-cp", func(b reqBody) (map[string]any, int) { return handleFsCpWithConfig(s.cfg, b) }))
 
@@ -358,6 +358,125 @@ func (s *httpServer) mutatingCommandEndpoint(kind string, fn func(reqBody) (map[
 		}
 		writeJSON(w, status, payload)
 	}
+}
+
+func (s *httpServer) handleHTTPRead(w http.ResponseWriter, r *http.Request) {
+	if !s.authPost(w, r) {
+		return
+	}
+	b, ok := parseBody(w, r)
+	if !ok {
+		return
+	}
+	res, status, skipObservation := handleReadWithContext(r.Context(), s.cfg, b)
+	if s.cfg.journal != nil && status < 400 && !skipObservation {
+		res = s.cfg.journal.publishHTTPResponseObservation(r.URL.Path, res)
+	}
+	if status == http.StatusBadRequest && res == nil {
+		httpErr(w, status, "bad request")
+		return
+	}
+	writeJSON(w, status, res)
+}
+
+func (s *httpServer) handleHTTPFsRm(w http.ResponseWriter, r *http.Request) {
+	if !s.authFenced(w, r) {
+		return
+	}
+	b, ok := parseBody(w, r)
+	if !ok {
+		return
+	}
+	_, lease, queuedMs, ok := acquireMutationLease(s.cfg, w, r, s.mq, b, "fs-rm", false, false)
+	if !ok {
+		return
+	}
+	defer lease.Release()
+
+	h, beginPayload, beginStatus, beginErr := commandJournalBeginWithErr(s.cfg, b, "fs-rm")
+	if beginPayload != nil {
+		if !isSqliteFullError(beginErr) || s.cfg.journal == nil {
+			lease.Release()
+			writeJSON(w, beginStatus, beginPayload)
+			return
+		}
+		// Emergency SQLITE_FULL escape hatch for /fs/rm: serialize under diskFullBypassMu
+		// (exclusive write lock blocks any concurrent shared-lease /fs/rm or freed-space
+		// beginWithStatus RLock until post-delete journal commit settles), fail-closed
+		// validate read-only duplicate/sequence invariants, remove the target to free disk
+		// space, and attempt a single-transaction post-delete journal commit.
+		s.cfg.journal.diskFullBypassMu.Lock()
+		var unlockOnce sync.Once
+		unlockBypass := func() { unlockOnce.Do(s.cfg.journal.diskFullBypassMu.Unlock) }
+		defer unlockBypass()
+
+		if prePayload, preStatus := s.cfg.journal.validateReadOnlyForDiskFullBypass(b, "fs-rm"); prePayload != nil {
+			unlockBypass()
+			lease.Release()
+			writeJSON(w, preStatus, prePayload)
+			return
+		}
+		res, status := handleFsRmWithConfig(s.cfg, b)
+		if res == nil {
+			res = map[string]any{"error": "bad request"}
+		}
+		postHandle, postErr := s.cfg.journal.recordCompletedSingleTx(
+			b,
+			"fs-rm",
+			journalStatusForHTTP(status),
+			res,
+			nil,
+			false,
+			journalErrorText(res),
+		)
+		unlockBypass()
+		if postErr == nil {
+			if status >= 200 && status < 300 && hasPendingBgJournals() {
+				go func() { _ = retryPendingBgJournals() }()
+			}
+			lease.Release()
+			payload := commandResponse(s.cfg, postHandle, res)
+			if status >= 200 && status < 300 {
+				payload = attachQueuedMs(payload, queuedMs)
+			}
+			writeJSON(w, status, payload)
+			return
+		}
+		if !isSqliteFullError(postErr) {
+			lease.Release()
+			writeJournalFinishFailure(w, postErr, res)
+			return
+		}
+		// Cross-mount or zero-free-byte fallback: deletion ran without consuming commandSeq.
+		res["journalBypassed"] = "disk_full"
+		lease.Release()
+		var payload any = res
+		if status >= 200 && status < 300 {
+			payload = attachQueuedMs(payload, queuedMs)
+		}
+		writeJSON(w, status, payload)
+		return
+	}
+
+	res, status := handleFsRmWithConfig(s.cfg, b)
+	if err := finishHTTPCommand(s.cfg, h, status, res); err != nil {
+		lease.Release()
+		writeJournalFinishFailure(w, err, res)
+		return
+	}
+	if status >= 200 && status < 300 && hasPendingBgJournals() {
+		go func() { _ = retryPendingBgJournals() }()
+	}
+	lease.Release()
+	if status == http.StatusBadRequest && res == nil {
+		httpErr(w, status, "bad request")
+		return
+	}
+	payload := commandResponse(s.cfg, h, res)
+	if status >= 200 && status < 300 {
+		payload = attachQueuedMs(payload, queuedMs)
+	}
+	writeJSON(w, status, payload)
 }
 
 func writeAdmissionRejection(w http.ResponseWriter, status int, payload map[string]any) {

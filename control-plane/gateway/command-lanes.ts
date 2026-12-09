@@ -264,7 +264,12 @@ export function createCommandLanes(
           }
           promise.then(
             (val) => {
-              releaseSlot();
+              const barrier = options?.getReleaseBarrier?.();
+              if (barrier) {
+                void barrier.finally(releaseSlot);
+              } else {
+                releaseSlot();
+              }
               resolve(val);
             },
             (err) => {
@@ -513,7 +518,13 @@ export function createCommandLanes(
         // and make the next begin fail with a spurious sequence_gap 409.
         // Deliberately not reset to undefined either — commandSeq is already
         // correct, so a refetch of /command/head would be a wasted round-trip.
-        if (!admitted && (value as { __hecatosDeduplicated?: unknown })?.__hecatosDeduplicated !== true) {
+        const diskFullBypassed = (value as { journalBypassed?: unknown })?.journalBypassed === "disk_full";
+        if (diskFullBypassed) {
+          lane.nextSeq = commandSeq;
+          if (!admitted && pending.stageId && pending.callInstanceId && !pending.released) {
+            releaseBarrier = registerSlotReleaseBarrier(pending.callInstanceId, commandSessionId);
+          }
+        } else if (!admitted && (value as { __hecatosDeduplicated?: unknown })?.__hecatosDeduplicated !== true) {
           lane.nextSeq = commandSeq + 1;
         }
         return { value, meta };
@@ -562,7 +573,8 @@ export function createCommandLanes(
         // If this ticket already admitted and released the lane to a concurrent
         // follower (e.g. transfer-upload after /start), do not wipe lane.nextSeq
         // while subsequent commands are already using higher sequence numbers.
-        if (!admitted) lane.nextSeq = undefined;
+        const diskFullBypassErr = error instanceof NodeHttpError && error.body?.journalBypassed === "disk_full";
+        if (!admitted) lane.nextSeq = diskFullBypassErr ? commandSeq : undefined;
         if (!seqConsumed && !admitted && !outcomeUnknown && pending.stageId && pending.callInstanceId && !pending.released) {
           releaseBarrier = registerSlotReleaseBarrier(pending.callInstanceId, commandSessionId);
         }

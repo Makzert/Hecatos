@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/base64"
@@ -143,36 +144,54 @@ func handleRead(b reqBody) (map[string]any, int) {
 }
 
 func handleReadWithConfig(cfg *config, b reqBody) (map[string]any, int) {
+	res, status, _ := handleReadWithContext(context.Background(), cfg, b)
+	return res, status
+}
+
+func handleReadWithContext(ctx context.Context, cfg *config, b reqBody) (map[string]any, int, bool) {
 	if b.Path == nil {
-		return nil, http.StatusBadRequest
+		return nil, http.StatusBadRequest, false
+	}
+	if b.Grep == nil && (b.IsRegex != nil || b.CaseSensitive != nil || b.ContextLines != nil) {
+		return map[string]any{"error": "isRegex, caseSensitive, and contextLines require grep", "errorCode": "invalid_read_params"}, http.StatusBadRequest, false
 	}
 	p, errmsg, status := resolveSafePath(cfg, *b.Path, true)
 	if status != 0 {
-		return map[string]any{"error": errmsg}, status
+		return map[string]any{"error": errmsg}, status, false
+	}
+	if b.Grep != nil {
+		res, st := handleReadGrep(ctx, cfg, p, b)
+		return res, st, true
+	}
+	if b.StartLine != nil || b.EndLine != nil || b.TailLines != nil || b.MaxBytes != nil {
+		res, st := handleReadStreamingLines(ctx, cfg, p, b)
+		return res, st, true
 	}
 	textMode := b.Text != nil && *b.Text || b.Text == nil && b.SourceEncoding != nil
 	if textMode {
-		if b.Offset != nil && *b.Offset != 0 || b.Limit != nil {
-			return map[string]any{"error": "text reads return one complete bounded result; use text:false for byte offset/limit or read the returned resultRef", "errorCode": "text_byte_range_unsupported"}, http.StatusBadRequest
-		}
 		source := "auto"
 		if b.SourceEncoding != nil {
 			source = *b.SourceEncoding
 		}
 		if _, err := normalizeSourceEncoding(source); err != nil {
-			return map[string]any{"error": err.Error(), "errorCode": "invalid_source_encoding"}, 400
+			return map[string]any{"error": err.Error(), "errorCode": "invalid_source_encoding"}, http.StatusBadRequest, false
+		}
+		if b.Offset != nil || b.Limit != nil {
+			res, st := handleReadTextByteRange(ctx, cfg, p, b, source)
+			return res, st, true
 		}
 		raw, release, err := readBoundedTextFileWithConfig(cfg, p)
 		if err != nil {
-			return textFileFailure(err, p)
+			res, st := textFileFailure(err, p)
+			return res, st, false
 		}
 		defer release()
 		doc, err := decodeTextFile(raw, source)
 		if err != nil {
-			return map[string]any{"error": err.Error(), "errorCode": "text_decode_failed", "path": p}, http.StatusUnsupportedMediaType
+			return map[string]any{"error": err.Error(), "errorCode": "text_decode_failed", "path": p}, http.StatusUnsupportedMediaType, false
 		}
 		hash := sha256.Sum256(raw)
-		return map[string]any{"path": p, "offset": 0, "bytes": len(raw), "textBytes": len(doc.Text), "truncated": false, "encoding": "utf8", "sourceEncoding": doc.SourceEncoding, "bom": len(doc.BOM) > 0, "content": doc.Text, "sha256": hex.EncodeToString(hash[:])}, 200
+		return map[string]any{"path": p, "offset": 0, "bytes": len(raw), "textBytes": len(doc.Text), "truncated": false, "encoding": "utf8", "sourceEncoding": doc.SourceEncoding, "bom": len(doc.BOM) > 0, "content": doc.Text, "sha256": hex.EncodeToString(hash[:])}, http.StatusOK, false
 	}
 	var offset int64
 	if b.Offset != nil && *b.Offset > 0 {
@@ -189,16 +208,16 @@ func handleReadWithConfig(cfg *config, b reqBody) (map[string]any, int) {
 	f, err := openInRootNoSymlink(cfg, p)
 	if err != nil {
 		if errors.Is(err, errPathForbidden) {
-			return map[string]any{"error": err.Error()}, http.StatusForbidden
+			return map[string]any{"error": err.Error()}, http.StatusForbidden, false
 		}
-		return map[string]any{"error": fmt.Sprintf("cannot open %s: %v", p, err)}, http.StatusNotFound
+		return map[string]any{"error": fmt.Sprintf("cannot open %s: %v", p, err)}, http.StatusNotFound, false
 	}
 	defer f.Close()
 
 	buf := make([]byte, limit)
 	n, err := f.ReadAt(buf, offset)
 	if err != nil && !errors.Is(err, io.EOF) {
-		return map[string]any{"error": fmt.Sprintf("cannot read %s: %v", p, err)}, http.StatusInternalServerError
+		return map[string]any{"error": fmt.Sprintf("cannot read %s: %v", p, err)}, http.StatusInternalServerError, false
 	}
 	data := buf[:n]
 
@@ -219,15 +238,15 @@ func handleReadWithConfig(cfg *config, b reqBody) (map[string]any, int) {
 	}
 	if b.Hash != nil && *b.Hash {
 		if _, err := f.Seek(0, 0); err != nil {
-			return map[string]any{"error": "cannot seek for hash: " + err.Error()}, http.StatusInternalServerError
+			return map[string]any{"error": "cannot seek for hash: " + err.Error()}, http.StatusInternalServerError, false
 		}
 		h := sha256.New()
 		if _, err := io.Copy(h, f); err != nil {
-			return map[string]any{"error": "cannot hash file: " + err.Error()}, http.StatusInternalServerError
+			return map[string]any{"error": "cannot hash file: " + err.Error()}, http.StatusInternalServerError, false
 		}
 		result["sha256"] = hex.EncodeToString(h.Sum(nil))
 	}
-	return result, http.StatusOK
+	return result, http.StatusOK, false
 }
 
 func handleWrite(b reqBody) (map[string]any, int) {

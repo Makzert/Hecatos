@@ -8,7 +8,7 @@ import { currentToolStageContext } from "../brain/managed-runtime.ts";
 import { callAgentStatus, callNode, callNodeSerialized, NodeHttpError, type NodeConfig } from "./node-client.ts";
 import { getNode } from "./nodes-config.ts";
 import { MODEL_RESULT_BYTES, modelResultBytes, resultMetadata } from "./result-envelope.ts";
-import { toolResult } from "./tool-result.ts";
+import { toolErrorResult, toolResult } from "./tool-result.ts";
 import { withNodeVerification } from "./node-verification.ts";
 import { forgetBgInputState, rememberBgInputRecovery } from "./bg-resources.ts";
 
@@ -371,7 +371,40 @@ export async function executeRecovery(toolName: string, params: any, executeNotD
     if (!observation.capabilities?.includes("journal-epoch-v1")) throw new Error("Node does not support epoch-fenced recovery");
     if (!Number.isSafeInteger(operation.body.commandSeq) || operation.body.commandSeq !== observation.head?.nextSeq || observation.head?.blockedBy) throw new Error("the original sequence is unavailable or outside retained command history; never allocate a replacement sequence");
     await confirmRecoveryDecision(operationRef, action);
-    const value = await callNodeSerialized(cfg, operation.pathname, operation.serializedBody, 120_000, { journalEpoch: operation.journalEpoch, confirmedRecovery: true, operationRef });
+    let value: any;
+    try {
+      value = await callNodeSerialized(cfg, operation.pathname, operation.serializedBody, 120_000, { journalEpoch: operation.journalEpoch, confirmedRecovery: true, operationRef });
+    } catch (error) {
+      if (
+        operation.pathname === "/fs/rm" &&
+        error instanceof NodeHttpError &&
+        error.body?.journalBypassed === "disk_full"
+      ) {
+        const rmPath = String(operation.body?.path ?? "");
+        const baseDetails = {
+          node: cfg.name,
+          operationRef,
+          path: rmPath,
+          commandId: operation.body?.commandId,
+          commandSessionId: operation.body?.commandSessionId,
+          journalBypassed: "disk_full",
+        };
+        if (error.status === 404) {
+          const result = toolResult(
+            `Removed ${rmPath} on ${cfg.name} (already absent during disk-full retry)`,
+            baseDetails,
+          );
+          await completeRecoveryOperation(operationRef, result);
+          return result;
+        }
+        if (error.status === 400 || error.status === 403 || error.status === 422) {
+          const errResult = toolErrorResult(error, baseDetails);
+          await completeRecoveryOperation(operationRef, errResult);
+          return errResult;
+        }
+      }
+      throw error;
+    }
     if (operation.pathname === "/bg/start" && !terminal.has(String(value?.status))) {
       if (!services?.watchers) throw new Error("original request was accepted; attach its confirmed watcher before completing recovery");
       const meta = { commandId: String(operation.body.commandId ?? operation.toolCallId), commandSessionId: operation.sessionId, executionStreamId: String(operation.body.streamId ?? `node:${cfg.name}`), commandSeq: Number(operation.body.commandSeq ?? 0) };

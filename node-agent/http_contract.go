@@ -56,6 +56,14 @@ type reqBody struct {
 	QueueWaitMs          *int               `json:"queueWaitMs,omitempty"`
 	LeaseHoldMs          *int64             `json:"leaseHoldMs,omitempty"`
 	Text                 *bool              `json:"text,omitempty"`
+	StartLine            *int               `json:"startLine,omitempty"`
+	EndLine              *int               `json:"endLine,omitempty"`
+	TailLines            *int               `json:"tailLines,omitempty"`
+	MaxBytes             *int               `json:"maxBytes,omitempty"`
+	Grep                 *string            `json:"grep,omitempty"`
+	IsRegex              *bool              `json:"isRegex,omitempty"`
+	CaseSensitive        *bool              `json:"caseSensitive,omitempty"`
+	ContextLines         *int               `json:"contextLines,omitempty"`
 	Retention            *string            `json:"retention,omitempty"`
 	OwnerId              *string            `json:"ownerId,omitempty"`
 	Recursive            *bool              `json:"recursive"`

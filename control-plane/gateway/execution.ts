@@ -22,7 +22,7 @@ import { formatCombinedStreams, formatTerminalExecResult } from "./watchers/bg-f
 import type { createWatchers } from "./watchers/index.ts";
 import type { BgWatcherRecord } from "./watchers/types.ts";
 import { forgetBgInputState, writeBgInput } from "./bg-resources.ts";
-import { MODEL_RESULT_BYTES, modelResultBytes } from "./result-envelope.ts";
+import { fitUnreferencedToolText, MODEL_RESULT_BYTES, modelResultBytes } from "./result-envelope.ts";
 import { isSubagentSessionId, SUBAGENT_TIMEOUT_DEFAULT_MS } from "../subagents/types.ts";
 
 export const MAX_ONE_SHOT_STDIN_BYTES = 256 * 1024;
@@ -813,7 +813,16 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
           const text = formatCombinedStreams(typeof r.stdout === "string" ? r.stdout : "", typeof r.stderr === "string" ? r.stderr : "");
           const statusLine = `Job ${String(r.bgId ?? params.bgId).slice(0, 8)}: ${r.status.toUpperCase()} (${secs}s, pid ${r.osPid})${r.exitCode != null ? `, exit ${r.exitCode}` : ""}`;
           const more = r.outputTruncated ? ` (buffer capped, stdout ${r.stdoutBytes}B, stderr ${r.stderrBytes}B)` : "";
-          return toolResult(`${statusLine}${more}${text && text !== "(no output)" ? "\n" + text : ""}`, {
+          const nonTerminalHeader = `${statusLine}${more}`;
+          const nonTerminalBody = text && text !== "(no output)" ? text : "";
+          const formattedStatusText = r.resultRef?.id
+            ? (nonTerminalBody ? `${nonTerminalHeader}\n${nonTerminalBody}` : nonTerminalHeader)
+            : fitUnreferencedToolText(
+                nonTerminalHeader,
+                nonTerminalBody,
+                "... [live output trimmed to fit 32 KiB model budget]",
+              );
+          return toolResult(formattedStatusText, {
             node: cfg.name,
             bgId: params.bgId,
             status: r.status,

@@ -677,17 +677,19 @@ func (j *commandJournal) publishObservation(source string, payload map[string]an
 	// Every observation is a new snapshot. Content equality must not resurrect
 	// the identity of an expired detail or renew an older snapshot's retention.
 	id := source + ":" + randHex(16)
-	tx, err := j.db.Begin()
-	if err != nil {
-		return map[string]any{"errorCode": "result_store_unavailable", "captureComplete": false}
+	summary, pubErr := j.publishObservationTxOnce(id, payload)
+	if pubErr != nil && isSqliteFullError(pubErr) {
+		j.tryReclaimWalOnFull()
+		summary, pubErr = j.publishObservationTxOnce(id, payload)
 	}
-	defer tx.Rollback()
-	summary, err := j.finalResult(tx, "observation", id, "other", "observed", payload, true)
-	if err != nil {
-		return map[string]any{"errorCode": "result_store_unavailable", "captureComplete": false}
-	}
-	if tx.Commit() != nil {
-		return map[string]any{"errorCode": "result_store_unavailable", "captureComplete": false}
+	if pubErr != nil {
+		if isSqliteFullError(pubErr) {
+			j.tryReclaimWalOnFull()
+		}
+		// Fail-open for read-only observations: return the already-computed
+		// in-memory payload so /list, /read, /fs/stat, and /bg/status stay
+		// operational when the disk is 100% full.
+		return payload
 	}
 	_ = j.gcResults()
 	if current, _ := j.resultStatus(summary["resultRef"].(map[string]any)["id"].(string)); current != nil {
@@ -700,6 +702,25 @@ func (j *commandJournal) publishObservation(source string, payload map[string]an
 		payload[key] = summary[key]
 	}
 	return payload
+}
+
+func (j *commandJournal) publishObservationTxOnce(id string, payload map[string]any) (map[string]any, error) {
+	if err := j.injectedFullErr("observation"); err != nil {
+		return nil, err
+	}
+	tx, err := j.db.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	summary, err := j.finalResult(tx, "observation", id, "other", "observed", payload, true)
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return summary, nil
 }
 
 func (j *commandJournal) resultByNativeID(field, id string) map[string]any {

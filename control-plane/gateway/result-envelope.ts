@@ -62,6 +62,47 @@ export function modelResultBytes(value: unknown): number {
   return Buffer.byteLength(JSON.stringify(visible), "utf8");
 }
 
+function sliceWithoutLoneSurrogate(text: string, endIndex: number): string {
+  if (endIndex <= 0) return "";
+  if (endIndex >= text.length) return text;
+  const prev = text.charCodeAt(endIndex - 1);
+  if (prev >= 0xd800 && prev <= 0xdbff) {
+    return text.slice(0, endIndex - 1);
+  }
+  return text.slice(0, endIndex);
+}
+
+/**
+ * Bound an unreferenced tool text response (where persistent resultRef is omitted
+ * or fail-opened on SQLITE_FULL) safely below MODEL_RESULT_BYTES so boundedToolResult
+ * never replaces usable in-memory output with result_reference_unavailable.
+ */
+export function fitUnreferencedToolText(header: string, body: string, omissionNote: string): string {
+  const maxBudget = MODEL_RESULT_BYTES - 512;
+  const full = body.length > 0 ? `${header}\n${body}` : header;
+  if (modelResultBytes({ content: [{ type: "text", text: full }] }) <= maxBudget) {
+    return full;
+  }
+  let lo = 0;
+  let hi = body.length;
+  let best = `${header}\n${omissionNote}`;
+  if (modelResultBytes({ content: [{ type: "text", text: best }] }) > maxBudget) {
+    return sliceWithoutLoneSurrogate(header, Math.min(header.length, 4096));
+  }
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const prefix = sliceWithoutLoneSurrogate(body, mid);
+    const candidate = prefix.length > 0 ? `${header}\n${prefix}\n${omissionNote}` : `${header}\n${omissionNote}`;
+    if (modelResultBytes({ content: [{ type: "text", text: candidate }] }) <= maxBudget) {
+      best = candidate;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
+}
+
 /** Never truncate serialized JSON, and never invent a persistent Node reference. */
 export function boundedToolResult(text: string, details: Record<string, unknown> = {}, isError = false) {
   const { previewIncludesRef, ...cleanDetails } = details;

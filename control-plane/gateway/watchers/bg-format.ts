@@ -1,3 +1,4 @@
+import { fitUnreferencedToolText } from "../result-envelope.ts";
 import type { BgWatcherRecord } from "./types.ts";
 
 export const BG_WATCHER_REQUEST_TIMEOUT_MS = 15_000;
@@ -158,7 +159,14 @@ export function formatTerminalExecResult(nodeName: string, status: any) {
     : "";
   const header = `[${nodeName}] status: ${r.reason}, exit code: ${r.exitCode ?? "(none)"}${r.timedOut ? " (timed out, killed)" : ""}${truncTag}`;
   const footer = formatTruncationFooter(nodeName, r.truncated, r.resultRef, r.resultBytes);
-  const text = footer ? `${header}\n${body}\n${footer}` : `${header}\n${body}`;
+  const rawText = footer ? `${header}\n${body}\n${footer}` : `${header}\n${body}`;
+  const text = r.resultRef?.id
+    ? rawText
+    : fitUnreferencedToolText(
+        header,
+        footer ? `${body}\n${footer}` : body,
+        "... [output trimmed to fit 32 KiB model budget; persistent result store unavailable]",
+      );
   return {
     result: r,
     header,

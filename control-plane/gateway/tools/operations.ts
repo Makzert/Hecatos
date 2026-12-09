@@ -2,13 +2,12 @@ import * as fsp from "node:fs/promises";
 import { isAbsolute, relative } from "node:path";
 import { Type } from "typebox";
 import type { HecatosToolDefinition } from "../../runtime/tool-contract.ts";
-import { getNodeHealth } from "../capabilities.ts";
 import type { CommandLanes } from "../command-lanes.ts";
 import { commandDetails, type NodeCommandMeta } from "../command-types.ts";
 import { normalizeQueueWaitMs } from "../execution-policy.ts";
 import { healthBlock } from "../health.ts";
 import { sha256File } from "../local-files.ts";
-import { callAgentStatus, nodeFailureKind } from "../node-client.ts";
+import { callAgentStatus, invalidateNodeHealthCache, nodeFailureKind } from "../node-client.ts";
 import { getNode, loadConfig, nodeNames } from "../nodes-config.ts";
 import { bootstrapAgentDir } from "../onboarding/config.ts";
 import { toolErrorResult, toolResult } from "../tool-result.ts";
@@ -46,7 +45,7 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
         let uploadMeta: NodeCommandMeta | undefined;
         try {
           const requestedQueueWaitMs = normalizeQueueWaitMs(params.queueWaitMs);
-          const health = await getNodeHealth(cfg);
+          const health = await callAgentStatus(cfg);
           const hasMutationQueue = Array.isArray(health.capabilities) && health.capabilities.includes("mutation-queue-v1");
           if (Array.isArray(health.capabilities) && health.capabilities.includes("command-journal-v1")) {
             await reconcileStaleUpload(cfg);
@@ -154,6 +153,10 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           );
         } catch (e) {
           return toolErrorResult(e, { updateStatus: updateAttempted ? "unknown" : "not_attempted", ...(uploadMeta ? { uploadCommand: commandDetails(uploadMeta, {}) } : {}) });
+        } finally {
+          if (updateAttempted) {
+            invalidateNodeHealthCache(cfg);
+          }
         }
       },
     } satisfies HecatosToolDefinition,

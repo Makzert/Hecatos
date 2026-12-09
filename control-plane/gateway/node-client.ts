@@ -425,9 +425,187 @@ export function classifyTransportError(params: {
 }
 
 const CAPABILITIES_CACHE_TTL_MS = 60_000;
-const observedEpochs = new Map<string, string>();
-const observedCapabilities = new Map<string, { epoch?: string; capabilities: string[]; fetchedAt: number }>();
-export function nodeJournalEpoch(cfg: NodeConfig): string | undefined { return observedEpochs.get(`${cfg.name}\0${cfg.url}`); }
+const STALE_HEALTH_MAX_AGE_MS = 5 * 60_000;
+const STALE_HEALTH_COOLDOWN_MS = 10_000;
+
+interface ObservedEpochEntry {
+  epoch: string;
+  token: string;
+  fetchRef: typeof globalThis.fetch;
+}
+
+interface CachedNodeHealth {
+  token: string;
+  fetchRef: typeof globalThis.fetch;
+  epoch?: string;
+  capabilities: string[];
+  health: Record<string, any>;
+  fetchedAt: number;
+  staleCooldownUntil?: number;
+}
+
+const observedEpochs = new Map<string, ObservedEpochEntry>();
+const observedCapabilities = new Map<string, CachedNodeHealth>();
+const inFlightHealth = new Map<string, Promise<any>>();
+
+function nodeBaseCacheKey(cfg: Pick<NodeConfig, "name" | "url">): string {
+  return `${cfg.name}\0${cfg.url}`;
+}
+
+export function nodeJournalEpoch(cfg: NodeConfig): string | undefined {
+  const entry = observedEpochs.get(nodeBaseCacheKey(cfg));
+  if (!entry || entry.token !== cfg.token || entry.fetchRef !== globalThis.fetch) return undefined;
+  return entry.epoch;
+}
+
+export function invalidateNodeHealthCache(cfg?: Pick<NodeConfig, "name" | "url">): void {
+  if (!cfg) {
+    observedCapabilities.clear();
+    inFlightHealth.clear();
+    return;
+  }
+  const baseKey = nodeBaseCacheKey(cfg);
+  observedCapabilities.delete(baseKey);
+  const flightPrefix = `${baseKey}\0`;
+  for (const k of inFlightHealth.keys()) {
+    if (k.startsWith(flightPrefix)) inFlightHealth.delete(k);
+  }
+}
+
+function raceWithCallerSignal<T>(promise: Promise<T>, cfg: NodeConfig, timeoutMs: number): Promise<T> {
+  const signal = currentNodeRequestSignal();
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(
+      classifyTransportError({
+        error: signal.reason,
+        cfg,
+        pathname: "/health",
+        timeoutMs,
+        attempts: 0,
+        dispatched: false,
+        requestSignal: signal,
+      }),
+    );
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(
+        classifyTransportError({
+          error: signal.reason,
+          cfg,
+          pathname: "/health",
+          timeoutMs,
+          attempts: 0,
+          dispatched: false,
+          requestSignal: signal,
+        }),
+      );
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
+
+async function resolveCachedNodeHealth(
+  cfg: NodeConfig,
+  options: { requiredJournalEpoch?: string; allowStaleOnBusy?: boolean; timeoutMs?: number } = {},
+): Promise<any> {
+  const { requiredJournalEpoch, allowStaleOnBusy = true, timeoutMs = 6_000 } = options;
+  assertNodeOutcomeKnown();
+  const verification = currentNodeVerification();
+  if (verification?.nodeName && cfg.name !== verification.nodeName) {
+    throw new Error("verification reference belongs to another node");
+  }
+  validateNodeTransport(cfg);
+  const callerSignal = currentNodeRequestSignal();
+  if (callerSignal?.aborted) {
+    throw classifyTransportError({
+      error: callerSignal.reason,
+      cfg,
+      pathname: "/health",
+      timeoutMs,
+      attempts: 0,
+      dispatched: false,
+      requestSignal: callerSignal,
+    });
+  }
+
+  const baseKey = nodeBaseCacheKey(cfg);
+  const observedEpoch = nodeJournalEpoch(cfg);
+  const cached = observedCapabilities.get(baseKey);
+  const now = Date.now();
+  const entryMatches =
+    cached !== undefined &&
+    cached.token === cfg.token &&
+    cached.fetchRef === globalThis.fetch &&
+    (observedEpoch === undefined || cached.epoch === observedEpoch) &&
+    (requiredJournalEpoch === undefined || cached.epoch === requiredJournalEpoch);
+
+  if (
+    entryMatches &&
+    (now - cached.fetchedAt < CAPABILITIES_CACHE_TTL_MS ||
+      (allowStaleOnBusy &&
+        cached.staleCooldownUntil !== undefined &&
+        now < cached.staleCooldownUntil &&
+        now - cached.fetchedAt < STALE_HEALTH_MAX_AGE_MS))
+  ) {
+    return structuredClone(cached.health);
+  }
+
+  const flightKey = `${baseKey}\0${cfg.token}`;
+  let shared = inFlightHealth.get(flightKey);
+  if (!shared) {
+    shared = exitAllRuntimeContexts(() => callAgentStatus(cfg, timeoutMs)).finally(() => {
+      if (inFlightHealth.get(flightKey) === shared) {
+        inFlightHealth.delete(flightKey);
+      }
+    });
+    // Suppress unhandledRejection if all waiting callers abort early via raceWithCallerSignal.
+    shared.catch(() => {});
+    inFlightHealth.set(flightKey, shared);
+  }
+
+  try {
+    const fresh = await raceWithCallerSignal(shared, cfg, timeoutMs);
+    return structuredClone(fresh);
+  } catch (err) {
+    if (
+      allowStaleOnBusy &&
+      requiredJournalEpoch === undefined &&
+      err instanceof NodeTransportError &&
+      err.kind === "request_timeout"
+    ) {
+      const latestObserved = nodeJournalEpoch(cfg);
+      const fallback = observedCapabilities.get(baseKey);
+      const fallbackNow = Date.now();
+      if (
+        fallback &&
+        fallback.token === cfg.token &&
+        fallback.fetchRef === globalThis.fetch &&
+        (latestObserved === undefined || fallback.epoch === latestObserved) &&
+        fallbackNow - fallback.fetchedAt < STALE_HEALTH_MAX_AGE_MS
+      ) {
+        fallback.staleCooldownUntil = fallbackNow + STALE_HEALTH_COOLDOWN_MS;
+        return structuredClone(fallback.health);
+      }
+    }
+    throw err;
+  }
+}
+
+export function getCachedNodeHealth(cfg: NodeConfig): Promise<any> {
+  return resolveCachedNodeHealth(cfg, { allowStaleOnBusy: true });
+}
 
 export const FENCED_NODE_PATHS: ReadonlySet<string> = new Set([
   "/exec",
@@ -489,32 +667,23 @@ async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializ
   if (!skipManaged && mutation && !options.confirmedRecovery) assertManagedExecution();
 
   if (!skipManaged && !isDirectGatewayExecution() && mutation && !control && !resource && (process.env.HECATOS_MANAGED_BRAIN === "1" || isProductionManagedExecution())) {
-    const observed = observedEpochs.get(key);
-    const cached = observedCapabilities.get(key);
-    const needsRefresh =
-      !cached
-      || Date.now() - cached.fetchedAt >= CAPABILITIES_CACHE_TTL_MS
-      || (observed !== undefined && cached.epoch !== observed)
-      || (options.journalEpoch !== undefined && cached.epoch !== options.journalEpoch);
-    let health = cached;
-    if (needsRefresh) {
-      const fresh = await requestSerializedNode(cfg, "/health", "{}", Math.min(timeoutMs, 15_000), false);
-      health = {
-        epoch: typeof fresh?.journalEpoch === "string" ? fresh.journalEpoch : undefined,
-        capabilities: Array.isArray(fresh?.capabilities) ? fresh.capabilities : [],
-        fetchedAt: Date.now(),
-      };
-    }
-    if (!health || !health.capabilities.includes("journal-epoch-v1") || !health.capabilities.includes("persistent-results-v1") || !health.epoch) {
+    const healthObj = await resolveCachedNodeHealth(cfg, {
+      requiredJournalEpoch: options.journalEpoch,
+      allowStaleOnBusy: options.journalEpoch === undefined,
+      timeoutMs: Math.min(timeoutMs, 15_000),
+    });
+    const caps = Array.isArray(healthObj?.capabilities) ? healthObj.capabilities : [];
+    const healthEpoch = typeof healthObj?.journalEpoch === "string" ? healthObj.journalEpoch : undefined;
+    if (!caps.includes("journal-epoch-v1") || !caps.includes("persistent-results-v1") || !healthEpoch) {
       throw new Error(`node "${cfg.name}" lacks persistent-results-v1/journal-epoch-v1 required for managed execution`);
     }
     if (options.journalEpoch !== undefined) {
-      if (options.journalEpoch !== health.epoch) {
+      if (options.journalEpoch !== healthEpoch) {
         throw new Error(`node "${cfg.name}" journal epoch differs from the confirmed original request`);
       }
       epoch = options.journalEpoch;
     } else {
-      epoch = health.epoch;
+      epoch = healthEpoch;
     }
   }
   if (requestSignal?.aborted) {
@@ -560,7 +729,14 @@ async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializ
   let res!: Response;
   let text!: string;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    const attemptTimeoutMs = attempt === 1 ? Math.max(1, timeoutMs) : Math.max(1, overallDeadline - Date.now());
+    const remainingOverallMs = Math.max(1, overallDeadline - Date.now());
+    const perAttemptCapMs =
+      canRetryReadonly && timeoutMs >= 2_500 && timeoutMs <= 15_000
+        ? Math.max(1_000, Math.floor((timeoutMs - READONLY_RETRY_BACKOFFS_MS[0]) / 2))
+        : remainingOverallMs;
+    const attemptTimeoutMs = attempt < maxAttempts
+      ? Math.min(remainingOverallMs, perAttemptCapMs)
+      : remainingOverallMs;
     const timeoutSignal = AbortSignal.timeout(attemptTimeoutMs);
     const effectiveSignal = requestSignal ? AbortSignal.any([timeoutSignal, requestSignal]) : timeoutSignal;
     let dispatched = false;
@@ -642,8 +818,11 @@ async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializ
   if (!res.ok) {
     if (parsed?.errorCode === "journal_epoch_mismatch") {
       observedCapabilities.delete(key);
-      if (typeof parsed?.journalEpoch === "string") observedEpochs.set(key, parsed.journalEpoch);
-      else observedEpochs.delete(key);
+      if (typeof parsed?.journalEpoch === "string") {
+        observedEpochs.set(key, { epoch: parsed.journalEpoch, token: cfg.token, fetchRef: globalThis.fetch });
+      } else {
+        observedEpochs.delete(key);
+      }
     }
     if (resultBearing) rememberNodeResult(cfg.name, parsed);
     if (res.status >= 500 && !hasTerminalJournalResult(parsed, serializedBody)) unknown(new NodeHttpError(cfg.name, res.status, parsed));
@@ -651,17 +830,23 @@ async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializ
     throw new NodeHttpError(cfg.name, res.status, parsed);
   }
   if (pathname === "/health") {
-    if (typeof parsed?.journalEpoch === "string") observedEpochs.set(key, parsed.journalEpoch);
+    const freshEpoch = typeof parsed?.journalEpoch === "string" ? parsed.journalEpoch : undefined;
+    if (freshEpoch) observedEpochs.set(key, { epoch: freshEpoch, token: cfg.token, fetchRef: globalThis.fetch });
     else observedEpochs.delete(key);
     observedCapabilities.set(key, {
-      epoch: typeof parsed?.journalEpoch === "string" ? parsed.journalEpoch : undefined,
-      capabilities: Array.isArray(parsed?.capabilities) ? parsed.capabilities : [],
+      token: cfg.token,
+      fetchRef: globalThis.fetch,
+      epoch: freshEpoch,
+      capabilities: Array.isArray(parsed?.capabilities) ? [...parsed.capabilities] : [],
+      health: structuredClone(parsed && typeof parsed === "object" ? parsed : {}),
       fetchedAt: Date.now(),
     });
   } else if (typeof parsed?.journalEpoch === "string") {
-    observedEpochs.set(key, parsed.journalEpoch);
+    observedEpochs.set(key, { epoch: parsed.journalEpoch, token: cfg.token, fetchRef: globalThis.fetch });
   }
-  if (mutation) currentCommandTicket()?.seqConsumed?.(cfg.name, cfg.url, serializedBody);
+  if (mutation && parsed?.journalBypassed !== "disk_full") {
+    currentCommandTicket()?.seqConsumed?.(cfg.name, cfg.url, serializedBody);
+  }
   let value: any;
   try { value = unwrapNodeReplay(parsed); }
   catch (error) { unknown(error); }
@@ -693,7 +878,7 @@ export function callNodeSerialized(cfg: NodeConfig, pathname: string, serialized
   return requestSerializedNode(cfg, pathname, serializedBody, timeoutMs, false, options);
 }
 
-export function callAgentStatus(cfg: NodeConfig): Promise<any> { return callNode(cfg, "/health", {}, 3_000); }
+export function callAgentStatus(cfg: NodeConfig, timeoutMs = 6_000): Promise<any> { return callNode(cfg, "/health", {}, timeoutMs); }
 export function nodeFailureKind(error: unknown): string {
   if (error instanceof NodeHttpError) {
     if (

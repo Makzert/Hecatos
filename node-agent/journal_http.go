@@ -40,36 +40,41 @@ func commandJournalPrecheckDuplicate(cfg *config, b reqBody, kind string) (map[s
 }
 
 func commandJournalBegin(cfg *config, b reqBody, kind string) (*journalHandle, map[string]any, int) {
+	h, payload, status, _ := commandJournalBeginWithErr(cfg, b, kind)
+	return h, payload, status
+}
+
+func commandJournalBeginWithErr(cfg *config, b reqBody, kind string) (*journalHandle, map[string]any, int, error) {
 	if cfg.journal == nil {
-		return nil, nil, http.StatusOK
+		return nil, nil, http.StatusOK, nil
 	}
 	h, err := cfg.journal.beginRunning(b, kind)
 	if err != nil {
 		if replay, ok := err.(*journalReplay); ok {
 			// Safe replay of an already-finished idempotent mutation: return
 			// the durable result instead of re-running the side effect.
-			return nil, replayPayload(replay), http.StatusOK
+			return nil, replayPayload(replay), http.StatusOK, err
 		}
 		if resume, ok := err.(*journalResume); ok {
 			if kind == "transfer-upload" {
 				// Internal handoff: start handlers must resolve a live upload
 				// before returning a public resumed response.
-				return nil, map[string]any{"resumed": true}, http.StatusOK
+				return nil, map[string]any{"resumed": true}, http.StatusOK, err
 			}
 			// Upload endpoints implement their own real resource reattachment.
 			// Ordinary mutations can only observe the existing journal record.
-			return nil, resumePayload(resume), http.StatusConflict
+			return nil, resumePayload(resume), http.StatusConflict, err
 		}
 		if _, ok := err.(*journalConflict); ok {
 			payload, status := journalConflictPayload(err)
-			return nil, payload, status
+			return nil, payload, status, err
 		}
-		if strings.Contains(err.Error(), "required") {
-			return nil, map[string]any{"error": err.Error()}, http.StatusBadRequest
+		if strings.Contains(err.Error(), "required") || strings.Contains(err.Error(), "must be a positive integer") {
+			return nil, map[string]any{"error": err.Error()}, http.StatusBadRequest, err
 		}
-		return nil, map[string]any{"error": "journal begin failed: " + err.Error()}, http.StatusInternalServerError
+		return nil, map[string]any{"error": "journal begin failed: " + err.Error()}, http.StatusInternalServerError, err
 	}
-	return h, nil, http.StatusOK
+	return h, nil, http.StatusOK, nil
 }
 
 // replayPayload surfaces a replayed idempotent command's durable result. It is
