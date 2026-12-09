@@ -114,10 +114,10 @@ jobs:
         with:
           go-version-file: node-agent/go.mod
           cache-dependency-path: node-agent/go.sum
+      - name: Vet Windows Go packages
+        run: go vet ./...
       - name: Run Windows Go tests
-        run: |
-          go vet ./...
-          go test -count=1 ./...
+        run: go test -count=1 ./...
       - name: Build installer test binary
         env:
           CGO_ENABLED: '0'

@@ -81,6 +81,7 @@ async function startMockNode(
   await once(server, "listening");
   t.after(async () => {
     server.close();
+    server.closeAllConnections?.();
     await once(server, "close").catch(() => {});
   });
   const addr = server.address();
@@ -318,6 +319,7 @@ test("MCP: enforces 55s cap on node_wait/node_exec and never turns node_wait dea
   t.after(async () => {
     mcp.closeAllSessions();
     server.close();
+    server.closeAllConnections?.();
     await once(server, "close").catch(() => {});
   });
   const addr = server.address();
@@ -369,15 +371,16 @@ test("MCP: enforces 55s cap on node_wait/node_exec and never turns node_wait dea
 });
 
 test("MCP node_wait: NEVER fabricates timedOutWaiting when /bg/status never succeeds, and warns when final poll drops after running", async (t) => {
-  let mode: "always_drop" | "drop_after_first" = "always_drop";
-  let hits = 0;
+  let warnHits = 0;
   const cfg = await startMockNode(t, (req, res, body) => {
     if (req.url === "/bg/status") {
-      hits++;
-      if (mode === "drop_after_first" && hits === 1) {
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ bgId: body.bgId, status: "running", runningMs: 500, stdout: "alive\n", stderr: "" }));
-        return;
+      if (body?.bgId === "b-warn") {
+        warnHits++;
+        if (warnHits === 1) {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(JSON.stringify({ bgId: body.bgId, status: "running", runningMs: 500, stdout: "alive\n", stderr: "" }));
+          return;
+        }
       }
       req.socket.destroy();
       return;
@@ -403,6 +406,7 @@ test("MCP node_wait: NEVER fabricates timedOutWaiting when /bg/status never succ
   t.after(async () => {
     mcp.closeAllSessions();
     server.close();
+    server.closeAllConnections?.();
     await once(server, "close").catch(() => {});
   });
   const addr = server.address();
@@ -430,10 +434,9 @@ test("MCP node_wait: NEVER fabricates timedOutWaiting when /bg/status never succ
   assert.doesNotMatch(String(failWait.json.result.content[0].text), /is still RUNNING/);
 
   // Case B: poll #1 succeeds (running), poll #2 at t=1000ms drops -> timedOutWaiting with explicit warning.
-  mode = "drop_after_first";
-  hits = 0;
+  // Keyed on body.bgId === "b-warn" so any late loopback packet from Case A ("b-dead") cannot steal hit #1.
   const warnWait = await rpc({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "node_wait", arguments: { node: "rel-node", bgId: "b-warn", timeoutMs: 1800 } } }, sid);
-  assert.ok(hits >= 2, `expected at least 2 /bg/status polls, got ${hits}`);
+  assert.ok(warnHits >= 2, `expected at least 2 /bg/status polls for b-warn, got ${warnHits}`);
   assert.equal(warnWait.json.result.isError, false);
   const warnText = String(warnWait.json.result.content[0].text);
   assert.match(warnText, /wait timed out after 1800ms/);

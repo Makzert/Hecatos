@@ -221,7 +221,7 @@ export function createNodeWaitTool(): HecatosToolDefinition {
         for (;;) {
           signal?.throwIfAborted();
           const remaining = deadline - Date.now();
-          if (pollCount > 0 && remaining <= 0) break;
+          if (pollCount > 0 && remaining < 20) break;
           const reqTimeoutMs = pollCount === 0
             ? (waitMs === 0 ? BG_WATCHER_REQUEST_TIMEOUT_MS : Math.min(BG_WATCHER_REQUEST_TIMEOUT_MS, Math.max(1000, remaining)))
             : Math.min(BG_WATCHER_REQUEST_TIMEOUT_MS, Math.max(1, remaining));
@@ -239,11 +239,11 @@ export function createNodeWaitTool(): HecatosToolDefinition {
               throw error;
             }
             lastPollError = error;
+            if (!(error instanceof NodeTransportError && error.kind === "request_timeout")) {
+              lastPollWarning = error instanceof Error ? error.message : String(error);
+            }
             if (Date.now() >= deadline) {
               if (lastStatus) {
-                if (!(error instanceof NodeTransportError && error.kind === "request_timeout")) {
-                  lastPollWarning = error instanceof Error ? error.message : String(error);
-                }
                 break;
               }
               throw error;
@@ -253,14 +253,18 @@ export function createNodeWaitTool(): HecatosToolDefinition {
             const sleepLeft = deadline - Date.now();
             if (sleepLeft <= 0) {
               if (lastStatus) {
-                if (!(error instanceof NodeTransportError && error.kind === "request_timeout")) {
-                  lastPollWarning = error instanceof Error ? error.message : String(error);
-                }
                 break;
               }
               throw error;
             }
-            await sleep(Math.min(delay, sleepLeft), signal);
+            if (delay >= sleepLeft) {
+              await sleep(sleepLeft, signal);
+              if (lastStatus) {
+                break;
+              }
+              throw error;
+            }
+            await sleep(delay, signal);
             continue;
           }
 
@@ -359,7 +363,11 @@ export function createNodeWaitTool(): HecatosToolDefinition {
           if (left <= 0) break;
           pollCount++;
           delay = Math.min(NODE_EXEC_POLL_MAX_MS, NODE_EXEC_POLL_BASE_MS * 2 ** Math.min(pollCount, 3));
-          await sleep(Math.min(delay, left), signal);
+          if (delay >= left) {
+            await sleep(left, signal);
+            break;
+          }
+          await sleep(delay, signal);
         }
 
         if (!lastStatus) {
