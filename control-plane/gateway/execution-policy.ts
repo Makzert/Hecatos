@@ -4,6 +4,10 @@ export const NODE_EXEC_WAIT_DEFAULT_MS = 30_000;
 
 export const NODE_EXEC_WAIT_MAX_MS = 120_000;
 
+export const MCP_EXEC_WAIT_DEFAULT_MS = 25_000;
+
+export const MCP_EXEC_WAIT_MAX_MS = 55_000;
+
 export const NODE_EXEC_POLL_BASE_MS = 500;
 
 export const NODE_EXEC_POLL_MAX_MS = 3_000;
@@ -23,11 +27,13 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-export function resolveWaitTimeoutMs(params: any): number {
+export function resolveWaitTimeoutMs(params: any, directGateway = false): number {
+  const defaultMs = directGateway ? MCP_EXEC_WAIT_DEFAULT_MS : NODE_EXEC_WAIT_DEFAULT_MS;
+  const maxMs = directGateway ? MCP_EXEC_WAIT_MAX_MS : NODE_EXEC_WAIT_MAX_MS;
   const raw = params.waitTimeout ?? params.waitTimeoutMs;
   const n = Number(raw);
-  if (!Number.isFinite(n) || n < 0) return NODE_EXEC_WAIT_DEFAULT_MS;
-  return Math.min(Math.floor(n), NODE_EXEC_WAIT_MAX_MS);
+  if (!Number.isFinite(n) || n < 0) return defaultMs;
+  return Math.min(Math.floor(n), maxMs);
 }
 
 export function resolveExecTimeoutMs(params: any): number {

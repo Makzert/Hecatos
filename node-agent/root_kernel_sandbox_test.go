@@ -334,10 +334,10 @@ func TestCleanupIdleSessionsSkipsActiveAndEvictsExpired(t *testing.T) {
 		defaultRuntimeState.sessions.Delete(freshIdle.id)
 	})
 
-	// Simulate an active command holding execMu on expiredBusy.
-	expiredBusy.execMu.Lock()
+	// Simulate an active command holding the session lease on expiredBusy.
+	tok := <-expiredBusy.leaseChan()
 	removed := cleanupIdleSessions(2 * time.Hour)
-	expiredBusy.execMu.Unlock()
+	expiredBusy.leaseChan() <- tok
 
 	if removed < 1 {
 		t.Fatalf("expected at least 1 expired idle session removed, got %d", removed)

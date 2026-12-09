@@ -65,6 +65,7 @@
       "update-observation-v1",
       "text-encoding-v1",
       "bg-io-v1",
+      "exec-session-stdin-v1",
       "mutation-queue-v1",
       "fencing-token-v1",
       "command-journal-v1",

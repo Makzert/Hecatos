@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -230,11 +231,25 @@ func acquireMutationLease(
 	allowDetached bool,
 	forceExclusive bool,
 ) (lane string, lease *mutationLease, queuedMs int64, ok bool) {
-	lane, waitTimeout, errMsg := parseMutationQueueParams(b, allowDetached)
+	parsedLane, waitTimeout, errMsg := parseMutationQueueParams(b, allowDetached)
 	if errMsg != "" {
 		httpErr(w, http.StatusBadRequest, errMsg)
 		return "", nil, 0, false
 	}
+	return acquireMutationLeaseWithTimeout(cfg, w, r, mq, b, kind, forceExclusive, parsedLane, waitTimeout)
+}
+
+func acquireMutationLeaseWithTimeout(
+	cfg *config,
+	w http.ResponseWriter,
+	r *http.Request,
+	mq *mutationQueue,
+	b reqBody,
+	kind string,
+	forceExclusive bool,
+	lane string,
+	waitTimeout time.Duration,
+) (outLane string, lease *mutationLease, queuedMs int64, ok bool) {
 	if mq == nil {
 		if !checkRequestFence(cfg, w, r) {
 			return "", nil, 0, false
@@ -345,6 +360,21 @@ func (s *httpServer) mutatingCommandEndpoint(kind string, fn func(reqBody) (map[
 	}
 }
 
+func writeAdmissionRejection(w http.ResponseWriter, status int, payload map[string]any) {
+	if status == 499 {
+		return
+	}
+	if _, hasCode := payload["errorCode"]; hasCode {
+		writeJSON(w, status, payload)
+		return
+	}
+	msg, _ := payload["error"].(string)
+	if msg == "" {
+		msg = "bad request"
+	}
+	httpErr(w, status, msg)
+}
+
 func (s *httpServer) execCommandEndpoint(kind string, fn func(reqBody, *config, context.Context) (execResult, int)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if !s.authFenced(w, r) {
@@ -354,10 +384,45 @@ func (s *httpServer) execCommandEndpoint(kind string, fn func(reqBody, *config, 
 		if !ok {
 			return
 		}
-		_, lease, queuedMs, ok := acquireMutationLease(s.cfg, w, r, s.mq, b, kind, true, false)
+		lane, waitTimeout, errMsg := parseMutationQueueParams(b, true)
+		if errMsg != "" {
+			httpErr(w, http.StatusBadRequest, errMsg)
+			return
+		}
+		if s.mq != nil {
+			if busy := s.mq.IsDraining(); busy != nil {
+				writeJSON(w, busy.Status, busy.Payload)
+				return
+			}
+		}
+		if errmsg, preStatus := checkPreResolveAllowlist(s.cfg, b); preStatus != 0 {
+			httpErr(w, preStatus, errmsg)
+			return
+		}
+		if kind == "session-exec" || b.SessionId != nil {
+			if prePayload, preStatus := commandJournalPrecheckDuplicate(s.cfg, b, kind); prePayload != nil {
+				writeJSON(w, preStatus, prePayload)
+				return
+			}
+		}
+		sessLease, sessErrPayload, sessStatus := acquireSessionAdmission(r.Context(), s.cfg, b, kind, runtime.GOOS, waitTimeout)
+		if sessStatus != 0 {
+			writeAdmissionRejection(w, sessStatus, sessErrPayload)
+			return
+		}
+		defer sessLease.Release()
+		b.admittedSessionLease = sessLease
+		remWait := waitTimeout
+		var sessionWaitedMs int64
+		if sessLease != nil {
+			sessionWaitedMs = sessLease.waitedMs
+			remWait = max(time.Duration(0), waitTimeout-time.Duration(sessionWaitedMs)*time.Millisecond)
+		}
+		_, lease, mqQueuedMs, ok := acquireMutationLeaseWithTimeout(s.cfg, w, r, s.mq, b, kind, false, lane, remWait)
 		if !ok {
 			return
 		}
+		queuedMs := sessionWaitedMs + mqQueuedMs
 		defer lease.Release()
 		release, ok := s.tryAcquireExec()
 		if !ok {
@@ -603,9 +668,16 @@ func (s *httpServer) handleHTTPBgStart(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if _, _, errMsg := parseMutationQueueParams(b, true); errMsg != "" {
+	lane, waitTimeout, errMsg := parseMutationQueueParams(b, true)
+	if errMsg != "" {
 		httpErr(w, http.StatusBadRequest, errMsg)
 		return
+	}
+	if s.mq != nil {
+		if busy := s.mq.IsDraining(); busy != nil {
+			writeJSON(w, busy.Status, busy.Payload)
+			return
+		}
 	}
 	if err := retryPendingBgJournals(); err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, map[string]any{
@@ -614,10 +686,39 @@ func (s *httpServer) handleHTTPBgStart(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	lane, lease, queuedMs, ok := acquireMutationLease(s.cfg, w, r, s.mq, b, "bg-start", true, false)
+	if errmsg, preStatus := checkPreResolveAllowlist(s.cfg, b); preStatus != 0 {
+		httpErr(w, preStatus, errmsg)
+		return
+	}
+	if b.SessionId != nil {
+		if prePayload, preStatus := commandJournalPrecheckDuplicate(s.cfg, b, "bg-start"); prePayload != nil {
+			writeJSON(w, preStatus, prePayload)
+			return
+		}
+	}
+	sessLease, sessErrPayload, sessStatus := acquireSessionAdmission(r.Context(), s.cfg, b, "bg-start", runtime.GOOS, waitTimeout)
+	if sessStatus != 0 {
+		writeAdmissionRejection(w, sessStatus, sessErrPayload)
+		return
+	}
+	handedOffSession := false
+	defer func() {
+		if !handedOffSession {
+			sessLease.Release()
+		}
+	}()
+	b.admittedSessionLease = sessLease
+	remWait := waitTimeout
+	var sessionWaitedMs int64
+	if sessLease != nil {
+		sessionWaitedMs = sessLease.waitedMs
+		remWait = max(time.Duration(0), waitTimeout-time.Duration(sessionWaitedMs)*time.Millisecond)
+	}
+	lane, lease, mqQueuedMs, ok := acquireMutationLeaseWithTimeout(s.cfg, w, r, s.mq, b, "bg-start", false, lane, remWait)
 	if !ok {
 		return
 	}
+	queuedMs := sessionWaitedMs + mqQueuedMs
 	handedOff := false
 	defer func() {
 		if !handedOff {
@@ -636,6 +737,7 @@ func (s *httpServer) handleHTTPBgStart(w http.ResponseWriter, r *http.Request) {
 	}
 	res, status, transferred := handleBgStartWithLease(b, s.cfg, h, handoffLease)
 	handedOff = transferred
+	handedOffSession = status == http.StatusOK
 	// The journal row is opened here in a single transaction (beginRunning) but NOT finished
 	// here: at start-return the command has merely launched, and finishing
 	// as "succeeded" would lie about a job that is later canceled or times

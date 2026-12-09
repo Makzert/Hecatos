@@ -18,12 +18,12 @@ export function rememberNodeResult(node: string, value: any): void {
 
 export function resultMetadata(value: any, node?: string): Record<string, unknown> {
   const result: Record<string, unknown> = {};
-  for (const key of ["commandId", "sessionId", "uploadId", "downloadId", "workerSessionId", "workerTurnId", "bgId", "status", "stopReason", "exitCode", "timedOut", "resultMode", "resultBytes", "resultState", "captureComplete", "sha256", "errorCode", "retryable", "waitedMs", "queueDepth", "queuedMs"]) {
+  for (const key of ["commandId", "sessionId", "uploadId", "downloadId", "workerSessionId", "workerTurnId", "bgId", "status", "stopReason", "exitCode", "timedOut", "resultMode", "resultBytes", "resultState", "captureComplete", "sha256", "errorCode", "retryable", "waitedMs", "queueDepth", "queuedMs", "holderBgId", "holderJobId"]) {
     if (["string", "number", "boolean"].includes(typeof value?.[key]) || value?.[key] === null) result[key] = value[key];
   }
   if (value?.holder && typeof value.holder === "object" && !Array.isArray(value.holder)) {
     const holder: Record<string, unknown> = {};
-    for (const key of ["kind", "bgId", "commandId", "preview", "startedAt", "elapsedMs"] as const) {
+    for (const key of ["kind", "bgId", "jobId", "sessionId", "commandId", "preview", "startedAt", "elapsedMs"] as const) {
       const v = value.holder[key];
       if (typeof v === "string") holder[key] = v.length <= 256 ? v : v.slice(0, 256);
       else if (typeof v === "number" || typeof v === "boolean") holder[key] = v;

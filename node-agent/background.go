@@ -1,11 +1,14 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -27,18 +30,25 @@ type bgJournalConflict struct {
 }
 
 type bgJob struct {
-	id               string
-	commandId        string
-	commandSessionId string
-	osPid            int
-	mode             string // "shell" | "argv"
-	command          string
-	cwd              string
-	runtimeTaskID    string
-	retention        string
-	ownerId          string
-	stopReason       string
-	input            *bgInput
+	id                string
+	commandId         string
+	commandSessionId  string
+	osPid             int
+	mode              string // "shell" | "argv"
+	command           string
+	cwd               string
+	runtimeTaskID     string
+	retention         string
+	ownerId           string
+	stopReason        string
+	sourceEncoding    string
+	input             *bgInput
+	stdinCloser       *onceCloser
+	sessionLease      *sessionLease
+	sessionCfg        *config
+	metaPath          string
+	persistSessionCwd bool
+	cleanup           func()
 	// status vocabulary: running | done | canceled | timed_out. A canceled or
 	// timed-out job keeps that terminal status (set by killBgTree) rather than
 	// collapsing to "done"; the wait goroutine only records exit info on top of
@@ -154,6 +164,13 @@ func killBgTreeLocked(job *bgJob, status string) *processTree {
 			in.close()
 		}(job.input)
 	}
+	if job.stdinCloser != nil {
+		bgWaitGroup.Add(1)
+		go func(c *onceCloser) {
+			defer bgWaitGroup.Done()
+			_ = c.Close()
+		}(job.stdinCloser)
+	}
 	tree := job.tree
 	return tree
 }
@@ -188,19 +205,36 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 	if err := retryPendingBgJournals(); err != nil {
 		return map[string]any{"error": err.Error(), "errorCode": "bg_journal_unavailable"}, http.StatusServiceUnavailable, false
 	}
+	if b.SessionId != nil {
+		if errmsg, status := checkSessionAllowlistPolicyForOS(cfg, runtime.GOOS); status != 0 {
+			return map[string]any{"error": errmsg}, status, false
+		}
+	}
 	if errmsg, status := checkPreResolveAllowlist(cfg, b); status != 0 {
 		return map[string]any{"error": errmsg}, status, false
 	}
+	var sessLease *sessionLease
+	ownsFallbackSessionLease := false
+	if b.SessionId != nil {
+		sessLease = b.admittedSessionLease
+		if sessLease == nil {
+			acquired, errPayload, status := acquireSessionAdmission(context.Background(), cfg, b, "bg-start", runtime.GOOS, resolveFallbackSessionWait(b))
+			if status != 0 {
+				return errPayload, status, false
+			}
+			sessLease = acquired
+			ownsFallbackSessionLease = true
+		}
+	}
+	handedSessionToWait := false
+	defer func() {
+		if ownsFallbackSessionLease && !handedSessionToWait {
+			sessLease.Release()
+		}
+	}()
+
 	spec, errmsg, status := resolveCommand(b)
 	if status != 0 {
-		return map[string]any{"error": errmsg}, status, false
-	}
-	cwd, errmsg, status := validateCwdWithConfig(cfg, spec.cwd)
-	if status != 0 {
-		return map[string]any{"error": errmsg}, status, false
-	}
-	spec.cwd = cwd
-	if errmsg, status := checkCommandAllowlist(cfg, b, spec); status != 0 {
 		return map[string]any{"error": errmsg}, status, false
 	}
 	source := spec.sourceEncoding
@@ -210,6 +244,38 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 	if b.SourceEncoding != nil {
 		source = *b.SourceEncoding
 	}
+	stdinBytes, hasStdin, stdinErrPayload, stdinStatus := prepareOneShotStdin(b, source)
+	if stdinStatus != 0 {
+		return stdinErrPayload, stdinStatus, false
+	}
+	var cwd string
+	if sessLease != nil {
+		if errmsg, status := prepareSessionCommand(cfg, sessLease.s, b, &spec, runtime.GOOS); status != 0 {
+			spec.runCleanup()
+			errOut := map[string]any{"error": errmsg}
+			if status == http.StatusConflict && errmsg == "session is closed" {
+				errOut["errorCode"] = "session_closed"
+			}
+			return errOut, status, false
+		}
+		cwd = spec.cwd
+	} else {
+		validatedCwd, errmsg, status := validateCwdWithConfig(cfg, spec.cwd)
+		if status != 0 {
+			return map[string]any{"error": errmsg}, status, false
+		}
+		cwd = validatedCwd
+		spec.cwd = cwd
+		if errmsg, status := checkCommandAllowlist(cfg, b, spec); status != 0 {
+			return map[string]any{"error": errmsg}, status, false
+		}
+	}
+	handedCleanupToWait := false
+	defer func() {
+		if !handedCleanupToWait {
+			spec.runCleanup()
+		}
+	}()
 	outRing, err := newBgTextRing(1<<20, source)
 	if err != nil {
 		return map[string]any{"errorCode": "invalid_source_encoding", "error": err.Error()}, http.StatusBadRequest, false
@@ -259,34 +325,67 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 
 	id := randHex(16)
 	commandId, commandSessionId := commandIdentity(b)
+	if !tryReserveJob(id, commandId) {
+		return map[string]any{"error": "jobId is already in flight"}, http.StatusConflict, false
+	}
+	reservedJob := true
+	defer func() {
+		if reservedJob {
+			releaseJobReservation(id)
+		}
+	}()
+	if sessLease != nil && !bindSessionActiveJob(sessLease, id, true) {
+		return map[string]any{"error": "session is closed", "errorCode": "session_closed"}, http.StatusConflict, false
+	}
+	visibleCmd := spec.visibleCommand()
 	job := &bgJob{
-		id:               id,
-		commandId:        commandId,
-		commandSessionId: commandSessionId,
-		mode:             spec.mode,
-		command:          spec.program,
-		cwd:              cwd,
-		runtimeTaskID:    b.runtimeTaskID,
-		retention:        retention,
-		ownerId:          owner,
-		status:           "running",
-		stdout:           outRing,
-		stderr:           errRing,
-		started:          time.Now(),
+		id:                id,
+		commandId:         commandId,
+		commandSessionId:  commandSessionId,
+		mode:              spec.mode,
+		command:           visibleCmd,
+		cwd:               cwd,
+		runtimeTaskID:     b.runtimeTaskID,
+		retention:         retention,
+		ownerId:           owner,
+		sourceEncoding:    source,
+		sessionLease:      sessLease,
+		sessionCfg:        cfg,
+		metaPath:          spec.metaPath,
+		persistSessionCwd: spec.persistSessionCwd,
+		cleanup:           spec.cleanup,
+		status:            "running",
+		stdout:            outRing,
+		stderr:            errRing,
+		started:           time.Now(),
 	}
 	cmd := buildCmd(spec)
 	defer abandonManagedCommandPreparation(cmd)
+	var oneShotStdinWriter io.WriteCloser
 	if b.Stdin != nil && *b.Stdin {
 		writer, pipeErr := bgStdinPipe(cmd)
 		if pipeErr != nil {
 			return map[string]any{"error": "stdin pipe: " + pipeErr.Error()}, 500, false
 		}
-		job.input = newBgInput(writer, source)
+		job.input = newBgInputWithInitial(writer, source, stdinBytes)
+	} else if hasStdin {
+		writer, pipeErr := bgStdinPipe(cmd)
+		if pipeErr != nil {
+			return map[string]any{"error": "stdin pipe: " + pipeErr.Error()}, 500, false
+		}
+		oneShotStdinWriter = writer
+		job.stdinCloser = newOnceCloser(writer)
 	}
-	capture := cfg.journal.capture("command", commandId, "background")
+	var capture *resultCapture
+	if cfg != nil && cfg.journal != nil {
+		capture = cfg.journal.capture("command", commandId, "background")
+	}
 	if capture != nil && capture.err != nil {
 		if job.input != nil {
 			job.input.close()
+		}
+		if job.stdinCloser != nil {
+			_ = job.stdinCloser.Close()
 		}
 		return map[string]any{"error": "result collection unavailable: " + capture.err.Error(), "errorCode": "result_store_unavailable"}, http.StatusServiceUnavailable, false
 	}
@@ -299,6 +398,9 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 		errBuf.Close()
 		if job.input != nil {
 			job.input.close()
+		}
+		if job.stdinCloser != nil {
+			_ = job.stdinCloser.Close()
 		}
 		return map[string]any{"error": "failed to start: " + err.Error()}, http.StatusInternalServerError, false
 	}
@@ -316,6 +418,9 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 		if job.input != nil {
 			job.input.close()
 		}
+		if job.stdinCloser != nil {
+			_ = job.stdinCloser.Close()
+		}
 		return map[string]any{"error": "process tree binding failed: " + treeErr.Error()}, http.StatusInternalServerError, false
 	}
 	job.tree = tree
@@ -330,6 +435,20 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 			defer bgWaitGroup.Done()
 			in.run()
 		}(job.input)
+	} else if job.stdinCloser != nil {
+		bgWaitGroup.Add(1)
+		go func(w io.Writer, closer *onceCloser, data []byte) {
+			defer bgWaitGroup.Done()
+			defer closer.Close()
+			written := 0
+			for written < len(data) {
+				n, wErr := w.Write(data[written:])
+				if wErr != nil || n <= 0 {
+					return
+				}
+				written += n
+			}
+		}(oneShotStdinWriter, job.stdinCloser, stdinBytes)
 	}
 	// The journal row was opened by the HTTP wrapper (commandJournalBegin /
 	// beginRunning) before calling handleBgStart, and the wrapper passes its
@@ -337,7 +456,9 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 	// process-exit path — can finish it with the correct terminal status. The
 	// wrapper does NOT finish the row on a 200; only on a start-time failure.
 	// See the /bg/start handler for the rationale.
-	job.cj = cfg.journal
+	if cfg != nil {
+		job.cj = cfg.journal
+	}
 	job.cjh = bgJournalHandle
 	job.mutationLease = lease
 	timeout := resolveTimeout(b.Timeout)
@@ -361,11 +482,11 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 	committed = true
 	bgMu.Unlock()
 	// Register in the unified job table so /job/cancel and /job/status can
-	// address this background command too. The bg job owns its own tree; the
-	// registry keeps a pointer to the bgJob so status can return the
-	// stdout/stderr tail. No ctx cancel for background (it has no foreground
-	// handler to signal); cancel goes through tree.kill() + killBgTree().
+	// address this background command too.
 	registerJob(id, commandId, tree, nil, job)
+	reservedJob = false
+	handedCleanupToWait = true
+	handedSessionToWait = true
 
 	bgWaitGroup.Add(1)
 	go waitBgJob(cmd, job, tree, lease, outBuf, errBuf)
@@ -376,7 +497,7 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 		"jobId":     id,
 		"status":    "running",
 		"mode":      spec.mode,
-		"command":   spec.program,
+		"command":   visibleCmd,
 		"cwd":       cwd,
 		"startedAt": job.started,
 		"stdin":     job.input != nil,
@@ -393,8 +514,48 @@ func handleBgStartWithLease(b reqBody, cfg *config, bgJournalHandle *journalHand
 func waitBgJob(cmd *exec.Cmd, job *bgJob, tree *processTree, lease *mutationLease, outBuf, errBuf *bufferedCaptureWriter) {
 	defer bgWaitGroup.Done()
 	defer lease.Release()
+	if job.sessionLease != nil {
+		defer job.sessionLease.Release()
+	}
 	id := job.id
 	waitErr := waitManagedCommand(cmd)
+	if job.stdinCloser != nil {
+		_ = job.stdinCloser.Close()
+	}
+	var newCwd string
+	var metaRC int
+	var hasMeta, hasRC bool
+	if job.metaPath != "" {
+		newCwd, metaRC, hasMeta, hasRC = readSidebandMetaFile(job.metaPath)
+	}
+	if job.cleanup != nil {
+		job.cleanup()
+	}
+	var resolvedPostCwd string
+	var cwdEscapeErr string
+	if job.sessionLease != nil && hasMeta && newCwd != "" && len(newCwd) <= 4096 {
+		bgMu.Lock()
+		stillRunning := job.status == "running"
+		bgMu.Unlock()
+		if stillRunning {
+			if hasSandboxRoots(job.sessionCfg) {
+				rcwd, errmsg, st := resolveSafePath(job.sessionCfg, newCwd, true)
+				if st != 0 {
+					cwdEscapeErr = "session cwd escaped allowed roots: " + errmsg
+					diag := "node-agent: " + cwdEscapeErr + "\n"
+					encDiag, encErr := encodeTextInput(diag, job.sourceEncoding)
+					if encErr != nil {
+						encDiag = []byte(diag)
+					}
+					_, _ = (bgOutputWriter{live: job.stderr, raw: errBuf}).Write(encDiag)
+				} else {
+					resolvedPostCwd = rcwd
+				}
+			} else {
+				resolvedPostCwd = newCwd
+			}
+		}
+	}
 	outBuf.Close()
 	errBuf.Close()
 	if job.input != nil {
@@ -413,14 +574,6 @@ func waitBgJob(cmd *exec.Cmd, job *bgJob, tree *processTree, lease *mutationLeas
 	}
 	tree.close()
 	job.ended = time.Now()
-	// Determine terminal status. The bg command vocabulary is:
-	//   done       — exited on its own (success or non-zero)
-	//   canceled   — reaped by an explicit cancel (/bg/kill, /job/cancel)
-	//   timed_out  — reaped by the auto-timeout
-	// A job already marked canceled/timed_out by killBgTree keeps that
-	// terminal status; we only record exit info on top of it. This is what
-	// stops a canceled or timed-out background job from being reported as
-	// "done" (the old code collapsed every killed branch onto "done").
 	var exitCode *int
 	var canceled interface{ Canceled() bool }
 	if job.status == "running" && errors.As(waitErr, &canceled) && canceled.Canceled() {
@@ -430,16 +583,13 @@ func waitBgJob(cmd *exec.Cmd, job *bgJob, tree *processTree, lease *mutationLeas
 	if errors.As(waitErr, &stopped) {
 		job.stopReason = stopped.StopReason()
 	}
+	wasNaturalExit := job.status == "running"
 	switch {
 	case waitErr == nil && job.status == "running":
 		job.status = "done"
 		c := 0
 		exitCode = &c
 	case errors.Is(waitErr, exec.ErrWaitDelay) && job.status == "running":
-		// A detached grandchild held stdout/stderr open past cmd.WaitDelay,
-		// so Wait returned ErrWaitDelay even though the direct child had
-		// already exited. Recover the child's actual exit status when
-		// available so a clean exit 0 is recorded as succeeded.
 		if cmd.ProcessState != nil && cmd.ProcessState.Exited() {
 			c := cmd.ProcessState.ExitCode()
 			exitCode = &c
@@ -449,8 +599,6 @@ func waitBgJob(cmd *exec.Cmd, job *bgJob, tree *processTree, lease *mutationLeas
 		}
 		job.status = "done"
 	case job.status == "running":
-		// Exited with an error on its own, not killed: keep "done" for a
-		// natural (possibly non-zero) exit and capture the exit code.
 		var ee interface{ ExitCode() int }
 		if errors.As(waitErr, &ee) {
 			c := ee.ExitCode()
@@ -458,28 +606,41 @@ func waitBgJob(cmd *exec.Cmd, job *bgJob, tree *processTree, lease *mutationLeas
 		}
 		job.status = "done"
 	default:
-		// canceled or timed_out: preserve the terminal status set by
-		// killBgTree. The kill is SIGKILL/TerminateJobObject, so there is
-		// no meaningful child exit code — leave it nil.
 		exitCode = nil
 	}
+	if wasNaturalExit && job.status == "done" {
+		if hasRC {
+			c := metaRC
+			exitCode = &c
+		}
+		if cwdEscapeErr != "" {
+			if exitCode == nil || *exitCode == 0 {
+				c := 1
+				exitCode = &c
+			}
+			job.stopReason = "cwd_escaped_root"
+		}
+	}
 	job.exitCode = exitCode
-	// Snapshot everything the journal finish needs under the same lock that
-	// resolved the terminal status, so the row's status cannot drift from
-	// the bgJob's status between unlock and the finish call.
 	finalStatus := job.status
 	stopReason := job.stopReason
 	cj, jh := job.cj, job.cjh
 	bgMu.Unlock()
+	if job.sessionLease != nil {
+		if wasNaturalExit && finalStatus == "done" && cwdEscapeErr == "" && resolvedPostCwd != "" {
+			s := job.sessionLease.s
+			s.mu.Lock()
+			if !s.closed {
+				if job.persistSessionCwd {
+					s.cwd = resolvedPostCwd
+				}
+				s.lastUsed = time.Now()
+			}
+			s.mu.Unlock()
+		}
+		job.sessionLease.Release()
+	}
 	finishJob(id)
-	// The HTTP handler only opened the journal row in a single transaction
-	// (commandJournalBegin / beginRunning); it did NOT finish it at start-return,
-	// because at that point the command had merely launched. This is the true
-	// process-exit path, so it owns the terminal journal finish with the correct
-	// status (succeeded/failed/canceled/timed_out), exit code, and timed_out flag.
-	// /job/cancel and /bg/kill are operational signals that do not open
-	// their own journal row — the cancel is recorded here via the terminal
-	// status they left on the bgJob.
 	completeBgJournal(job, func() error {
 		if cj == nil || jh == nil {
 			return nil
@@ -490,7 +651,11 @@ func waitBgJob(cmd *exec.Cmd, job *bgJob, tree *processTree, lease *mutationLeas
 		if stopReason != "" {
 			payload["stopReason"] = stopReason
 		}
-		if err := cj.finish(jh, jStatus, payload, exitCode, finalStatus == "timed_out", bgExitError(finalStatus, waitErr)); err != nil {
+		exitErrText := bgExitError(finalStatus, waitErr)
+		if wasNaturalExit && cwdEscapeErr != "" {
+			exitErrText = cwdEscapeErr
+		}
+		if err := cj.finish(jh, jStatus, payload, exitCode, finalStatus == "timed_out", exitErrText); err != nil {
 			var conflict *journalTerminalConflict
 			if !errors.As(err, &conflict) {
 				return err

@@ -10,7 +10,7 @@ import { getNode } from "./nodes-config.ts";
 import { MODEL_RESULT_BYTES, modelResultBytes, resultMetadata } from "./result-envelope.ts";
 import { toolResult } from "./tool-result.ts";
 import { withNodeVerification } from "./node-verification.ts";
-import { rememberBgInputRecovery } from "./bg-resources.ts";
+import { forgetBgInputState, rememberBgInputRecovery } from "./bg-resources.ts";
 
 export const recoveryParameter = Type.Object({
   recovery: Type.Object({ operationRef: Type.String({ minLength: 1 }), action: Type.Union([Type.Literal("retry"), Type.Literal("adopt"), Type.Literal("cancel")]) }, { additionalProperties: false }),
@@ -287,6 +287,7 @@ export async function executeRecovery(toolName: string, params: any, executeNotD
     if (action === "cancel") {
       await confirmRecoveryDecision(operationRef, action);
       const result = await callNodeSerialized(cfg, "/job/cancel", JSON.stringify({ jobId: operation.body.bgId }), 5_000, { confirmedRecovery: true, operationRef });
+      forgetBgInputState(cfg, String(operation.body.bgId));
       return toolResult(JSON.stringify(result), { node: cfg.name, operationRef, bgId: operation.body.bgId, ...result });
     }
     const seq = Number(operation.body.inputSeq), input = command?.input;

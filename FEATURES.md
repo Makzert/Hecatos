@@ -16,9 +16,9 @@
 | 工具 | 当前能力 | 使用边界 |
 |---|---|---|
 | `subagent` | 派生 1～4 个上下文隔离的子代理会话（`readonly` 只读调研/独立审查，或显式节点白名单互斥的 `act` 有界同步执行），支持模型与思考等级覆盖 | 禁止递归调用与新建常驻后台资源（`node_bg start`、`node_session start`）；`node_exec` 在子代理内采用同步自清理执行 |
-| `node_exec` | 远程命令（shell 或 `exec-argv-v1` 直通 `{ program, args }`）；默认同步等待 30 秒（MCP 默认 25 秒、上限 55 秒），随后自动转后台 watcher；24 KiB 终态内联 + 4 KiB 不可变头部预览 + `\r` 进度条折叠 + `resultRef` 分页；支持节点侧 FIFO 变更排队（`queueWaitMs`/`queuedMs`）与只读探针并发绕过（`concurrent: true`）；Windows `open` 节点自动 `pwsh-v1` 优先，其次加固 PowerShell 5.1 | 不是等待超时就重跑；带 `sessionId` 时保持同步且不支持自动转后台（MCP 下 `sessionId` 受 55 秒总预算约束：`timeout + queueWaitMs <= 55s`，省略超时默认 `50s`） |
-| `node_bg` | `start` / `read` / `write` / `status` / `kill` / `cancel` / `list`，支持结构化 `program + args`（校验 `exec-argv-v1`）、游标分页读输出、有序标准输入写入与进程树取消；`start` 复用 Windows `pwsh-v1` / PowerShell 5.1 策略并默认走非独占后台车道 | `cancel` 仅抑制尚未投递的最终回执；不能撤回已投递结果；最多 64 个并行后台任务 + 64 MiB 全局尾部内存预算 |
-| `node_session` | `start` / `state` / `close` / `list`，在 Unix 与 Windows（单层包裹 UTF-8 PowerShell，含反引号安全边界）上保存 cwd 和创建时 env；`start`/`close` 支持 `queueWaitMs`/`queuedMs` | 每条命令仍在新 shell 内执行；不保存交互式 PTY 状态，不跨节点重启持久化 |
+| `node_exec` | 远程命令（shell 或 `exec-argv-v1` 直通 `{ program, args }`）；支持一次性 `stdin`（上限 256 KiB，默认自动发送 EOF，配合 `keepStdin: true` 保持管道开启）与 `sessionId` 一等公民支持（`exec-session-stdin-v1`：继承持久 `cwd`/`env`、支持单次 `cwd`/`env` 覆盖、`program + args`、`stdin`、`1–600s` 超时与 `waitTimeout` 自动转后台）；默认同步等待 30 秒（MCP 默认 25 秒、上限 55 秒），随后自动转后台 watcher；24 KiB 终态内联 + 4 KiB 不可变头部预览 + `\r` 进度条折叠 + `resultRef` 分页；支持节点侧独占变更锁（`exclusive: true`）与紧急旁路（`concurrent: true`）；Windows `open` 节点自动 `pwsh-v1` 优先，其次加固 PowerShell 5.1 | 不是等待超时就重跑；对尚未升级 `exec-session-stdin-v1` 的旧节点，纯 `sessionId + command` 自动回退 `/session/exec`（MCP 下回退路径受 55 秒预算约束） |
+| `node_bg` | `status` / `read` / `write` / `kill` / `list`（运行时兼容 `start` / `cancel`），支持游标分页读输出、有序标准输入写入（支持 `eof: true` 关闭标准输入，允许省略 `input`）与进程树取消 | `cancel` 在 BrainSession 中抑制尚未投递的最终回执（MCP 下等价于 `kill`）；最多 64 个并行后台任务 + 64 MiB 全局尾部内存预算 |
+| `node_session` | `start` / `state` / `close` / `list`，在 Unix 与 Windows（POSIX / PowerShell / `cmd` 旁路元数据临时文件，零 `stdout` 污染）上保存持久 `cwd` 和创建时 `env`；同 `sessionId` 并发调用按有界会话租约串行（忙时返回 `409 session_busy`） | 每条命令仍在新进程内执行；显式传入的单次 `cwd`/`env` 覆盖不会改写会话持久状态；不保存交互式 PTY 状态，不跨节点重启持久化 |
 | `session_wait` | 等待本会话任意后台工具结果、已接受的用户 steer 或超时；等待期间不发起主 Agent 模型请求 | 必须单独占用工具批次；`timeoutMs` 为 `1–86400000` 毫秒；超时或停止等待不取消远端作业 |
 | `node_read` | 按字节范围读文件、可选整文件 SHA-256、大结果分页（`resultRef`）；合适的图片请求返回视觉附件 | 普通读有单次字节上限；图片路径走图片加载流程 |
 | `node_write` | UTF-8/base64 写入、自动创建父目录、原子替换、可选 `expectedSha256` 冲突检查、源编码转换与 `queueWaitMs`/`queuedMs` | 不是目录级事务；权限/元数据行为依赖目标平台 |
@@ -49,7 +49,7 @@
 | `GET /models` | 当前可用模型与支持思考等级目录 |
 | `GET /nodes` | 已配置节点清单（永不返回 token），支持 `?probe=1` 并发健康探测 |
 | `GET /onboard/status` / `POST /onboard/{start,stop,invite,revoke}` | 节点邀请码引导管理（受管模式经 Raft 复制，上限 64 条活跃邀请码） |
-| `POST /mcp` / `GET /mcp/status` / `POST /mcp/toggle` / `GET /mcp/unresolved` / `POST /mcp/reconcile` | Streamable HTTP MCP 网关、热开关与状态查询、以及集群未决 MCP 操作查询/人工对账（严格 55s 等待契约、`node_wait` 工具、批量上限 32、128 活跃会话与工具并发上限返回 `429`；受管 `BrainHostServer` 变更类调用经 `runtime:mcp-exec:<node>` / `runtime:mcp-ctrl:<node>` 接入 Raft 命令槽围栏并解耦 `node_exec` 启动与轮询） |
+| `POST /mcp` / `GET /mcp/status` / `POST /mcp/toggle` / `GET /mcp/unresolved` / `POST /mcp/reconcile` | Streamable HTTP MCP 网关、热开关与状态查询、以及集群未决 MCP 操作查询/人工对账（严格 55s 等待契约、`node_wait` 工具支持 `timeoutMs: 0..55000` 非阻塞检查/增量 `cursor` 分页/`tailPath` 日志尾部合并读取、批量上限 32、128 活跃会话与工具并发上限返回 `429`；受管 `BrainHostServer` 变更类调用经 `runtime:mcp-exec:<node>` / `runtime:mcp-ctrl:<node>` 接入 Raft 命令槽围栏并解耦 `node_exec` 启动与轮询） |
 
 ## 3. 节点 HTTP 能力（`node-agent`）
 

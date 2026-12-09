@@ -137,20 +137,20 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 | 端点 | 请求体 | 返回 |
 |---|---|---|
 | `GET/POST /health` | — | `{ ok, version, instanceId, binarySha256, journalEpoch, capabilities, hostname, os, arch, exe, uptime, mode, allowlistCount, addresses, mutationLane, runningBgCount, runningBgJobs }` |
-| `POST /exec` | `{ command? \| (program?, args?, env?), cwd?, timeout?, jobId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ stdout, stderr, exitCode, timedOut, truncated, reason?, jobId?, queuedMs?, error?, resultRef?, commandId?, commandSessionId? }` |
+| `POST /exec` | `{ command? \| (program?, args?), env?, stdinData?, sessionId?, cwd?, timeout?, jobId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ stdout, stderr, exitCode, timedOut, truncated, reason?, jobId?, queuedMs?, error?, resultRef?, commandId?, commandSessionId? }` |
 | `POST /read` | `{ path, offset?, limit?, hash?, sourceEncoding?, text? }` | `{ path, offset, bytes, truncated, encoding, content, sha256? }` |
 | `POST /write` | `{ path, content, encoding?, sourceEncoding?, expectedSha256?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ path, bytes, sha256, queuedMs? }`（冲突返回 409） |
 | `POST /edit` | `{ path, edits: [{ oldText, newText }], sourceEncoding?, expectedSha256?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ path, applied, sha256, queuedMs? }`（oldText 须唯一、edits 不重叠、二进制拒改） |
 | `POST /list` | `{ path }` | `{ path, entries: [{ name, type, size }] }` |
 | `POST /session/create` | `{ cwd?, env?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ sessionId, cwd, env, queuedMs? }` |
-| `POST /session/exec` | `{ sessionId, command, timeout?, jobId?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | 同 `/exec`（cwd 自动持久；固定 shell 模式） |
+| `POST /session/exec` | `{ sessionId, command? \| (program?, args?), env?, stdinData?, cwd?, timeout?, jobId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | 同 `/exec`（无显式 `cwd` 覆盖时自动持久更新会话 `cwd`） |
 | `POST /session/state` | `{ sessionId }` | `{ sessionId, cwd, env, createdAt, lastUsed }` |
 | `POST /session/close` | `{ sessionId, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ closed, sessionId, queuedMs? }` |
 | `POST /session/list` | `{}` | `{ sessions: [...] }` |
-| `POST /bg/start` | `{ command? \| (program?, args?, env?), cwd?, timeout?, stdin?, retention?, ownerId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ bgId, jobId, osPid, status, mode, command, cwd, stdin, retention, queuedMs? }` |
+| `POST /bg/start` | `{ command? \| (program?, args?), env?, stdinData?, stdin?, sessionId?, cwd?, timeout?, retention?, ownerId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ bgId, jobId, osPid, status, mode, command, cwd, stdin, retention, queuedMs? }` |
 | `POST /bg/status` | `{ bgId }` | `{ status, exitCode?, runningMs, stdout, stderr, stdoutHead?, stderrHead?, stdoutTextBytes?, stderrTextBytes?, tailTruncated, outputTruncated, stdin, input, finalizing, resultRef?, resultBytes? }`（终态支持 24 KiB 内联 + 4 KiB 不可变头部预览，避免丢失顶部关键信息） |
 | `POST /bg/read` | `{ bgId, cursor?, limit? }` | 按游标分页读取实时输出与 stdin 状态快照（32 KiB 响应预算） |
-| `POST /bg/write` | `{ bgId, input, inputSeq }` | 向启用 `stdin: true` 的后台任务有序写入文本（最多 16 KiB，按 `inputSeq` 幂等防重） |
+| `POST /bg/write` | `{ bgId, input?, eof?, inputSeq }` | 向启用 `stdin: true` 的后台任务有序写入文本（最多 16 KiB）及可选关闭标准输入（`eof: true`，允许省略 `input`），按 `inputSeq` 幂等防重 |
 | `POST /bg/kill` | `{ bgId, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ killed, status }`（整树 SIGKILL） |
 | `POST /bg/list` | `{}` | `{ jobs: [...] }` |
 | `POST /job/cancel` | `{ jobId? \| commandId? }` | `{ jobId, commandId, status, reason, canceled: true, finished, osPid, exitCode? }`（幂等整树取消） |

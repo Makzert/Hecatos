@@ -956,7 +956,8 @@ test("A-grade [Track 1 P2-4 & Track 2 P2-1/P2-6 & P1-11]: MCP sessionId normaliz
   assert.equal("allowDuplicate" in execTool.inputSchema.properties, false, "node_exec over MCP must omit allowDuplicate");
   assert.equal("allowDuplicate" in bgTool.inputSchema.properties, false, "node_bg over MCP must omit allowDuplicate");
   assert.equal(execTool.inputSchema.properties.sessionId.minLength, 1, "node_exec sessionId schema must require minLength: 1");
-  assert.match(bgTool.description, /cancel is equivalent to kill/i);
+  assert.deepEqual(bgTool.inputSchema.properties.action.enum, ["status", "read", "write", "kill", "list"]);
+  assert.match(bgTool.description, /Launch new jobs with node_exec/i);
 
   const emptySidRes = await postMcp(schemaUrl, {
     jsonrpc: "2.0", id: 2, method: "tools/call",

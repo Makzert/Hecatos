@@ -15,6 +15,7 @@ export const MAX_CONSECUTIVE_EXPRESS = 4;
 export const MAX_PARALLEL_LANES_PER_SESSION = 8;
 export const MAX_IDLE_NODE_LANES = 1024;
 const DEFAULT_SLOT_SETTLEMENT_TIMEOUT_MS = 5_000;
+const heldSessionKeys = new AsyncLocalStorage<ReadonlySet<string>>();
 
 export interface NodeLaneOptions {
   priority?: NodeLanePriority;
@@ -56,7 +57,7 @@ export function createCommandLanes(
     Math.floor(laneOptions?.maxParallelLanesPerSession ?? MAX_PARALLEL_LANES_PER_SESSION),
   );
   const nodeLanes = new Map<string, NodeLane>();
-  const sessionLanes = new Map<string, { tail: Promise<void>; pending: number }>();
+  const sessionLanes = new Map<string, { tail: Promise<void>; pending: number; chainLinks: number }>();
   interface PendingTicket {
     node: string; url: string; sessionId: string; commandId: string; streamId: string; seq: number;
     callInstanceId?: string; activationId?: string; stageId?: string; expectedHead?: number;
@@ -289,15 +290,69 @@ export function createCommandLanes(
 
   function enqueueSession<T>(cfg: NodeConfig, sessionId: string, task: () => Promise<T>, signal?: AbortSignal): Promise<T> {
     signal?.throwIfAborted();
-    const key = JSON.stringify([cfg.name, sessionId]);
+    const key = JSON.stringify([cfg.name, sessionId.trim()]);
+    const held = heldSessionKeys.getStore();
+    if (held?.has(key)) {
+      return task();
+    }
     let lane = sessionLanes.get(key);
-    if (!lane) { lane = { tail: Promise.resolve(), pending: 0 }; sessionLanes.set(key, lane); }
+    if (!lane) {
+      lane = { tail: Promise.resolve(), pending: 0, chainLinks: 0 };
+      sessionLanes.set(key, lane);
+    }
     if (lane.pending >= 64) return Promise.reject(new Error("session queue capacity exhausted"));
     lane.pending++;
-    const invoke = () => { signal?.throwIfAborted(); return task(); };
-    const run = lane.tail.then(invoke, invoke).finally(() => { if (--lane!.pending === 0 && sessionLanes.get(key) === lane) sessionLanes.delete(key); });
-    lane.tail = run.then(() => {}, () => {});
-    return run;
+    lane.chainLinks++;
+
+    return new Promise<T>((resolve, reject) => {
+      let turnStarted = false;
+      let abortedWhileWaiting = false;
+      const onAbort = () => {
+        if (turnStarted || abortedWhileWaiting) return;
+        abortedWhileWaiting = true;
+        lane!.pending = Math.max(0, lane!.pending - 1);
+        reject(signal?.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+      };
+      if (signal) {
+        signal.addEventListener("abort", onAbort, { once: true });
+      }
+
+      const prevTail = lane!.tail;
+      const link = prevTail
+        .then(
+          async () => {
+            if (signal) {
+              signal.removeEventListener("abort", onAbort);
+            }
+            if (abortedWhileWaiting) return;
+            if (signal?.aborted) {
+              abortedWhileWaiting = true;
+              lane!.pending = Math.max(0, lane!.pending - 1);
+              reject(signal.reason ?? new DOMException("The operation was aborted.", "AbortError"));
+              return;
+            }
+            turnStarted = true;
+            try {
+              const nextHeld = new Set(heldSessionKeys.getStore() ?? []);
+              nextHeld.add(key);
+              const val = await heldSessionKeys.run(nextHeld, task);
+              resolve(val);
+            } catch (err) {
+              reject(err);
+            } finally {
+              lane!.pending = Math.max(0, lane!.pending - 1);
+            }
+          },
+          () => {},
+        )
+        .finally(() => {
+          lane!.chainLinks = Math.max(0, lane!.chainLinks - 1);
+          if (lane!.chainLinks === 0 && lane!.pending === 0 && sessionLanes.get(key) === lane) {
+            sessionLanes.delete(key);
+          }
+        });
+      lane!.tail = link.then(() => {}, () => {});
+    });
   }
 
   function branchCommandSeq(ctx: HecatosToolContext | { sessionId?: string; getBranch?: () => readonly any[] }, streamId: string): number | undefined {
@@ -508,6 +563,9 @@ export function createCommandLanes(
         // follower (e.g. transfer-upload after /start), do not wipe lane.nextSeq
         // while subsequent commands are already using higher sequence numbers.
         if (!admitted) lane.nextSeq = undefined;
+        if (!seqConsumed && !admitted && !outcomeUnknown && pending.stageId && pending.callInstanceId && !pending.released) {
+          releaseBarrier = registerSlotReleaseBarrier(pending.callInstanceId, commandSessionId);
+        }
         if (error instanceof NodeHttpError && error.status === 409 && error.body?.streamId) {
           const headSeq = Number(error.body.headSeq);
           // expectedSeq is the NEXT sequence, not a historical lower bound.

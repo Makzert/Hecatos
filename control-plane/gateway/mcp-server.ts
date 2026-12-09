@@ -25,11 +25,11 @@ import {
   readRawBody,
   SERVER_INFO,
   SUPPORTED_PROTOCOL_VERSIONS,
-  toJsonSchema,
+  toMcpAdvertisedSchema,
   validateToolArguments,
 } from "./mcp-protocol.ts";
 import { withNodeRequestSignal } from "./node-client.ts";
-import { getNode } from "./nodes-config.ts";
+import { getNode, nodeNames } from "./nodes-config.ts";
 import { withNodeResultContext } from "./result-envelope.ts";
 import type { GatewayServices } from "./runtime.ts";
 import { toolErrorResult, toolResult } from "./tool-result.ts";
@@ -317,7 +317,7 @@ export function createMcpGatewayHandler(
         },
         serverInfo: SERVER_INFO,
         instructions:
-          "Hecatos multi-machine Node gateway. Call node_status to list and check online nodes. Use node_exec for commands (if backgrounded, wait with node_wait or inspect with node_bg). Use node_read/node_write/node_edit/node_list/node_fs/node_transfer for remote files.",
+          `Hecatos multi-machine Node gateway. Configured nodes: ${nodeNames()}. Use node_exec for commands or argv+stdin scripts (if backgrounded, wait/tail with node_wait or manage with node_bg). Call node_status to check node health. Use node_read/node_write/node_edit/node_list/node_fs/node_transfer for remote files.`,
       });
     }
 
@@ -329,7 +329,7 @@ export function createMcpGatewayHandler(
       const tools = buildMcpToolList(services, controller.allowLocalResources).map((tool) => ({
         name: tool.name,
         description: tool.description,
-        inputSchema: toJsonSchema(tool.parameters),
+        inputSchema: toMcpAdvertisedSchema(tool),
       }));
       return jsonRpcResult(id, { tools });
     }
@@ -390,18 +390,15 @@ export function createMcpGatewayHandler(
             }, !UNBUDGETED_RESULT_TOOL_NAMES.has(tool.name)),
           );
         };
-        const shouldDecoupleExecPoll =
-          Boolean(options.wrapToolCall) &&
-          tool.name === "node_exec" &&
-          !hasNonEmptySessionId(rawArgs.sessionId);
-        let mcpWaitMs = 0;
-        if (shouldDecoupleExecPoll) {
-          const rawWait = rawArgs.waitTimeout ?? rawArgs.waitTimeoutMs;
-          mcpWaitMs =
-            typeof rawWait === "number" && Number.isFinite(rawWait)
-              ? Math.min(Math.max(0, Math.floor(rawWait)), MCP_NODE_EXEC_WAIT_MAX_MS)
-              : MCP_NODE_EXEC_WAIT_DEFAULT_MS;
-        }
+        const hasSessionArg = hasNonEmptySessionId(rawArgs.sessionId);
+        const isNodeExec = tool.name === "node_exec";
+        const shouldDecoupleExecPoll = Boolean(options.wrapToolCall) && isNodeExec;
+        const rawWait = rawArgs.waitTimeout ?? rawArgs.waitTimeoutMs;
+        const mcpWaitMs = isNodeExec
+          ? (typeof rawWait === "number" && Number.isFinite(rawWait)
+            ? Math.min(Math.max(0, Math.floor(rawWait)), MCP_NODE_EXEC_WAIT_MAX_MS)
+            : MCP_NODE_EXEC_WAIT_DEFAULT_MS)
+          : 0;
         const runWrappedWithLockBudget = async (
           lockWaitMs: number,
           wrapArgs: Record<string, unknown>,
@@ -439,30 +436,36 @@ export function createMcpGatewayHandler(
             throw lockErr;
           }
         };
-        let result: HecatosToolResult;
-        try {
+        const executeMcpCall = async (): Promise<HecatosToolResult> => {
+          const elapsedMcpMs = Math.max(0, Date.now() - mcpEnteredAt);
+          const remainingLockCeilingMs = Math.max(
+            Math.min(lockWaitFloorMs, 1_000),
+            MCP_NODE_EXEC_WAIT_MAX_MS - 5_000 - elapsedMcpMs,
+          );
           if (options.wrapToolCall && shouldDecoupleExecPoll && mcpWaitMs > 0) {
-            const baseLaunchArgs: Record<string, unknown> = { ...rawArgs, waitTimeout: 0 };
-            delete baseLaunchArgs.waitTimeoutMs;
-            const lockWaitMs = Math.min(MCP_NODE_EXEC_WAIT_MAX_MS - 5_000, Math.max(lockWaitFloorMs, mcpWaitMs));
-            const launchResult = await runWrappedWithLockBudget(lockWaitMs, baseLaunchArgs, (overrideSessionId) => {
-              // Recompute launch queueWaitMs AFTER acquiring withMcpNodeLock so lock wait
-              // is deducted from mcpWaitMs (P2-1), while keeping a 3s+ HTTP start floor.
+            const rawExecTimeout =
+              typeof rawArgs.timeout === "number" && Number.isFinite(rawArgs.timeout) && rawArgs.timeout > 0
+                ? Math.floor(rawArgs.timeout)
+                : undefined;
+            const rawExecQueueWait =
+              typeof rawArgs.queueWaitMs === "number" && Number.isFinite(rawArgs.queueWaitMs)
+                ? Math.max(0, Math.floor(rawArgs.queueWaitMs))
+                : undefined;
+            const requestedLockBudgetMs = hasSessionArg && rawWait === undefined
+              ? (rawExecTimeout !== undefined
+                ? rawExecTimeout + (rawExecQueueWait ?? 5_000)
+                : MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS)
+              : mcpWaitMs;
+            const lockWaitMs = Math.min(
+              remainingLockCeilingMs,
+              Math.max(lockWaitFloorMs, requestedLockBudgetMs),
+            );
+            const launchResult = await runWrappedWithLockBudget(lockWaitMs, rawArgs, (overrideSessionId) => {
               const remainingMs = Math.max(0, mcpEnteredAt + mcpWaitMs - Date.now());
-              const effectiveLaunchArgs: Record<string, unknown> = { ...baseLaunchArgs };
-              if (remainingMs === 0) {
-                effectiveLaunchArgs.queueWaitMs = 0;
-              } else {
-                const maxLaunchQueueWaitMs = Math.max(0, remainingMs - 1_000);
-                if (typeof rawArgs.queueWaitMs === "number" && Number.isFinite(rawArgs.queueWaitMs)) {
-                  effectiveLaunchArgs.queueWaitMs = Math.min(Math.max(0, Math.floor(rawArgs.queueWaitMs)), maxLaunchQueueWaitMs);
-                } else if (remainingMs < 10_000) {
-                  effectiveLaunchArgs.queueWaitMs = remainingMs < 4_000
-                    ? Math.max(0, remainingMs - 2_000)
-                    : Math.min(5_000, Math.max(1_000, Math.floor(remainingMs * 0.5)));
-                }
-              }
-              return withMcpLaunchBudget(remainingMs, () => runTool(overrideSessionId, effectiveLaunchArgs));
+              return withMcpLaunchBudget(
+                { decoupled: true, mcpEnteredAt, remainingWaitMs: remainingMs },
+                () => runTool(overrideSessionId, rawArgs),
+              );
             });
             const details = (launchResult.details ?? {}) as Record<string, unknown>;
             if (
@@ -483,13 +486,14 @@ export function createMcpGatewayHandler(
               };
               const commandDisplay = typeof details.command === "string" ? details.command : "";
               const queuedMs = typeof details.queuedMs === "number" && details.queuedMs > 0 ? details.queuedMs : undefined;
+              const nodeSessionId = typeof details.nodeSessionId === "string" ? details.nodeSessionId : undefined;
               const startSnapshot = {
                 bgId: details.bgId,
                 osPid: details.osPid,
                 status: details.status ?? "running",
               };
               if (cfg && remainingMs > 0 && !requestAbort.signal.aborted) {
-                result = await withDirectGatewayContext(
+                return await withDirectGatewayContext(
                   { allowLocalResources: controller.allowLocalResources, explicitWaitMode: true, bypassRaftFencing: true },
                   () =>
                     withNodeRequestSignal(requestAbort.signal, () =>
@@ -501,6 +505,7 @@ export function createMcpGatewayHandler(
                           deadline,
                           signal: requestAbort.signal,
                           queuedMs,
+                          nodeSessionId,
                         });
                         if (polled.completed) return polled.result;
                         return formatNodeExecBackgroundedResult(
@@ -511,40 +516,33 @@ export function createMcpGatewayHandler(
                           mcpWaitMs,
                           true,
                           queuedMs,
+                          nodeSessionId,
                         );
                       }, !UNBUDGETED_RESULT_TOOL_NAMES.has(tool.name)),
                     ),
                 );
-              } else {
-                result = cfg
-                  ? formatNodeExecBackgroundedResult(cfg, meta, startSnapshot, commandDisplay, mcpWaitMs, true, queuedMs)
-                  : launchResult;
               }
-            } else {
-              result = launchResult;
+              return cfg
+                ? formatNodeExecBackgroundedResult(cfg, meta, startSnapshot, commandDisplay, mcpWaitMs, true, queuedMs, nodeSessionId)
+                : launchResult;
             }
-          } else if (options.wrapToolCall && shouldDecoupleExecPoll) {
+            return launchResult;
+          }
+          if (options.wrapToolCall && shouldDecoupleExecPoll) {
             const rawQueueWaitMs =
               typeof rawArgs.queueWaitMs === "number" && Number.isFinite(rawArgs.queueWaitMs)
                 ? Math.max(0, Math.floor(rawArgs.queueWaitMs))
                 : undefined;
-            const lockWaitMs = Math.min(MCP_NODE_EXEC_WAIT_MAX_MS - 5_000, Math.max(lockWaitFloorMs, rawQueueWaitMs ?? 5_000));
-            result = await runWrappedWithLockBudget(lockWaitMs, rawArgs, (overrideSessionId) => runTool(overrideSessionId));
-          } else if (options.wrapToolCall && tool.name === "node_exec" && hasNonEmptySessionId(rawArgs.sessionId)) {
-            const isConcurrent = rawArgs.concurrent === true;
-            const hasTimeout = typeof rawArgs.timeout === "number" && Number.isFinite(rawArgs.timeout) && rawArgs.timeout > 0;
-            const effectiveTimeout = hasTimeout
-              ? Math.min(Math.floor(rawArgs.timeout as number), MCP_NODE_EXEC_WAIT_MAX_MS)
-              : (isConcurrent ? MCP_NODE_EXEC_WAIT_MAX_MS : MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS);
-            const rawQueueWait =
-              typeof rawArgs.queueWaitMs === "number" && Number.isFinite(rawArgs.queueWaitMs)
-                ? Math.max(0, Math.floor(rawArgs.queueWaitMs))
-                : (isConcurrent ? 0 : Math.min(5_000, Math.max(0, MCP_NODE_EXEC_WAIT_MAX_MS - effectiveTimeout)));
-            const sessionBudgetMs = effectiveTimeout + rawQueueWait;
-            const lockWaitMs = Math.min(MCP_NODE_EXEC_WAIT_MAX_MS - 5_000, Math.max(lockWaitFloorMs, sessionBudgetMs));
-            result = await runWrappedWithLockBudget(lockWaitMs, rawArgs, (overrideSessionId) => runTool(overrideSessionId));
-          } else if (options.wrapToolCall) {
-            result = await options.wrapToolCall({
+            const lockWaitMs = Math.min(remainingLockCeilingMs, Math.max(lockWaitFloorMs, rawQueueWaitMs ?? 5_000));
+            return await runWrappedWithLockBudget(lockWaitMs, rawArgs, (overrideSessionId) =>
+              withMcpLaunchBudget(
+                { decoupled: false, mcpEnteredAt, remainingWaitMs: 0 },
+                () => runTool(overrideSessionId),
+              ),
+            );
+          }
+          if (options.wrapToolCall) {
+            return await options.wrapToolCall({
               toolName: tool.name,
               toolCallId,
               rawArgs,
@@ -552,11 +550,78 @@ export function createMcpGatewayHandler(
               signal: requestAbort.signal,
               execute: (overrideSessionId) => runTool(overrideSessionId),
             });
+          }
+          return await withDirectGatewayContext(
+            { allowLocalResources: controller.allowLocalResources, explicitWaitMode: true, bypassRaftFencing: true },
+            () =>
+              isNodeExec
+                ? withMcpLaunchBudget(
+                    {
+                      decoupled: false,
+                      mcpEnteredAt,
+                      remainingWaitMs: Math.max(0, mcpEnteredAt + mcpWaitMs - Date.now()),
+                    },
+                    () => runTool(),
+                  )
+                : runTool(),
+          );
+        };
+        let result: HecatosToolResult;
+        try {
+          const sessionLockNode =
+            hasSessionArg &&
+            (tool.name === "node_exec" || (tool.name === "node_session" && rawArgs.action === "close")) &&
+            typeof rawArgs.node === "string"
+              ? getNode(rawArgs.node)
+              : undefined;
+          if (sessionLockNode && typeof rawArgs.sessionId === "string") {
+            const trimmedSid = rawArgs.sessionId.trim();
+            const rawSessionQueueWait =
+              typeof rawArgs.queueWaitMs === "number" && Number.isFinite(rawArgs.queueWaitMs)
+                ? Math.max(0, Math.floor(rawArgs.queueWaitMs))
+                : undefined;
+            const rawExecTimeout =
+              typeof rawArgs.timeout === "number" && Number.isFinite(rawArgs.timeout) && rawArgs.timeout > 0
+                ? Math.floor(rawArgs.timeout)
+                : undefined;
+            const standaloneExecWaitMs =
+              typeof rawWait === "number" && Number.isFinite(rawWait)
+                ? Math.min(Math.max(0, Math.floor(rawWait)), MCP_NODE_EXEC_WAIT_MAX_MS)
+                : (rawExecTimeout !== undefined
+                  ? rawExecTimeout + (rawSessionQueueWait ?? 5_000)
+                  : MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS);
+            const sessionWaitCapMs = tool.name === "node_exec"
+              ? Math.min(
+                MCP_NODE_EXEC_WAIT_MAX_MS - 5_000,
+                Math.max(lockWaitFloorMs, standaloneExecWaitMs, rawSessionQueueWait ?? 0),
+              )
+              : Math.min(MCP_NODE_EXEC_WAIT_MAX_MS - 5_000, Math.max(lockWaitFloorMs, rawSessionQueueWait ?? 5_000));
+            const sessionLockTimeoutSignal = AbortSignal.timeout(sessionWaitCapMs);
+            const sessionQueueSignal = AbortSignal.any([requestAbort.signal, sessionLockTimeoutSignal]);
+            try {
+              result = await services.commands.enqueueSession(
+                sessionLockNode,
+                trimmedSid,
+                executeMcpCall,
+                sessionQueueSignal,
+              );
+            } catch (sessErr) {
+              if (
+                sessionLockTimeoutSignal.aborted &&
+                !requestAbort.signal.aborted &&
+                sessErr === sessionLockTimeoutSignal.reason
+              ) {
+                result = toolResult(
+                  `Session "${trimmedSid}" on node "${sessionLockNode.name}" is busy (session_busy, waited ${sessionWaitCapMs}ms); retry after the in-flight session command settles.`,
+                  { errorCode: "session_busy", retryable: true, waitedMs: sessionWaitCapMs },
+                  true,
+                );
+              } else {
+                throw sessErr;
+              }
+            }
           } else {
-            result = await withDirectGatewayContext(
-              { allowLocalResources: controller.allowLocalResources, explicitWaitMode: true, bypassRaftFencing: true },
-              () => runTool(),
-            );
+            result = await executeMcpCall();
           }
         } catch (error) {
           result = toolErrorResult(error);

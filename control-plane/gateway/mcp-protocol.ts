@@ -1,19 +1,25 @@
 import type { IncomingMessage } from "node:http";
+import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
 import { createHecatosToolContext, type HecatosToolContext, type HecatosToolDefinition, type HecatosToolResult } from "../runtime/tool-contract.ts";
+import { MAX_ONE_SHOT_STDIN_BYTES } from "./execution.ts";
+import { MCP_EXEC_WAIT_DEFAULT_MS, MCP_EXEC_WAIT_MAX_MS } from "./execution-policy.ts";
 import { isJsonContentType } from "./http-json.ts";
 import { createNodeWaitTool, NODE_WAIT_DEFAULT_MS } from "./mcp-wait-tool.ts";
+import { nodeNames } from "./nodes-config.ts";
+import { MODEL_RESULT_BYTES } from "./result-envelope.ts";
 import type { GatewayServices } from "./runtime.ts";
 import { buildRawGatewayTools, LOCAL_RESOURCE_TOOL_NAMES } from "./tools/index.ts";
 
 export const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"] as const;
 export const DEFAULT_PROTOCOL_VERSION = "2025-03-26";
 export const SERVER_INFO = { name: "hecatos-gateway", version: "0.2.0" };
-export const MCP_NODE_EXEC_WAIT_DEFAULT_MS = 25_000;
-export const MCP_NODE_EXEC_WAIT_MAX_MS = 55_000;
+export const MCP_NODE_EXEC_WAIT_DEFAULT_MS = MCP_EXEC_WAIT_DEFAULT_MS;
+export const MCP_NODE_EXEC_WAIT_MAX_MS = MCP_EXEC_WAIT_MAX_MS;
 export const MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS = 50_000;
 const MCP_MAX_BODY_BYTES = 4 * 1024 * 1024;
+const VALID_SHELL_PROFILES = new Set(["cmd", "powershell", "pwsh"]);
 
 /** Tools that belong exclusively to Hecatos's managed BrainSession or Web preview UI. */
 const MCP_EXCLUDED_TOOLS = new Set(["session_wait", "node_image", "node_video"]);
@@ -50,48 +56,68 @@ export function hasNonEmptySessionId(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+const MCP_NODE_EXEC_ADVERTISED_SCHEMA = Type.Object({
+  node: Type.String({ description: "Target node name" }),
+  command: Type.Optional(Type.String({ description: "Shell command (mutually exclusive with program)" })),
+  program: Type.Optional(Type.String({ description: "Executable for direct argv mode without shell" })),
+  args: Type.Optional(Type.Array(Type.String(), { description: "Arguments for program" })),
+  stdin: Type.Optional(Type.String({ description: "Stdin text sent before closing EOF (up to 256 KiB; keeps open if keepStdin=true)" })),
+  keepStdin: Type.Optional(Type.Boolean({ description: "Keep stdin pipe open for node_bg write (default false)" })),
+  cwd: Type.Optional(Type.String({ description: "Working directory (absolute, or relative to sessionId cwd)" })),
+  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Environment variable overrides" })),
+  sessionId: Type.Optional(Type.String({ minLength: 1, description: "Session id from node_session for persistent cwd/env" })),
+  shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell for command mode" })),
+  timeout: Type.Optional(Type.Number({ description: "Command lifetime in ms (default 120000, max 600000)" })),
+  waitTimeout: Type.Optional(Type.Number({
+    minimum: 0,
+    maximum: MCP_NODE_EXEC_WAIT_MAX_MS,
+    description: `Sync wait budget in ms before returning bgId (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}, max ${MCP_NODE_EXEC_WAIT_MAX_MS}; 0 = background immediately)`,
+  })),
+  exclusive: Type.Optional(Type.Boolean({ description: "Acquire node-wide exclusive lock (default false = shared concurrent)" })),
+});
+
+const MCP_NODE_BG_ADVERTISED_SCHEMA = Type.Object({
+  action: StringEnum(["status", "read", "write", "kill", "list"] as const),
+  node: Type.String({ description: "Target node name" }),
+  bgId: Type.Optional(Type.String({ description: "Background job id (required for status/read/write/kill)" })),
+  input: Type.Optional(Type.String({ description: "Text for action=write (up to 16 KiB; optional when eof=true)" })),
+  eof: Type.Optional(Type.Boolean({ description: "Close stdin (send EOF) after writing input in action=write" })),
+  cursor: Type.Optional(Type.Object({ stdout: Type.Integer({ minimum: 0 }), stderr: Type.Integer({ minimum: 0 }) })),
+  limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MODEL_RESULT_BYTES, description: `Max read bytes (default ${MODEL_RESULT_BYTES})` })),
+});
+
+const MCP_NODE_SESSION_ADVERTISED_SCHEMA = Type.Object({
+  action: StringEnum(["start", "state", "close", "list"] as const),
+  node: Type.String({ description: "Target node name" }),
+  sessionId: Type.Optional(Type.String({ description: "Session id (required for state/close)" })),
+  cwd: Type.Optional(Type.String({ description: "Initial working directory for start" })),
+  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Persistent environment variables for start" })),
+});
+
 export function adaptToolForMcp(tool: HecatosToolDefinition): HecatosToolDefinition {
   if (tool.name === "node_exec") {
     const { allowDuplicate: _omittedAllowDuplicate, ...baseProps } = ((tool.parameters as any)?.properties ?? {}) as Record<string, any>;
-    const adaptedParams = Type.Object({
+    // Runtime validation schema retains legacy aliases (waitTimeoutMs, concurrent, queueWaitMs, sourceEncoding)
+    // while tools/list advertises the clean MCP_NODE_EXEC_ADVERTISED_SCHEMA.
+    const runtimeParams = Type.Object({
       ...baseProps,
-      timeout: Type.Optional(Type.Number({
-        description: `Optional command timeout in ms (default 120000, clamped to 120000..600000 for non-session commands). When sessionId is set over MCP, total wait (timeout + queueWaitMs when non-concurrent) is capped at ${MCP_NODE_EXEC_WAIT_MAX_MS}ms (default timeout ${MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS}ms + 5000ms queueWaitMs); use node_bg for longer commands.`,
-      })),
       waitTimeout: Type.Optional(Type.Number({
         minimum: 0,
         maximum: MCP_NODE_EXEC_WAIT_MAX_MS,
-        description: `Synchronous wait budget in ms before returning a background handle (MCP default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}, max ${MCP_NODE_EXEC_WAIT_MAX_MS}). 0 = start directly in background; continue waiting with node_wait.`,
       })),
       waitTimeoutMs: Type.Optional(Type.Number({
         minimum: 0,
         maximum: MCP_NODE_EXEC_WAIT_MAX_MS,
-        description: `Alias of waitTimeout (MCP default ${MCP_NODE_EXEC_WAIT_MAX_MS}, max ${MCP_NODE_EXEC_WAIT_MAX_MS}).`,
       })),
     });
     return {
       ...tool,
       description:
-        `Run a shell command on a remote node. Starts the command once, waits synchronously up to waitTimeout (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}ms, max ${MCP_NODE_EXEC_WAIT_MAX_MS}ms), and returns a background handle (bgId) if still running; continue waiting with node_wait or inspect with node_bg. Background acceptance is success, not a retryable error.`,
-      parameters: adaptedParams,
+        `Run a command or program on a remote node. Waits up to waitTimeout (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}ms, max ${MCP_NODE_EXEC_WAIT_MAX_MS}ms) and returns a background handle (bgId) if still running; follow up with node_wait or node_bg.`,
+      parameters: runtimeParams,
+      mcpInputSchema: MCP_NODE_EXEC_ADVERTISED_SCHEMA,
       execute(toolCallId, params: any, signal, onUpdate, ctx) {
-        if (hasNonEmptySessionId(params?.sessionId)) {
-          const isConcurrent = params.concurrent === true;
-          const hasTimeout = typeof params.timeout === "number" && Number.isFinite(params.timeout) && params.timeout > 0;
-          const effectiveTimeout = hasTimeout
-            ? Math.min(Math.floor(params.timeout), MCP_NODE_EXEC_WAIT_MAX_MS)
-            : (isConcurrent ? MCP_NODE_EXEC_WAIT_MAX_MS : MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS);
-          const nextParams: Record<string, unknown> = { ...params, timeout: effectiveTimeout };
-          if (!isConcurrent && params.queueWaitMs === undefined && effectiveTimeout > MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS) {
-            nextParams.queueWaitMs = Math.max(0, MCP_NODE_EXEC_WAIT_MAX_MS - effectiveTimeout);
-          }
-          return tool.execute(toolCallId, nextParams, signal, onUpdate, ctx);
-        }
-        const hasExplicitWait = params?.waitTimeout !== undefined || params?.waitTimeoutMs !== undefined;
-        const effectiveParams = !hasExplicitWait
-          ? { ...params, waitTimeout: MCP_NODE_EXEC_WAIT_DEFAULT_MS }
-          : params;
-        return tool.execute(toolCallId, effectiveParams, signal, onUpdate, ctx);
+        return tool.execute(toolCallId, params, signal, onUpdate, ctx);
       },
     };
   }
@@ -100,19 +126,25 @@ export function adaptToolForMcp(tool: HecatosToolDefinition): HecatosToolDefinit
     return {
       ...tool,
       description:
-        "Start and inspect a background process, or keep stdin open for a persistent shell/program and use write/read on the same bgId. Background jobs run until they exit, hit an explicit timeout, or are stopped with action=kill or action=cancel (over MCP, cancel is equivalent to kill).",
+        "Inspect, read/write interactive stdin (including eof=true), or kill background jobs on a remote node. Launch new jobs with node_exec.",
       parameters: Type.Object({
         ...baseProps,
       }),
+      mcpInputSchema: MCP_NODE_BG_ADVERTISED_SCHEMA,
+    };
+  }
+  if (tool.name === "node_session") {
+    return {
+      ...tool,
+      mcpInputSchema: MCP_NODE_SESSION_ADVERTISED_SCHEMA,
     };
   }
   if (tool.name === "node_status") {
-    // Strip internal Raft takeover parameters (operationRef/tracking) from MCP schema,
-    // while exposing optional single-node inspection.
     return {
       ...tool,
+      description: `Check online status, OS/arch, and queue state of configured nodes (${nodeNames()}).`,
       parameters: Type.Object({
-        node: Type.Optional(Type.String({ description: "Optional single node name to inspect without probing all nodes" })),
+        node: Type.Optional(Type.String({ description: "Optional single node name to inspect" })),
       }, { additionalProperties: false }),
     };
   }
@@ -174,6 +206,25 @@ export function toJsonSchema(schema: unknown): Record<string, unknown> {
   return plain;
 }
 
+/**
+ * Produce the concise schema advertised in MCP `tools/list`:
+ * runs `toJsonSchema` union-flattening first, then omits internal `queueWaitMs`
+ * and strips repeated `. Available: ...` node enumerations across all tools.
+ */
+export function toMcpAdvertisedSchema(tool: HecatosToolDefinition): Record<string, unknown> {
+  const flat = toJsonSchema(tool.mcpInputSchema ?? tool.parameters);
+  if (isPlainObject(flat.properties)) {
+    delete flat.properties.queueWaitMs;
+    for (const key of ["node", "sourceNode", "targetNode"]) {
+      const prop = flat.properties[key];
+      if (isPlainObject(prop) && typeof prop.description === "string") {
+        prop.description = prop.description.replace(/\.?\s*Available:\s*.*$/s, "").trim();
+      }
+    }
+  }
+  return flat;
+}
+
 export function validateToolArguments(tool: HecatosToolDefinition, args: Record<string, unknown>): string | undefined {
   if (!tool.parameters) return undefined;
   if (!Value.Check(tool.parameters as any, args)) {
@@ -195,35 +246,46 @@ export function validateToolArguments(tool: HecatosToolDefinition, args: Record<
     if (args.args !== undefined && !hasProgram) {
       return "args requires program";
     }
-    if (hasProgram && args.shellProfile !== undefined) {
-      return "shellProfile requires command mode; argv mode bypasses the shell";
+    if (args.shellProfile !== undefined) {
+      if (typeof args.shellProfile !== "string" || !VALID_SHELL_PROFILES.has(args.shellProfile)) {
+        return "shellProfile must be one of cmd, powershell, or pwsh";
+      }
+      if (hasProgram) {
+        return "shellProfile requires command mode; argv mode bypasses the shell";
+      }
     }
     if (args.sessionId !== undefined && !hasNonEmptySessionId(args.sessionId)) {
       return "sessionId must be a non-empty string";
     }
-    if (hasProgram && hasNonEmptySessionId(args.sessionId)) {
-      return "program/args are not supported with sessionId; use command mode or node_bg";
+    if (args.stdin !== undefined) {
+      if (typeof args.stdin !== "string") {
+        return "stdin must be a string";
+      }
+      if (Buffer.byteLength(args.stdin, "utf8") > MAX_ONE_SHOT_STDIN_BYTES) {
+        return `stdin exceeds ${MAX_ONE_SHOT_STDIN_BYTES} bytes (256 KiB)`;
+      }
     }
-    if (hasNonEmptySessionId(args.sessionId)) {
-      if (args.waitTimeout !== undefined || args.waitTimeoutMs !== undefined) {
-        return "waitTimeout/waitTimeoutMs is not supported with sessionId; use node_bg for a detached session command";
+    if (args.keepStdin !== undefined && typeof args.keepStdin !== "boolean") {
+      return "keepStdin must be a boolean";
+    }
+    if (args.exclusive === true && args.concurrent === true) {
+      return "exclusive and concurrent cannot both be true";
+    }
+  }
+  if (tool.name === "node_bg" && args.action === "write") {
+    if (typeof args.bgId !== "string" || args.bgId.trim().length === 0) {
+      return "bgId is required for write";
+    }
+    const eof = args.eof === true;
+    if (args.input === undefined && !eof) {
+      return "input text (or eof: true) is required for write";
+    }
+    if (args.input !== undefined) {
+      if (typeof args.input !== "string") {
+        return "input must be a string";
       }
-      if (args.env !== undefined || args.sourceEncoding !== undefined || args.shellProfile !== undefined) {
-        return "env/sourceEncoding/shellProfile are not supported with sessionId; use node_bg for a configured process";
-      }
-      const isConcurrent = args.concurrent === true;
-      const hasTimeout = typeof args.timeout === "number" && Number.isFinite(args.timeout) && args.timeout > 0;
-      const effectiveTimeout = hasTimeout
-        ? Math.floor(args.timeout as number)
-        : (isConcurrent ? MCP_NODE_EXEC_WAIT_MAX_MS : MCP_NODE_EXEC_SESSION_DEFAULT_TIMEOUT_MS);
-      if (effectiveTimeout > MCP_NODE_EXEC_WAIT_MAX_MS) {
-        return `timeout with sessionId over MCP must be <= ${MCP_NODE_EXEC_WAIT_MAX_MS}ms; use node_bg for longer commands`;
-      }
-      if (!isConcurrent && typeof args.queueWaitMs === "number" && Number.isFinite(args.queueWaitMs)) {
-        const effectiveQueueWait = Math.max(0, Math.floor(args.queueWaitMs));
-        if (effectiveTimeout + effectiveQueueWait > MCP_NODE_EXEC_WAIT_MAX_MS) {
-          return `timeout (${effectiveTimeout}ms) + queueWaitMs (${effectiveQueueWait}ms) with sessionId over MCP must be <= ${MCP_NODE_EXEC_WAIT_MAX_MS}ms; lower timeout/queueWaitMs or set concurrent: true`;
-        }
+      if (Buffer.byteLength(args.input, "utf8") > 16 * 1024) {
+        return "input exceeds 16 KiB limit";
       }
     }
   }

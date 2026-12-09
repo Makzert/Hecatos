@@ -18,6 +18,27 @@ import (
 	"strings"
 )
 
+func commandJournalPrecheckDuplicate(cfg *config, b reqBody, kind string) (map[string]any, int) {
+	if cfg == nil || cfg.journal == nil {
+		return nil, 0
+	}
+	err := cfg.journal.precheckDuplicate(b, kind)
+	if err == nil {
+		return nil, 0
+	}
+	if replay, ok := err.(*journalReplay); ok {
+		return replayPayload(replay), http.StatusOK
+	}
+	if resume, ok := err.(*journalResume); ok {
+		return resumePayload(resume), http.StatusConflict
+	}
+	if _, ok := err.(*journalConflict); ok {
+		payload, status := journalConflictPayload(err)
+		return payload, status
+	}
+	return nil, 0
+}
+
 func commandJournalBegin(cfg *config, b reqBody, kind string) (*journalHandle, map[string]any, int) {
 	if cfg.journal == nil {
 		return nil, nil, http.StatusOK

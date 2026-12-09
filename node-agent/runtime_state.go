@@ -274,25 +274,28 @@ func (r *sessionRegistry) CleanupIdle(maxIdle time.Duration) int {
 	candidates := r.Snapshot()
 	removed := 0
 	for _, s := range candidates {
-		if !s.execMu.TryLock() {
+		ch := s.leaseChan()
+		select {
+		case tok := <-ch:
+			s.mu.Lock()
+			expired := !s.closed && now.Sub(s.lastUsed) > maxIdle
+			if expired {
+				s.closed = true
+			}
+			id := s.id
+			s.mu.Unlock()
+			if expired {
+				r.mu.Lock()
+				if current, ok := r.items[id]; ok && current == s {
+					delete(r.items, id)
+					removed++
+				}
+				r.mu.Unlock()
+			}
+			ch <- tok
+		default:
 			continue
 		}
-		s.mu.Lock()
-		expired := !s.closed && now.Sub(s.lastUsed) > maxIdle
-		if expired {
-			s.closed = true
-		}
-		id := s.id
-		s.mu.Unlock()
-		if expired {
-			r.mu.Lock()
-			if current, ok := r.items[id]; ok && current == s {
-				delete(r.items, id)
-				removed++
-			}
-			r.mu.Unlock()
-		}
-		s.execMu.Unlock()
 	}
 	return removed
 }

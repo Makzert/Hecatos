@@ -5,13 +5,21 @@ const key = (cfg: NodeConfig, bgId: string) => JSON.stringify([cfg.name, bgId]);
 interface InputReceipt { seq: number; uncertain: boolean }
 const inputs = new Map<string, { busy: boolean; pending?: InputReceipt }>();
 
-export async function writeBgInput(cfg: NodeConfig, bgId: string, input: string, call: (path: string, body: unknown) => Promise<any>): Promise<any> {
-  if (typeof input !== "string" || Buffer.byteLength(input) > 16 * 1024) throw new Error("BG input must be text of at most 16 KiB");
+export async function writeBgInput(
+  cfg: NodeConfig,
+  bgId: string,
+  input: string,
+  call: (path: string, body: unknown) => Promise<any>,
+  eof = false,
+): Promise<any> {
+  if (typeof input !== "string" || Buffer.byteLength(input, "utf8") > 16 * 1024) throw new Error("BG input must be text of at most 16 KiB");
   const id = key(cfg, bgId);
   let state = inputs.get(id);
   if (!state) {
     if (inputs.size >= 512) {
-      const idle = [...inputs].find(([, item]) => !item.busy && !item.pending);
+      const idle =
+        [...inputs].find(([, item]) => !item.busy && !item.pending) ??
+        [...inputs].find(([, item]) => !item.busy && !item.pending?.uncertain);
       if (!idle) throw new Error("BG input tracking capacity exhausted");
       inputs.delete(idle[0]);
     }
@@ -46,9 +54,14 @@ export async function writeBgInput(cfg: NodeConfig, bgId: string, input: string,
     const pending: InputReceipt = { seq, uncertain: true };
     state.pending = pending;
     try {
-      const result = await call("/bg/write", { bgId, input, inputSeq: seq });
+      const result = await call("/bg/write", { bgId, input, inputSeq: seq, ...(eof ? { eof: true } : {}) });
       pending.uncertain = false;
-      if (["written", "failed"].includes(result.status)) state.pending = undefined;
+      if (
+        ["written", "failed"].includes(result.status) ||
+        (eof && ["accepted", "writing", "written", "failed"].includes(result.status))
+      ) {
+        state.pending = undefined;
+      }
       return result;
     } catch (error) {
       const body = (error as any)?.body;
@@ -57,6 +70,16 @@ export async function writeBgInput(cfg: NodeConfig, bgId: string, input: string,
     }
   } finally {
     state.busy = false;
+  }
+}
+
+export function forgetBgInputState(cfg: NodeConfig, bgId: string): void {
+  const id = key(cfg, bgId);
+  const state = inputs.get(id);
+  if (state && !state.busy) {
+    inputs.delete(id);
+  } else if (state) {
+    state.pending = undefined;
   }
 }
 

@@ -479,6 +479,8 @@ export function createBackgroundWatchers(deps: WatcherDependencies, delivery: De
       args?: string[];
       env?: Record<string, string>;
       stdin?: boolean;
+      stdinData?: string;
+      sessionId?: string;
       retention?: string;
       ownerId?: string;
       sourceEncoding?: string;
@@ -508,11 +510,10 @@ export function createBackgroundWatchers(deps: WatcherDependencies, delivery: De
       const definitePreLaunchFailure =
         isDeterministicQueueReject(error) ||
         (error instanceof NodeHttpError && (
-          error.status === 400 ||
-          error.status === 401 ||
-          error.status === 403 ||
-          error.status === 429 ||
-          (error.status === 409 && (Boolean(error.body?.streamId) || error.body?.errorCode === "fencing_token_stale")) ||
+          (error.status >= 400 && error.status < 500 && !(
+            error.status === 409 &&
+            ["accepted", "running", "unknown"].includes(String(error.body?.existing?.status ?? ""))
+          )) ||
           (error.status === 503 && error.body?.errorCode === "bg_journal_unavailable")
         )) ||
         (error instanceof NodeTransportError && (

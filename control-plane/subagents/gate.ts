@@ -350,6 +350,35 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
           if (input.sessionId !== undefined) {
             return { block: true, reason: "node_exec with sessionId is forbidden in subagents." };
           }
+          if (input.keepStdin === true) {
+            return { block: true, reason: "node_exec keepStdin:true (background stdin pipe) is forbidden in subagents." };
+          }
+          if (input.keepStdin !== undefined && typeof input.keepStdin !== "boolean") {
+            return { block: true, reason: "node_exec keepStdin must be a boolean." };
+          }
+          if (input.stdin !== undefined) {
+            if (typeof input.stdin !== "string") {
+              return { block: true, reason: "node_exec stdin must be a string." };
+            }
+            if (Buffer.byteLength(input.stdin, "utf8") > 262_144) {
+              return { block: true, reason: "node_exec stdin exceeds 256 KiB limit." };
+            }
+          }
+          if (input.exclusive === true && input.concurrent === true) {
+            return { block: true, reason: "node_exec exclusive and concurrent cannot both be true." };
+          }
+          if (input.shellProfile !== undefined) {
+            if (
+              typeof input.shellProfile !== "string" ||
+              (input.shellProfile !== "cmd" && input.shellProfile !== "powershell" && input.shellProfile !== "pwsh")
+            ) {
+              return { block: true, reason: "node_exec shellProfile must be one of cmd, powershell, or pwsh." };
+            }
+            const hasProgramArg = typeof input.program === "string" && input.program.trim().length > 0;
+            if (hasProgramArg) {
+              return { block: true, reason: "node_exec shellProfile requires command mode; argv mode bypasses the shell." };
+            }
+          }
           if (
             input.timeout !== undefined &&
             (typeof input.timeout !== "number" || !Number.isFinite(input.timeout) || input.timeout < 1)

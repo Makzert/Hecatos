@@ -76,6 +76,29 @@ func newRawShellCmd(script, cwd, profile string) *exec.Cmd {
 	return newShellCmd(script, cwd, profile)
 }
 
+func newRawScriptFileCmd(scriptPath, cwd, profile string) *exec.Cmd {
+	if profile == "powershell" || profile == "pwsh" {
+		program := "powershell.exe"
+		if profile == "pwsh" {
+			program = "pwsh.exe"
+		}
+		cmd := exec.Command(program, "-NoLogo", "-NoProfile", "-NonInteractive", "-OutputFormat", "Text", "-ExecutionPolicy", "Bypass", "-File", scriptPath)
+		cmd.Dir = cwd
+		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+		return cmd
+	}
+	cmd := exec.Command("cmd.exe")
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		CmdLine:       `cmd.exe /d /c "` + scriptPath + `"`,
+		CreationFlags: createNewConsoleFlag,
+		HideWindow:    true,
+	}
+	return cmd
+}
+
 // createNewConsoleFlag is CREATE_NEW_CONSOLE (0x00000010), used by the cmd
 // UTF-8 profile so chcp 65001 modifies only a private hidden console.
 const createNewConsoleFlag = 0x00000010

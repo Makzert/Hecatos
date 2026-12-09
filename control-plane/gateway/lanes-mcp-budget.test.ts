@@ -358,13 +358,13 @@ test("MCP: enforces 55s cap on node_wait/node_exec and never turns node_wait dea
   assert.match(text, /wait timed out after 1400ms/);
   assert.doesNotMatch(text, /cannot reach node/);
 
-  // 4. Semantic MCP -32602 validation: args without program, program+shellProfile, program+sessionId.
+  // 4. Semantic MCP -32602 validation: args without program, program+shellProfile, exclusive+concurrent.
   const badArgs = await rpc({ jsonrpc: "2.0", id: 5, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", command: "echo hi", args: ["a"] } } }, sid);
   assert.equal(badArgs.json.error.code, -32602);
   const badProfile = await rpc({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", program: "python", shellProfile: "pwsh" } } }, sid);
   assert.equal(badProfile.json.error.code, -32602);
-  const badSess = await rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", program: "python", sessionId: "s-1" } } }, sid);
-  assert.equal(badSess.json.error.code, -32602);
+  const badFlags = await rpc({ jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", command: "echo hi", exclusive: true, concurrent: true } } }, sid);
+  assert.equal(badFlags.json.error.code, -32602);
 });
 
 test("MCP node_wait: NEVER fabricates timedOutWaiting when /bg/status never succeeds, and warns when final poll drops after running", async (t) => {
@@ -1006,6 +1006,7 @@ test("MCP: withMcpNodeLock AbortSignal, decoupled node_exec polling, mcpEnteredA
         capabilities: [
           "command-journal-v1", "persistent-results-v1", "journal-epoch-v1",
           "mutation-queue-v1", "acl-preserve-v1", "xattr-preserve-v1", "write-conflict-v1",
+          "exec-argv-v1",
         ],
       }));
       return;
@@ -1203,9 +1204,9 @@ test("MCP: withMcpNodeLock AbortSignal, decoupled node_exec polling, mcpEnteredA
     assert.ok(postReleaseElapsed < 1_500, `post-release budgeted MCP call took too long: ${postReleaseElapsed}ms`);
   }
 
-  // Verify MCP node_exec({ sessionId }) enforces 55s TOTAL budget (P1-3):
-  // - rejects timeout > 55_000 (-32602)
-  // - rejects timeout + queueWaitMs > 55_000 (-32602)
+  // Verify MCP node_exec({ sessionId }) on legacy (!exec-session-stdin-v1) nodes enforces 55s fallback budget:
+  // - rejects timeout > 55_000 with exec-session-stdin-v1 upgrade hint
+  // - rejects timeout + queueWaitMs > 55_000 with exec-session-stdin-v1 upgrade hint
   // - omitted timeout defaults to 50_000 (leaving 5_000ms default queueWaitMs)
   // - timeout=55_000 with omitted queueWaitMs clamps queueWaitMs to 0
   // - concurrent=true allows timeout=55_000 (mutationLane=detached)
@@ -1213,12 +1214,20 @@ test("MCP: withMcpNodeLock AbortSignal, decoupled node_exec polling, mcpEnteredA
     { jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", sessionId: "s-1", command: "echo hi", timeout: 60_000 } } },
     sid,
   );
-  assert.equal(badSessTimeout.json.error.code, -32602);
+  assert.equal(badSessTimeout.json.result.isError, true);
+  assert.match(String(badSessTimeout.json.result.content[0].text), /does not support exec-session-stdin-v1/);
   const badSessCombo = await rpc(
     { jsonrpc: "2.0", id: 61, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", sessionId: "s-1", command: "echo hi", timeout: 50_000, queueWaitMs: 10_000 } } },
     sid,
   );
-  assert.equal(badSessCombo.json.error.code, -32602, "timeout 50_000 + queueWaitMs 10_000 (> 55_000) must reject -32602");
+  assert.equal(badSessCombo.json.result.isError, true);
+  assert.match(String(badSessCombo.json.result.content[0].text), /does not support exec-session-stdin-v1/);
+  const legacySessArgv = await rpc(
+    { jsonrpc: "2.0", id: 62, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", program: "python", sessionId: "s-1" } } },
+    sid,
+  );
+  assert.equal(legacySessArgv.json.result.isError, true);
+  assert.match(String(legacySessArgv.json.result.content[0].text), /does not support exec-session-stdin-v1/);
 
   const okSessDefault = await rpc(
     { jsonrpc: "2.0", id: 7, method: "tools/call", params: { name: "node_exec", arguments: { node: "rel-node", sessionId: "s-1", command: "echo hi" } } },

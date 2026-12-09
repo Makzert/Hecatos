@@ -44,7 +44,7 @@ export function formatCombinedStreams(
   return out || err || "(no output)";
 }
 
-function formatTruncationFooter(
+export function formatTruncationFooter(
   nodeName: string,
   truncated: boolean,
   resultRef?: { node?: string; id: string },

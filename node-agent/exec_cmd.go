@@ -2,12 +2,14 @@ package main
 
 import (
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"os/exec"
 	"path"
 	"runtime"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -33,15 +35,80 @@ var defaultCmdWaitDelay = 5 * time.Second
 
 // commandSpec is the validated, mode-resolved description of what to run.
 type commandSpec struct {
-	sourceEncoding string
-	shellProfile   string
-	rawShellScript bool // when true, shellProfile script is already wrapped (e.g. Windows session)
-	capture        *resultCapture
-	mode           string // "shell" | "argv"
-	program        string // argv mode: the binary path; shell mode: the command string
-	args           []string
-	cwd            string
-	env            map[string]string // explicit env overrides for both shell and argv modes
+	sourceEncoding    string
+	shellProfile      string
+	rawShellScript    bool // when true, shellProfile script is already wrapped (e.g. Windows session)
+	rawScriptFile     bool // when true, program is a pre-staged temp script file (.ps1 / .cmd)
+	displayCommand    string
+	stdinData         []byte
+	hasStdinData      bool
+	metaPath          string
+	persistSessionCwd bool
+	cleanup           func()
+	capture           *resultCapture
+	mode              string // "shell" | "argv"
+	program           string // argv mode: the binary path; shell mode: the command string
+	args              []string
+	cwd               string
+	env               map[string]string // explicit env overrides for both shell and argv modes
+}
+
+func (s *commandSpec) visibleCommand() string {
+	if s.displayCommand != "" {
+		return s.displayCommand
+	}
+	return s.program
+}
+
+func (s *commandSpec) runCleanup() {
+	if s != nil && s.cleanup != nil {
+		s.cleanup()
+	}
+}
+
+const maxOneShotStdinBytes = 256 << 10
+
+type onceCloser struct {
+	once sync.Once
+	w    io.Closer
+	err  error
+}
+
+func newOnceCloser(w io.Closer) *onceCloser {
+	if w == nil {
+		return nil
+	}
+	return &onceCloser{w: w}
+}
+
+func (c *onceCloser) Close() error {
+	if c == nil || c.w == nil {
+		return nil
+	}
+	c.once.Do(func() {
+		c.err = c.w.Close()
+	})
+	return c.err
+}
+
+func prepareOneShotStdin(b reqBody, source string) ([]byte, bool, map[string]any, int) {
+	if b.StdinData == nil {
+		return nil, false, nil, 0
+	}
+	if len(*b.StdinData) > maxOneShotStdinBytes {
+		return nil, false, map[string]any{"errorCode": "input_too_large", "error": "stdinData exceeds 256 KiB"}, http.StatusRequestEntityTooLarge
+	}
+	if source == "" {
+		source = "auto"
+	}
+	data, err := encodeTextInput(*b.StdinData, source)
+	if err != nil {
+		return nil, false, map[string]any{"errorCode": "input_encoding_error", "error": journalText(err.Error(), 256)}, http.StatusBadRequest
+	}
+	if len(data) > maxOneShotStdinBytes {
+		return nil, false, map[string]any{"errorCode": "input_too_large", "error": "encoded stdinData exceeds 256 KiB"}, http.StatusRequestEntityTooLarge
+	}
+	return data, true, nil, 0
 }
 
 // resolveCommand inspects the request body and returns a validated commandSpec
@@ -125,7 +192,9 @@ func buildCmd(spec commandSpec) *exec.Cmd {
 	case "argv":
 		cmd = exec.Command(spec.program, spec.args...)
 	case "shell":
-		if spec.rawShellScript {
+		if spec.rawScriptFile {
+			cmd = newRawScriptFileCmd(spec.program, spec.cwd, spec.shellProfile)
+		} else if spec.rawShellScript {
 			cmd = newRawShellCmd(spec.program, spec.cwd, spec.shellProfile)
 		} else {
 			cmd = newShellCmd(spec.program, spec.cwd, spec.shellProfile)

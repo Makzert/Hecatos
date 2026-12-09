@@ -44,6 +44,8 @@ export interface HecatosToolDefinition<TParams extends TSchema = TSchema> {
   promptSnippet?: string;
   promptGuidelines?: string[];
   parameters: TParams;
+  /** Optional slimmed schema advertised via MCP tools/list while parameters validates legacy runtime aliases. */
+  mcpInputSchema?: unknown;
   execute(
     toolCallId: string,
     params: any,

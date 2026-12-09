@@ -236,7 +236,7 @@ export class NodeTransportError extends Error {
 export function isDeterministicQueueReject(error: unknown): boolean {
   if (!(error instanceof NodeHttpError)) return false;
   const code = typeof error.body?.errorCode === "string" ? error.body.errorCode : "";
-  if (error.status === 409 && (code === "node_mutation_busy" || code === "node_draining")) return true;
+  if (error.status === 409 && (code === "node_mutation_busy" || code === "node_draining" || code === "session_busy")) return true;
   if (error.status === 429 && code === "node_mutation_queue_full") return true;
   return false;
 }

@@ -13,7 +13,7 @@ export function toolErrorResult(error: unknown, extraDetails: Record<string, unk
   const structured: Record<string, unknown> = {};
   if (error instanceof NodeHttpError && error.body && typeof error.body === "object") {
     const body = error.body as Record<string, unknown>;
-    for (const key of ["errorCode", "retryable", "waitedMs", "queueDepth", "queuedMs"] as const) {
+    for (const key of ["errorCode", "retryable", "waitedMs", "queueDepth", "queuedMs", "holderBgId", "holderJobId"] as const) {
       const val = body[key];
       if (typeof val === "string" || typeof val === "number" || typeof val === "boolean") {
         structured[key] = val;

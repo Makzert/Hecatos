@@ -373,12 +373,12 @@ test("Pure-A [P1-3, Track 1 P2-2, Track 2 P2-1/P2-3]: admitted upload 409 cursor
     await new Promise<void>((r) => valSrv.close(() => r()));
   });
   const valUrl = `http://127.0.0.1:${(valSrv.address() as any).port}/mcp`;
-  const invalidCombos: Array<Record<string, unknown>> = [
-    { node: "p13-err-node", sessionId: "s-1", command: "echo hi", env: { FOO: "1" } },
-    { node: "p13-err-node", sessionId: "s-1", command: "echo hi", waitTimeout: 5_000 },
-    { node: "p13-err-node", sessionId: "s-1", command: "echo hi", waitTimeoutMs: 5_000 },
-    { node: "p13-err-node", sessionId: "s-1", command: "echo hi", shellProfile: "bash" },
-    { node: "p13-err-node", sessionId: "s-1", command: "echo hi", sourceEncoding: "utf-8" },
+  const invalidCombos: Array<{ name: string; args: Record<string, unknown> }> = [
+    { name: "node_exec", args: { node: "p13-err-node", sessionId: "   ", command: "echo hi" } },
+    { name: "node_exec", args: { node: "p13-err-node", command: "echo hi", exclusive: true, concurrent: true } },
+    { name: "node_exec", args: { node: "p13-err-node", command: "echo hi", stdin: "x".repeat(262_145) } },
+    { name: "node_exec", args: { node: "p13-err-node", sessionId: "s-1", command: "echo hi", shellProfile: "bash" } },
+    { name: "node_bg", args: { action: "write", node: "p13-err-node", bgId: "bg-1" } },
   ];
   for (let i = 0; i < invalidCombos.length; i++) {
     const resp = await fetch(valUrl, {
@@ -388,14 +388,14 @@ test("Pure-A [P1-3, Track 1 P2-2, Track 2 P2-1/P2-3]: admitted upload 409 cursor
         jsonrpc: "2.0",
         id: 500 + i,
         method: "tools/call",
-        params: { name: "node_exec", arguments: invalidCombos[i] },
+        params: { name: invalidCombos[i]!.name, arguments: invalidCombos[i]!.args },
       }),
     });
     assert.equal(resp.status, 200);
     const json = (await resp.json()) as any;
     assert.equal(json.error?.code, -32602, `expected -32602 for ${JSON.stringify(invalidCombos[i])}, got ${JSON.stringify(json)}`);
   }
-  assert.equal(mcpWrapCalls, 0, "invalid sessionId combinations must be rejected before wrapToolCall/locking");
+  assert.equal(mcpWrapCalls, 0, "invalid combinations must be rejected before wrapToolCall/locking");
 });
 
 test("Runtime hardening §2.1: node-client.ts journalEpoch / observedCapabilities auto-refresh, recovery fail-closed, and 409 self-heal", async (t) => {
@@ -610,20 +610,20 @@ test("Runtime hardening §2.3 T2-P2-2: node_exec sessionId conflicts fail before
     getBranch: () => [],
   } as any);
 
-  // (1) node_exec sessionId conflicts must reject BEFORE ctx.confirm AND BEFORE /health!
-  const invalidSessionExecs = [
-    { node: "t2p22-node", sessionId: "s1", command: "echo hi", waitTimeout: 5_000 },
-    { node: "t2p22-node", sessionId: "s1", command: "echo hi", waitTimeoutMs: 5_000 },
-    { node: "t2p22-node", sessionId: "s1", command: "echo hi", env: { FOO: "1" } },
-    { node: "t2p22-node", sessionId: "s1", command: "echo hi", sourceEncoding: "utf-8" },
+  // (1) node_exec upfront validation conflicts must reject BEFORE ctx.confirm AND BEFORE /health!
+  const invalidPreExecs = [
+    { node: "t2p22-node", sessionId: "   ", command: "echo hi" },
+    { node: "t2p22-node", command: "echo hi", exclusive: true, concurrent: true },
+    { node: "t2p22-node", command: "echo hi", stdin: "x".repeat(262_145) },
+    { node: "t2p22-node", command: "echo hi", keepStdin: "yes" as any },
     { node: "t2p22-node", sessionId: "s1", command: "echo hi", shellProfile: "bash" },
   ];
-  for (let i = 0; i < invalidSessionExecs.length; i++) {
-    const res = await execTool.execute(`tc-sess-pre-${i}`, invalidSessionExecs[i], undefined, undefined, makeCtx("sess-pre"));
+  for (let i = 0; i < invalidPreExecs.length; i++) {
+    const res = await execTool.execute(`tc-sess-pre-${i}`, invalidPreExecs[i], undefined, undefined, makeCtx("sess-pre"));
     assert.equal(res.isError, true);
   }
-  assert.equal(confirmCalls, 0, "node_exec sessionId conflict must fail before ctx.ui.confirm");
-  assert.equal(healthCalls, 0, "node_exec sessionId conflict must fail before /health");
+  assert.equal(confirmCalls, 0, "node_exec upfront validation must fail before ctx.ui.confirm");
+  assert.equal(healthCalls, 0, "node_exec upfront validation must fail before /health");
 
   // (2) node_bg start: whitespace-only command rejected upfront; whitespace command + padded program sends ONLY trimmed program!
   const blankCmdRes = await bgTool.execute(

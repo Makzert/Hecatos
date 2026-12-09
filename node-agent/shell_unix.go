@@ -25,6 +25,14 @@ func newRawShellCmd(script, cwd, profile string) *exec.Cmd {
 	return newShellCmd(script, cwd, profile)
 }
 
+func newRawScriptFileCmd(scriptPath, cwd, _ string) *exec.Cmd {
+	cmd := exec.Command("/bin/sh", scriptPath)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	return cmd
+}
+
 func startPwshStandardProbe() {}
 
 func detectPwshStandardSupport() bool { return false }

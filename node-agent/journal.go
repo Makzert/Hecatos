@@ -442,6 +442,64 @@ func (j *commandJournal) beginRunning(b reqBody, kind string) (*journalHandle, e
 	return j.beginWithStatus(b, kind, "running")
 }
 
+// precheckDuplicate performs a strictly read-only lookup for an already-recorded
+// commandId before session-lease admission so replaying an existing commandId
+// while a session is busy returns the journal's deterministic duplicate/mismatch
+// response instead of 409 session_busy. It writes nothing and consumes no seq.
+func (j *commandJournal) precheckDuplicate(b reqBody, kind string) error {
+	if j == nil || j.db == nil {
+		return nil
+	}
+	if b.CommandId == nil || strings.TrimSpace(*b.CommandId) == "" {
+		return nil
+	}
+	if b.StreamId == nil || strings.TrimSpace(*b.StreamId) == "" {
+		return nil
+	}
+	if b.CommandSeq == nil || *b.CommandSeq <= 0 {
+		return nil
+	}
+	commandID := strings.TrimSpace(*b.CommandId)
+	var existing journalCommand
+	if err := scanJournalCommand(j.db.QueryRow(`SELECT `+journalColumns+` FROM commands WHERE command_id=?`, commandID), &existing); err != nil {
+		return nil
+	}
+	streamID := strings.TrimSpace(*b.StreamId)
+	seq := *b.CommandSeq
+	var head int64
+	if err := j.db.QueryRow(`SELECT head_seq FROM streams WHERE stream_id=?`, streamID).Scan(&head); err != nil {
+		head = 0
+	}
+	hash, _ := journalRequest(b, kind)
+	if existing.RequestHash != hash {
+		return &journalConflict{
+			Reason:       "request_hash_mismatch",
+			StreamID:     streamID,
+			ExpectedSeq:  head + 1,
+			ReceivedSeq:  seq,
+			HeadSeq:      head,
+			Existing:     &existing,
+			ExpectedHash: existing.RequestHash,
+			ReceivedHash: hash,
+		}
+	}
+	class := kindOperationClass(kind)
+	if class == classIdempotentMutation && (existing.Status == "succeeded" || existing.Status == "failed" || existing.Status == "timed_out" || existing.Status == "canceled") {
+		return &journalReplay{Existing: &existing}
+	}
+	if class == classIdempotentMutation && (existing.Status == "accepted" || existing.Status == "running" || existing.Status == "unknown") {
+		return &journalResume{Existing: &existing}
+	}
+	return &journalConflict{
+		Reason:      "duplicate_command_id",
+		StreamID:    streamID,
+		ExpectedSeq: head + 1,
+		ReceivedSeq: seq,
+		HeadSeq:     head,
+		Existing:    &existing,
+	}
+}
+
 func (j *commandJournal) beginWithStatus(b reqBody, kind, initialStatus string) (*journalHandle, error) {
 	if b.CommandId == nil || strings.TrimSpace(*b.CommandId) == "" {
 		return nil, errors.New("commandId is required")

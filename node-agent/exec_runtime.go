@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -156,6 +157,18 @@ func runCommand(spec commandSpec, timeout time.Duration, ctx context.Context, jo
 	cmd := buildCmd(spec)
 	defer abandonManagedCommandPreparation(cmd)
 
+	var stdinWriter io.WriteCloser
+	var stdinCloser *onceCloser
+	if spec.hasStdinData {
+		var pipeErr error
+		stdinWriter, pipeErr = commandStdinPipe(cmd)
+		if pipeErr != nil {
+			return execResult{Error: "stdin pipe: " + pipeErr.Error(), Reason: reasonError, JobId: jobId}
+		}
+		stdinCloser = newOnceCloser(stdinWriter)
+		defer stdinCloser.Close()
+	}
+
 	stdoutPipe, stdoutWriter, err := os.Pipe()
 	if err != nil {
 		return execResult{Error: err.Error(), Reason: reasonError, JobId: jobId}
@@ -196,6 +209,20 @@ func runCommand(spec commandSpec, timeout time.Duration, ctx context.Context, jo
 	defer cancel()
 	registerJob(jobId, commandId, tree, cancel, nil)
 	attached = true
+
+	if stdinCloser != nil {
+		go func(w io.Writer, closer *onceCloser, data []byte) {
+			defer closer.Close()
+			written := 0
+			for written < len(data) {
+				n, wErr := w.Write(data[written:])
+				if wErr != nil || n <= 0 {
+					return
+				}
+				written += n
+			}
+		}(stdinWriter, stdinCloser, spec.stdinData)
+	}
 
 	var stdout, stderr strings.Builder
 	outDone := make(chan textPreviewResult, 1)
@@ -247,8 +274,14 @@ func runCommand(spec commandSpec, timeout time.Duration, ctx context.Context, jo
 		case reasonCh <- reasonCanceled:
 		default:
 		}
+		if stdinCloser != nil {
+			_ = stdinCloser.Close()
+		}
 		tree.kill()
 		waitErr = <-waitCh
+	}
+	if stdinCloser != nil {
+		_ = stdinCloser.Close()
 	}
 	if timer != nil {
 		timer.Stop()
@@ -341,20 +374,54 @@ func commandFields(commandId, commandSessionId string) map[string]any {
 }
 
 func handleExec(b reqBody, cfg *config, ctx context.Context) (execResult, int) {
+	if b.SessionId != nil {
+		if errmsg, status := checkSessionAllowlistPolicyForOS(cfg, runtime.GOOS); status != 0 {
+			return execResult{Error: errmsg}, status
+		}
+	}
 	if errmsg, status := checkPreResolveAllowlist(cfg, b); status != 0 {
 		return execResult{Error: errmsg}, status
+	}
+	var sessLease *sessionLease
+	if b.SessionId != nil {
+		sessLease = b.admittedSessionLease
+		if sessLease == nil {
+			acquired, errPayload, status := acquireSessionAdmission(ctx, cfg, b, "exec", runtime.GOOS, resolveFallbackSessionWait(b))
+			if status != 0 {
+				msg, _ := errPayload["error"].(string)
+				return execResult{Error: msg}, status
+			}
+			sessLease = acquired
+		}
+		defer sessLease.Release()
+	}
+	stdinBytes, hasStdin, stdinErrPayload, stdinStatus := prepareOneShotStdin(b, stringOrDefault(b.SourceEncoding, "auto"))
+	if stdinStatus != 0 {
+		msg, _ := stdinErrPayload["error"].(string)
+		return execResult{Error: msg}, stdinStatus
 	}
 	spec, errmsg, status := resolveCommand(b)
 	if status != 0 {
 		return execResult{Error: errmsg}, status
 	}
-	cwd, errmsg, status := validateCwdWithConfig(cfg, spec.cwd)
-	if status != 0 {
-		return execResult{Error: errmsg}, status
-	}
-	spec.cwd = cwd
-	if errmsg, status := checkCommandAllowlist(cfg, b, spec); status != 0 {
-		return execResult{Error: errmsg}, status
+	spec.stdinData = stdinBytes
+	spec.hasStdinData = hasStdin
+
+	if sessLease != nil {
+		if errmsg, status := prepareSessionCommand(cfg, sessLease.s, b, &spec, runtime.GOOS); status != 0 {
+			spec.runCleanup()
+			return execResult{Error: errmsg}, status
+		}
+		defer spec.runCleanup()
+	} else {
+		cwd, errmsg, status := validateCwdWithConfig(cfg, spec.cwd)
+		if status != 0 {
+			return execResult{Error: errmsg}, status
+		}
+		spec.cwd = cwd
+		if errmsg, status := checkCommandAllowlist(cfg, b, spec); status != 0 {
+			return execResult{Error: errmsg}, status
+		}
 	}
 	timeout := resolveTimeout(b.Timeout)
 	// jobId: prefer the caller-supplied one; otherwise mint one so the unified
@@ -374,12 +441,21 @@ func handleExec(b reqBody, cfg *config, ctx context.Context) (execResult, int) {
 			releaseJobReservation(jobId)
 		}
 	}()
-	if cfg.journal != nil {
+	if sessLease != nil && !bindSessionActiveJob(sessLease, jobId, false) {
+		return execResult{Error: "session is closed"}, http.StatusConflict
+	}
+	if cfg != nil && cfg.journal != nil {
 		spec.capture = cfg.journal.capture("command", commandId, "foreground")
 		if spec.capture != nil && spec.capture.err != nil {
 			return execResult{Error: "result collection unavailable: " + spec.capture.err.Error(), Reason: reasonError}, http.StatusServiceUnavailable
 		}
 	}
 	handedToRunCommand = true
-	return withCommandIdentity(runCommand(spec, timeout, ctx, jobId, commandId), b), http.StatusOK
+	res := runCommand(spec, timeout, ctx, jobId, commandId)
+	if sessLease != nil {
+		if finStatus := finalizeForegroundSession(cfg, sessLease.s, &spec, &res); finStatus != http.StatusOK {
+			return withCommandIdentity(res, b), finStatus
+		}
+	}
+	return withCommandIdentity(res, b), http.StatusOK
 }
