@@ -8,14 +8,56 @@ import { HecatosToolRegistry } from "../runtime/tool-contract.ts";
 import { createGatewayServices } from "./runtime.ts";
 import { registerHecatosGatewayTools } from "./tools/index.ts";
 
-async function sources(dir: string): Promise<string[]> {
+const SKIP_DIRS = new Set(["node_modules", "dist", "test-helpers"]);
+const PROD_SCRIPT_EXTENSIONS = [".ts", ".mts", ".js", ".mjs", ".cjs"];
+
+async function sources(dir: string, extensions: readonly string[] = [".ts"]): Promise<string[]> {
   const result: string[] = [];
   for (const entry of await readdir(dir, { withFileTypes: true })) {
     const path = join(dir, entry.name);
-    if (entry.isDirectory()) result.push(...await sources(path));
-    else if (entry.name.endsWith(".ts") && !entry.name.endsWith(".test.ts")) result.push(path);
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+      result.push(...await sources(path, extensions));
+    } else if (
+      extensions.some((ext) => entry.name.endsWith(ext)) &&
+      !/\.(test|integration)\.[cm]?[jt]s$/.test(entry.name)
+    ) {
+      result.push(path);
+    }
   }
   return result;
+}
+
+function collectModuleSpecifiers(file: string, sourceText: string): string[] {
+  const tree = ts.createSourceFile(file, sourceText, ts.ScriptTarget.Latest, true);
+  const specifiers: string[] = [];
+  const pushIfStringLike = (node: ts.Node | undefined) => {
+    if (node && ts.isStringLiteralLike(node)) specifiers.push(node.text);
+  };
+  const walk = (node: ts.Node) => {
+    if ((ts.isImportDeclaration(node) || ts.isExportDeclaration(node)) && node.moduleSpecifier) {
+      pushIfStringLike(node.moduleSpecifier);
+    } else if (ts.isImportEqualsDeclaration(node) && ts.isExternalModuleReference(node.moduleReference)) {
+      pushIfStringLike(node.moduleReference.expression);
+    } else if (ts.isImportTypeNode(node) && ts.isLiteralTypeNode(node.argument)) {
+      pushIfStringLike(node.argument.literal);
+    } else if (ts.isCallExpression(node) && node.arguments.length > 0) {
+      const expr = node.expression;
+      const isDynamicImport = expr.kind === ts.SyntaxKind.ImportKeyword;
+      const isRequire = ts.isIdentifier(expr) && expr.text === "require";
+      const isRequireResolve =
+        ts.isPropertyAccessExpression(expr) &&
+        ts.isIdentifier(expr.expression) &&
+        expr.expression.text === "require" &&
+        expr.name.text === "resolve";
+      if (isDynamicImport || isRequire || isRequireResolve) {
+        pushIfStringLike(node.arguments[0]);
+      }
+    }
+    ts.forEachChild(node, walk);
+  };
+  walk(tree);
+  return specifiers;
 }
 
 test("gateway services have no circular dependencies or imports of the extension entry", async () => {
@@ -53,4 +95,47 @@ test("composition registers the 17 Node tools and adds session_wait without star
   assert.notEqual(a.commands, b.commands); assert.notEqual(a.watchers, b.watchers); assert.notEqual(a.onboarding, b.onboarding);
   assert.equal(a.onboarding.isRunning(), false); assert.equal(b.onboarding.isRunning(), false);
   assert.equal(a.watchers.snapshot().bgTimers, 0);
+});
+
+test("production control-plane sources never import from test-helpers/", async () => {
+  const controlPlaneRoot = resolve(import.meta.dirname, "..");
+  const testHelpersDir = join(controlPlaneRoot, "test-helpers");
+  const prodFiles = await sources(controlPlaneRoot, PROD_SCRIPT_EXTENSIONS);
+  assert.ok(prodFiles.length > 0, "expected production source files under control-plane/");
+  assert.ok(
+    prodFiles.some((file) => file.endsWith("bin/hecatos.mjs") || file.endsWith("bin\\hecatos.mjs")),
+    "expected CLI entrypoint bin/hecatos.mjs to be covered by boundary scan",
+  );
+  // Regression check: ensure collectModuleSpecifiers catches all import/require/type/template forms.
+  assert.deepEqual(
+    collectModuleSpecifiers(
+      "sample.ts",
+      [
+        'import { a } from "../test-helpers/a.ts";',
+        'export { b } from "../test-helpers/b.ts";',
+        'import c = require("../test-helpers/c.ts");',
+        'type D = import("../test-helpers/d.ts").WaitOptions;',
+        'const e = import(`../test-helpers/e.ts`);',
+        'const f = require("../test-helpers/f.ts");',
+        'const g = require.resolve("../test-helpers/g.ts");',
+      ].join("\n"),
+    ),
+    [
+      "../test-helpers/a.ts",
+      "../test-helpers/b.ts",
+      "../test-helpers/c.ts",
+      "../test-helpers/d.ts",
+      "../test-helpers/e.ts",
+      "../test-helpers/f.ts",
+      "../test-helpers/g.ts",
+    ],
+  );
+  for (const file of prodFiles) {
+    for (const specifier of collectModuleSpecifiers(file, await readFile(file, "utf8"))) {
+      if (!specifier.startsWith(".")) continue;
+      const target = resolve(dirname(file), specifier);
+      const isHelper = target === testHelpersDir || target.startsWith(`${testHelpersDir}/`) || target.startsWith(`${testHelpersDir}\\`);
+      assert.equal(isHelper, false, `production file ${file} must not import test helper ${specifier}`);
+    }
+  }
 });

@@ -3,11 +3,12 @@ import { execFileSync, spawn, type ChildProcess } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessageEventStream, type Api, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { freePort } from "../test-helpers/async.ts";
+import { ensureGoBinary } from "../test-helpers/go-binaries.ts";
 import { BrainClient } from "./client.ts";
 import { ManagedBrainHost } from "./host.ts";
 import { createBrainHostServer } from "./host-server.ts";
@@ -16,15 +17,6 @@ import type { LlmProvider } from "./llm-provider.ts";
 import { MCP_CTRL_SESSION_PREFIX, MCP_EXEC_SESSION_PREFIX } from "./mcp-fencing.ts";
 import { StageCommitUnavailableError } from "./stage-store.ts";
 import { createHecatosFetch } from "./tls-fetch.ts";
-
-async function freePort(): Promise<number> {
-  const socket = createServer();
-  socket.listen(0, "127.0.0.1");
-  await once(socket, "listening");
-  const port = (socket.address() as any).port;
-  await new Promise<void>((r) => socket.close(() => r()));
-  return port;
-}
 
 function generatePKI(dir: string): {
   caCert: string;
@@ -114,16 +106,8 @@ test(
       return;
     }
 
-    const brainBin = join(dir, process.platform === "win32" ? "brain-service.exe" : "brain-service");
-    const nodeBin = join(dir, process.platform === "win32" ? "node-agent.exe" : "node-agent");
-    execFileSync("go", ["build", "-o", brainBin, "./cmd/brain-service"], {
-      cwd: join(import.meta.dirname, "..", "..", "brain-service"),
-      stdio: "inherit",
-    });
-    execFileSync("go", ["build", "-o", nodeBin, "."], {
-      cwd: join(import.meta.dirname, "..", "..", "node-agent"),
-      stdio: "inherit",
-    });
+    const brainBin = ensureGoBinary("brain-service");
+    const nodeBin = ensureGoBinary("node-agent");
 
     const brainHttpPort = await freePort();
     const brainRaftPort = await freePort();
@@ -620,12 +604,10 @@ test(
   "3-node real Raft mTLS cluster end-to-end: peer-to-peer mTLS election, untrusted-CA rejection, and replicated writes over HTTPS mTLS",
   { timeout: 60_000 },
   async (t) => {
-    const repoRoot = join(import.meta.dirname, "..", "..");
     const dir = mkdtempSync(join(tmpdir(), "hecatos-3node-mtls-e2e-"));
     const pki = generatePKI(dir);
     const rogueDir = mkdtempSync(join(tmpdir(), "hecatos-3node-rogue-"));
     const roguePki = generatePKI(rogueDir);
-    const brainBin = join(dir, "brain-service");
     const children: ChildProcess[] = [];
 
     t.after(() => {
@@ -638,10 +620,7 @@ test(
       rmSync(rogueDir, { recursive: true, force: true });
     });
 
-    execFileSync("go", ["build", "-o", brainBin, "./cmd/brain-service"], {
-      cwd: join(repoRoot, "brain-service"),
-      stdio: "pipe",
-    });
+    const brainBin = ensureGoBinary("brain-service");
 
     const raftPorts = [await freePort(), await freePort(), await freePort()];
     const httpPorts = [await freePort(), await freePort(), await freePort()];
@@ -760,11 +739,7 @@ test(
       rmSync(dir, { recursive: true, force: true });
     });
 
-    const brainBin = join(dir, process.platform === "win32" ? "brain-service.exe" : "brain-service");
-    execFileSync("go", ["build", "-o", brainBin, "./cmd/brain-service"], {
-      cwd: join(import.meta.dirname, "..", "..", "brain-service"),
-      stdio: "inherit",
-    });
+    const brainBin = ensureGoBinary("brain-service");
 
     const token = "e2e-aminus-token";
     const masterKeyHex = randomBytes(32).toString("hex");
@@ -1006,11 +981,7 @@ test(
       rmSync(dir, { recursive: true, force: true });
     });
 
-    const brainBin = join(dir, process.platform === "win32" ? "brain-service.exe" : "brain-service");
-    execFileSync("go", ["build", "-o", brainBin, "./cmd/brain-service"], {
-      cwd: join(import.meta.dirname, "..", "..", "brain-service"),
-      stdio: "inherit",
-    });
+    const brainBin = ensureGoBinary("brain-service");
 
     const token = "e2e-oauth-dur-token";
     const masterKeyHex = randomBytes(32).toString("hex");

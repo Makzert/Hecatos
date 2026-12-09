@@ -1,14 +1,15 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
 import { callNode } from "../gateway/node-client.ts";
+import { freePort, waitForValue } from "../test-helpers/async.ts";
+import { ensureGoBinary } from "../test-helpers/go-binaries.ts";
 import { startEmbeddedBrain } from "./embedded-brain.ts";
 import { ManagedBrainHost } from "./host.ts";
 import { HttpStageStore } from "./http-stage-store.ts";
@@ -28,28 +29,8 @@ const model: Model<any> = {
   maxTokens: 1000,
 };
 
-async function freePort(): Promise<number> {
-  const socket = createServer();
-  socket.listen(0, "127.0.0.1");
-  await once(socket, "listening");
-  const value = (socket.address() as any).port;
-  await new Promise<void>((r) => socket.close(() => r()));
-  return value;
-}
-
-async function until<T>(fn: () => Promise<T | undefined>, timeoutMs = 15_000): Promise<T> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    try {
-      const value = await fn();
-      if (value !== undefined) return value;
-    } catch {
-      // Retry until deadline
-    }
-    await new Promise((r) => setTimeout(r, 40));
-  }
-  throw new Error("chaos integration condition timed out");
-}
+const until = <T>(fn: () => Promise<T | undefined>, timeoutMs = 15_000) =>
+  waitForValue(fn, { timeoutMs, intervalMs: 40, description: "chaos integration condition" });
 
 async function spawnNodeAgent(binary: string, dataDir: string, token: string): Promise<{ child: ChildProcess; url: string }> {
   const child = spawn(binary, ["--host", "127.0.0.1", "--port", "0", "--state-dir", dataDir, "--token", token], {
@@ -85,16 +66,8 @@ async function spawnNodeAgent(binary: string, dataDir: string, token: string): P
 
 test("multi-process chaos: 3-replica brain-service leader SIGKILL + real node-agent SIGKILL + embedded 1-node brain-service crash recovery", { timeout: 90_000 }, async () => {
   const dir = mkdtempSync(join(tmpdir(), "hecatos-chaos-integration-"));
-  const brainBin = join(dir, process.platform === "win32" ? "brain-service.exe" : "brain-service");
-  const nodeBin = join(dir, process.platform === "win32" ? "node-agent.exe" : "node-agent");
-  execFileSync("go", ["build", "-o", brainBin, "./cmd/brain-service"], {
-    cwd: join(import.meta.dirname, "../../brain-service"),
-    stdio: "pipe",
-  });
-  execFileSync("go", ["build", "-o", nodeBin, "."], {
-    cwd: join(import.meta.dirname, "../../node-agent"),
-    stdio: "pipe",
-  });
+  const brainBin = ensureGoBinary("brain-service");
+  const nodeBin = ensureGoBinary("node-agent");
 
   const brainServices: ChildProcess[] = [];
   let nodeProc: { child: ChildProcess; url: string } | undefined;

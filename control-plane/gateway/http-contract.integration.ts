@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { AddressInfo } from "node:net";
@@ -7,6 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { withNodeFenceToken } from "../brain/managed-runtime.ts";
+import { ensureGoBinary } from "../test-helpers/go-binaries.ts";
 import { createGatewayServer } from "./gateway-server.ts";
 import { callNode, callNodeBestEffortCancel, nodeFailureKind, NodeHttpError } from "./node-client.ts";
 import { createGatewayServices } from "./runtime.ts";
@@ -86,11 +87,7 @@ test("real HTTP contract: TS gateway + /mcp <-> real Go node-agent (tools, --all
   let gateway: ReturnType<typeof createGatewayServer> | undefined;
 
   try {
-    const binary = join(dir, process.platform === "win32" ? "node-agent.exe" : "node-agent");
-    execFileSync("go", ["build", "-o", binary, "."], {
-      cwd: join(import.meta.dirname, "../../node-agent"),
-      stdio: "pipe",
-    });
+    const binary = ensureGoBinary("node-agent");
 
     const sandboxDir = join(dir, "sandbox");
     const outsideDir = join(dir, "outside");
@@ -283,11 +280,7 @@ test("real Go node-agent <-> TS gateway/MCP: mutation queue, seq reuse, concurre
   let gateway: ReturnType<typeof createGatewayServer> | undefined;
 
   try {
-    const binary = join(dir, process.platform === "win32" ? "node-agent.exe" : "node-agent");
-    execFileSync("go", ["build", "-o", binary, "."], {
-      cwd: join(import.meta.dirname, "../../node-agent"),
-      stdio: "pipe",
-    });
+    const binary = ensureGoBinary("node-agent");
 
     const openDir = join(dir, "open-data");
     mkdirSync(openDir, { recursive: true });
@@ -918,11 +911,7 @@ test("real Go node-agent (--fence-cluster-id) <-> TS end-to-end x-hecatos-fence 
   let fencedNode: RunningNodeAgent | undefined;
 
   try {
-    const binary = join(dir, process.platform === "win32" ? "node-agent.exe" : "node-agent");
-    execFileSync("go", ["build", "-o", binary, "."], {
-      cwd: join(import.meta.dirname, "../../node-agent"),
-      stdio: "pipe",
-    });
+    const binary = ensureGoBinary("node-agent");
 
     // 0. Invalid empty --fence-cluster-id fails fast at startup with exit code 2.
     const invalidCluster = spawnSync(

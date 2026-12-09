@@ -16,6 +16,7 @@
     "gateway/**/*.ts",
     "runtime/**/*.ts",
     "subagents/**/*.ts",
+    "test-helpers/**/*.ts",
     "node-client.test.ts",
     "node-gateway.ts",
     "node-gateway.fixtures.test.ts",

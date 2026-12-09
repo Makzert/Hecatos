@@ -1,111 +1,29 @@
 import assert from "node:assert/strict";
 import { randomBytes } from "node:crypto";
-import { once } from "node:events";
-import { existsSync } from "node:fs";
-import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
-import http from "node:http";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import type { Api, AssistantMessage, Model } from "@earendil-works/pi-ai";
-import { createAssistantMessageEventStream, ModelsError } from "@earendil-works/pi-ai";
-import type { NodeConfig } from "../gateway/node-client.ts";
-import { setNodesConfigProvider } from "../gateway/nodes-config.ts";
+import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
 import { AppliedFeed } from "./applied-feed.ts";
 import { convertHistoryToLlmMessages } from "./brain-session.ts";
-import { appendUntrustedRemoteEventRule, UNTRUSTED_REMOTE_EVENT_RULE } from "../hecatos-context.ts";
 import { CommittedProjection, committedMessageReceipt, formalMessageId } from "./committed-projection.ts";
 import { createBrainHostServer, ManagedBrainHost } from "./host.ts";
 import { MemoryBrainStageStore } from "./memory-brain-store.ts";
-import { decryptCredentialRecord } from "./llm-provider.ts";
-import type { LlmProvider } from "./llm-provider.ts";
 import { StageCoordinator } from "./stage-coordinator.ts";
-import { MemoryStageStore, StageCommitUnavailableError, StageConflictError, stageHash, type CommittedStage, type Stage } from "./stage-store.ts";
+import { MemoryStageStore, StageConflictError } from "./stage-store.ts";
 import { getSharedGatewayServices } from "../node-gateway.ts";
-import { withToolStageContext } from "./managed-runtime.ts";
-import { bgRetentionHoldId } from "../gateway/watchers/bg-format.ts";
+import { waitForCondition } from "../test-helpers/async.ts";
+import {
+  makeAssistantReply,
+  makeCommitted,
+  makeFakeLlmProvider,
+  makeStage,
+  TEST_MODEL,
+} from "../test-helpers/brain-fixtures.ts";
 
-const TEST_MODEL: Model<Api> = {
-  id: "claude-test",
-  name: "Claude Test",
-  provider: "anthropic",
-  api: "anthropic-messages",
-  baseUrl: "http://127.0.0.1:1",
-  reasoning: true,
-  input: ["text"],
-  cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-  contextWindow: 128_000,
-  maxTokens: 4096,
-};
-
-function makeAssistantReply(text: string): AssistantMessage {
-  return {
-    role: "assistant",
-    content: [{ type: "text", text }],
-    api: TEST_MODEL.api,
-    provider: TEST_MODEL.provider,
-    model: TEST_MODEL.id,
-    usage: { input: 10, output: 10, cacheRead: 0, cacheWrite: 0, totalTokens: 20, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-    stopReason: "stop",
-    timestamp: Date.now(),
-  };
-}
-
-function makeFakeLlmProvider(onStream?: (context: any) => string): LlmProvider {
-  return {
-    getModel: (provider, id) => (provider === TEST_MODEL.provider && id === TEST_MODEL.id ? TEST_MODEL : undefined),
-    listModels: () => [TEST_MODEL],
-    listAvailableModels: async () => [TEST_MODEL],
-    checkAuth: async () => true,
-    getAuth: async () => undefined,
-    getSupportedThinkingLevels: () => ["off", "low", "medium", "high"],
-    stream: (_model, context) => {
-      const stream = createAssistantMessageEventStream();
-      queueMicrotask(() => {
-        const text = onStream ? onStream(context) : "ok";
-        const msg = makeAssistantReply(text);
-        stream.push({ type: "start", partial: msg });
-        stream.push({ type: "done", reason: "stop", message: msg });
-      });
-      return stream;
-    },
-  };
-}
-
-function makeStage(
-  sessionId: string,
-  stageId: string,
-  kind: Stage["kind"],
-  payload: unknown,
-  historyDelta?: unknown,
-): Stage {
-  const base: Omit<Stage, "contentHash"> = {
-    schemaVersion: 1,
-    stageId,
-    sessionId,
-    branchId: "main",
-    kind,
-    payload,
-    ...(historyDelta !== undefined ? { historyDelta } : {}),
-  };
-  return { ...base, contentHash: stageHash(base) };
-}
-
-function makeCommitted(stage: Stage, index: number): CommittedStage {
-  return {
-    stage,
-    receipt: { stageId: stage.stageId, index, term: 1, head: index, contentHash: stage.contentHash },
-  };
-}
-
-async function waitFor(predicate: () => boolean | Promise<boolean>, timeoutMs = 4000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (await predicate()) return;
-    await new Promise((r) => setTimeout(r, 20));
-  }
-  throw new Error("timed out waiting for condition");
-}
+const waitFor = (predicate: () => boolean | Promise<boolean>, timeoutMs = 4_000) =>
+  waitForCondition(predicate, { timeoutMs, intervalMs: 20 });
 
 
 test("P0-1 & P0-5: CommittedProjection places summaryMessage at history[0], preserves CompactedBaseConfig, and exempts superseded checkpoints", () => {

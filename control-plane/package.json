@@ -13,14 +13,14 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit --strict -p tsconfig.json",
-    "test": "tsx --test node-client.test.ts node-gateway.test.ts node-gateway.fixtures.test.ts hecatos-context.test.ts runtime/*.test.ts subagents/*.test.ts brain/*.test.ts cli/*.test.ts gateway/*.test.ts gateway/watchers/*.test.ts",
+    "test": "node test-helpers/run-tests.mjs unit",
     "hecatos": "tsx cli/hecatos-cli.ts",
     "gateway": "tsx brain/host.ts --gateway-only",
     "brain:host": "tsx brain/host.ts",
     "brain:host:local": "tsx brain/host.ts --local",
     "brain:client": "tsx brain/client.ts",
-    "test:brain:integration": "tsx --test brain/*.integration.ts",
-    "test:gateway:integration": "tsx --test gateway/*.integration.ts"
+    "test:brain:integration": "node test-helpers/run-tests.mjs brain-integration",
+    "test:gateway:integration": "node test-helpers/run-tests.mjs gateway-integration"
   },
   "dependencies": {
     "@earendil-works/pi-ai": "0.84.2",

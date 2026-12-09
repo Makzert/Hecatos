@@ -1,14 +1,15 @@
 import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
-import { spawn, execFileSync, type ChildProcess } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createServer } from "node:net";
 import { createServer as httpServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createAssistantMessageEventStream, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { freePort, waitForValue } from "../test-helpers/async.ts";
+import { ensureGoBinary } from "../test-helpers/go-binaries.ts";
 import { ManagedBrainHost } from "./host.ts";
 import { HttpStageStore } from "./http-stage-store.ts";
 import { createStubLlmProvider } from "./llm-provider.ts";
@@ -17,15 +18,9 @@ import { StageCoordinator } from "./stage-coordinator.ts";
 const model: Model<any> = { id: "integration", name: "Integration", api: "openai-completions", provider: "integration",
   baseUrl: "https://invalid.local", reasoning: false, input: ["text"], cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, contextWindow: 32000, maxTokens: 1000 };
 
-async function port(): Promise<number> {
-  const socket = createServer(); socket.listen(0, "127.0.0.1"); await once(socket, "listening");
-  const value = (socket.address() as any).port; await new Promise<void>((resolve) => socket.close(() => resolve())); return value;
-}
-async function until<T>(fn: () => Promise<T | undefined>, timeout = 12000): Promise<T> {
-  const deadline = Date.now() + timeout;
-  while (Date.now() < deadline) { try { const value = await fn(); if (value !== undefined) return value; } catch {} await new Promise((r) => setTimeout(r, 30)); }
-  throw new Error("integration condition timed out");
-}
+const port = freePort;
+const until = <T>(fn: () => Promise<T | undefined>, timeoutMs = 12_000) =>
+  waitForValue(fn, { timeoutMs, description: "integration condition" });
 function answer(context: any, onModel: (context: any) => void, toolCall?: { id: string; name: string; arguments: any }) {
   onModel(context);
   const stream = createAssistantMessageEventStream();
@@ -38,9 +33,8 @@ function answer(context: any, onModel: (context: any) => void, toolCall?: { id: 
 
 test("three Raft replicas drive Pi, preserve admission and recover Node writes after leader death", { timeout: 90000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "hecatos-host-integration-"));
-  const binary = join(directory, "brain-service");
+  const binary = ensureGoBinary("brain-service");
   const clusterId=randomUUID();
-  execFileSync("go", ["build", "-o", binary, "./cmd/brain-service"], { cwd: join(import.meta.dirname, "../../brain-service"), stdio: "pipe" });
   const peers = [];
   for (let i = 0; i < 3; i++) peers.push({ id: `replica-${i}`, raftAddress: `127.0.0.1:${await port()}`, httpUrl: `http://127.0.0.1:${await port()}` });
   for (let i = 0; i < 3; i++) await writeFile(join(directory, `config-${i}.json`), JSON.stringify({ clusterId, replicaId: peers[i].id,
