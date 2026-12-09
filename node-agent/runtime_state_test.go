@@ -1,10 +1,7 @@
 package main
 
 import (
-	"bytes"
-	"encoding/json"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -13,36 +10,6 @@ import (
 	"testing"
 	"time"
 )
-
-func postJSONWithToken(t *testing.T, baseURL, token, route string, payload any) (int, map[string]any) {
-	t.Helper()
-	raw, err := json.Marshal(payload)
-	if err != nil {
-		t.Fatalf("marshal %s payload: %v", route, err)
-	}
-	req, err := http.NewRequest(http.MethodPost, baseURL+route, bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("new request %s: %v", route, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("POST %s: %v", route, err)
-	}
-	defer resp.Body.Close()
-	bodyBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read %s body: %v", route, err)
-	}
-	var out map[string]any
-	if len(bodyBytes) > 0 {
-		if err := json.Unmarshal(bodyBytes, &out); err != nil {
-			t.Fatalf("unmarshal %s (%d: %s): %v", route, resp.StatusCode, string(bodyBytes), err)
-		}
-	}
-	return resp.StatusCode, out
-}
 
 func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 	cfgA := &config{token: "tok-a", runtime: newNodeRuntimeState()}
@@ -57,16 +24,16 @@ func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 	dirB := t.TempDir()
 
 	// 1. Sessions created via HTTP in srvA must not be visible in srvB.
-	code, resA := postJSONWithToken(t, srvA.URL, cfgA.token, "/session/create", map[string]any{"cwd": dirA})
+	code, resA := postTestJSONURL(t, srvA.URL, cfgA.token, "/session/create", map[string]any{"cwd": dirA})
 	if code != http.StatusOK {
 		t.Fatalf("srvA /session/create = %d (%v)", code, resA)
 	}
 	sidA, _ := resA["sessionId"].(string)
-	codeB, _ := postJSONWithToken(t, srvB.URL, cfgB.token, "/session/close", map[string]any{"sessionId": sidA})
+	codeB, _ := postTestJSONURL(t, srvB.URL, cfgB.token, "/session/close", map[string]any{"sessionId": sidA})
 	if codeB != http.StatusNotFound {
 		t.Fatalf("srvB /session/close for srvA session = %d, want 404", codeB)
 	}
-	_, _ = postJSONWithToken(t, srvA.URL, cfgA.token, "/session/close", map[string]any{"sessionId": sidA})
+	_, _ = postTestJSONURL(t, srvA.URL, cfgA.token, "/session/close", map[string]any{"sessionId": sidA})
 
 	// 2. Expired upload slots in cfgA must be reaped on demand by HTTP /transfer/upload/start.
 	expiredAt := time.Now().Add(-time.Hour)
@@ -83,7 +50,7 @@ func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 		}
 	}
 	uploadTarget := filepath.Join(dirA, "fresh-upload.bin")
-	upCode, upRes := postJSONWithToken(t, srvA.URL, cfgA.token, "/transfer/upload/start", map[string]any{
+	upCode, upRes := postTestJSONURL(t, srvA.URL, cfgA.token, "/transfer/upload/start", map[string]any{
 		"path":       uploadTarget,
 		"totalBytes": 0,
 	})
@@ -108,13 +75,13 @@ func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 	}
 
 	// srvA text HTTP operations fail with 429 text_capacity_exhausted...
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/read", map[string]any{"path": fileA, "text": true}); c != http.StatusTooManyRequests || r["errorCode"] != "text_capacity_exhausted" {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/read", map[string]any{"path": fileA, "text": true}); c != http.StatusTooManyRequests || r["errorCode"] != "text_capacity_exhausted" {
 		t.Fatalf("srvA /read (text) under exhausted cfgA credits = %d (%v), want 429 text_capacity_exhausted", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/write", map[string]any{"path": fileA, "content": "blocked"}); c != http.StatusTooManyRequests || r["errorCode"] != "text_capacity_exhausted" {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/write", map[string]any{"path": fileA, "content": "blocked"}); c != http.StatusTooManyRequests || r["errorCode"] != "text_capacity_exhausted" {
 		t.Fatalf("srvA /write (utf8) under exhausted cfgA credits = %d (%v), want 429 text_capacity_exhausted", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/edit", map[string]any{
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/edit", map[string]any{
 		"path":  fileA,
 		"edits": []map[string]string{{"oldText": "old", "newText": "new-longer-content"}},
 	}); c != http.StatusTooManyRequests || r["errorCode"] != "text_capacity_exhausted" {
@@ -122,16 +89,16 @@ func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 	}
 
 	// ...while srvB text HTTP operations succeed and defaultRuntimeState remains untouched!
-	if c, r := postJSONWithToken(t, srvB.URL, cfgB.token, "/read", map[string]any{"path": fileB, "text": true}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvB.URL, cfgB.token, "/read", map[string]any{"path": fileB, "text": true}); c != http.StatusOK {
 		t.Fatalf("srvB /read (text) = %d (%v), want 200", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvB.URL, cfgB.token, "/edit", map[string]any{
+	if c, r := postTestJSONURL(t, srvB.URL, cfgB.token, "/edit", map[string]any{
 		"path":  fileB,
 		"edits": []map[string]string{{"oldText": "old", "newText": "updated"}},
 	}); c != http.StatusOK {
 		t.Fatalf("srvB /edit = %d (%v), want 200", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvB.URL, cfgB.token, "/write", map[string]any{"path": fileB, "content": "bravo final"}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvB.URL, cfgB.token, "/write", map[string]any{"path": fileB, "content": "bravo final"}); c != http.StatusOK {
 		t.Fatalf("srvB /write = %d (%v), want 200", c, r)
 	}
 	if got := defaultRuntimeState.textCredits.Load(); got != 0 {
@@ -161,25 +128,25 @@ func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 		}
 	}()
 
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/write", map[string]any{"path": fileA, "content": "hello world"}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/write", map[string]any{"path": fileA, "content": "hello world"}); c != http.StatusOK {
 		t.Fatalf("srvA /write blocked or failed: %d (%v)", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/edit", map[string]any{
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/edit", map[string]any{
 		"path":  fileA,
 		"edits": []map[string]string{{"oldText": "world", "newText": "hecatos"}},
 	}); c != http.StatusOK {
 		t.Fatalf("srvA /edit blocked or failed: %d (%v)", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/fs/cp", map[string]any{"src": fileA, "dst": cpTarget}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/fs/cp", map[string]any{"src": fileA, "dst": cpTarget}); c != http.StatusOK {
 		t.Fatalf("srvA /fs/cp blocked or failed: %d (%v)", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/fs/mv", map[string]any{"src": cpTarget, "dst": mvTarget}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/fs/mv", map[string]any{"src": cpTarget, "dst": mvTarget}); c != http.StatusOK {
 		t.Fatalf("srvA /fs/mv blocked or failed: %d (%v)", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/fs/rm", map[string]any{"path": mvTarget}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/fs/rm", map[string]any{"path": mvTarget}); c != http.StatusOK {
 		t.Fatalf("srvA /fs/rm blocked or failed: %d (%v)", c, r)
 	}
-	if c, r := postJSONWithToken(t, srvA.URL, cfgA.token, "/transfer/upload/commit", map[string]any{"uploadId": uploadID}); c != http.StatusOK {
+	if c, r := postTestJSONURL(t, srvA.URL, cfgA.token, "/transfer/upload/commit", map[string]any{"uploadId": uploadID}); c != http.StatusOK {
 		t.Fatalf("srvA /transfer/upload/commit blocked or failed: %d (%v)", c, r)
 	}
 
@@ -188,7 +155,7 @@ func TestIsolatedNodeRuntimeStateOverHTTP(t *testing.T) {
 	unlockCfgA := cfgA.runtimeState().writeLocks.LockKey(keyFileA)
 	writeDone := make(chan int, 1)
 	go func() {
-		c, _ := postJSONWithToken(t, srvA.URL, cfgA.token, "/write", map[string]any{"path": fileA, "content": "serialized"})
+		c, _ := postTestJSONURL(t, srvA.URL, cfgA.token, "/write", map[string]any{"path": fileA, "content": "serialized"})
 		writeDone <- c
 	}()
 

@@ -4,10 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"os"
 	"os/exec"
@@ -141,34 +139,6 @@ func (a *runningAgent) killNow(t *testing.T) {
 	}
 }
 
-func doAgentPost(t *testing.T, baseURL, token, path string, body any) (int, map[string]any) {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatalf("marshal %s: %v", path, err)
-	}
-	req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(raw))
-	if err != nil {
-		t.Fatalf("new request %s: %v", path, err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatalf("POST %s failed: %v", path, err)
-	}
-	defer resp.Body.Close()
-	respBytes, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatalf("read response %s: %v", path, err)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(respBytes, &out); err != nil {
-		t.Fatalf("unmarshal %s (%d): %v body=%q", path, resp.StatusCode, err, string(respBytes))
-	}
-	return resp.StatusCode, out
-}
-
 func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	bin := buildNodeAgentBinary(t)
 	stateDir := t.TempDir()
@@ -189,7 +159,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		bgCmd = "echo crash-marker-stdout & ping -n 60 127.0.0.1 >nul"
 	}
-	code, bgStart := doAgentPost(t, agent1.baseURL, token, "/bg/start", map[string]any{
+	code, bgStart := postTestJSONURL(t, agent1.baseURL, token, "/bg/start", map[string]any{
 		"command":    bgCmd,
 		"streamId":   "stream-bg-crash",
 		"commandId":  "cmd-bg-crash-1",
@@ -211,14 +181,14 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	var bgResultID string
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		stCode, stBody := doAgentPost(t, agent1.baseURL, token, "/command/status", map[string]any{
+		stCode, stBody := postTestJSONURL(t, agent1.baseURL, token, "/command/status", map[string]any{
 			"commandId": "cmd-bg-crash-1",
 		})
 		if stCode == http.StatusOK {
 			if ref, ok := stBody["resultRef"].(map[string]any); ok {
 				if id, ok := ref["id"].(string); ok && id != "" {
 					bgResultID = id
-					rCode, rBody := doAgentPost(t, agent1.baseURL, token, "/result/read", map[string]any{
+					rCode, rBody := postTestJSONURL(t, agent1.baseURL, token, "/result/read", map[string]any{
 						"resultId": id,
 						"section":  "stdout",
 						"offset":   0,
@@ -247,7 +217,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 		"commandId":  "cmd-upload-crash-1",
 		"commandSeq": 1,
 	}
-	code, upStart := doAgentPost(t, agent1.baseURL, token, "/transfer/upload/start", uploadStartReq)
+	code, upStart := postTestJSONURL(t, agent1.baseURL, token, "/transfer/upload/start", uploadStartReq)
 	if code != http.StatusOK {
 		t.Fatalf("/transfer/upload/start status=%d body=%#v", code, upStart)
 	}
@@ -257,7 +227,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	}
 
 	partData := []byte("partial-chunk-before-kill")
-	code, upPart := doAgentPost(t, agent1.baseURL, token, "/transfer/upload/part", map[string]any{
+	code, upPart := postTestJSONURL(t, agent1.baseURL, token, "/transfer/upload/part", map[string]any{
 		"uploadId": uploadID,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString(partData),
@@ -285,7 +255,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 		{"stream-bg-crash", "cmd-bg-crash-1"},
 		{"stream-upload-crash", "cmd-upload-crash-1"},
 	} {
-		code, head := doAgentPost(t, agent2.baseURL, token, "/command/head", map[string]any{
+		code, head := postTestJSONURL(t, agent2.baseURL, token, "/command/head", map[string]any{
 			"streamId": tc.streamID,
 		})
 		if code != http.StatusOK {
@@ -301,14 +271,14 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	}
 
 	// 6. Assert /result/status is incomplete & captureComplete=false, and /result/read returns persisted chunks.
-	code, resStatus := doAgentPost(t, agent2.baseURL, token, "/result/status", map[string]any{
+	code, resStatus := postTestJSONURL(t, agent2.baseURL, token, "/result/status", map[string]any{
 		"resultId": bgResultID,
 	})
 	if code != http.StatusOK || resStatus["state"] != "incomplete" || resStatus["captureComplete"] != false {
 		t.Fatalf("/result/status status=%d body=%#v, want 200 incomplete captureComplete=false", code, resStatus)
 	}
 
-	code, resRead := doAgentPost(t, agent2.baseURL, token, "/result/read", map[string]any{
+	code, resRead := postTestJSONURL(t, agent2.baseURL, token, "/result/read", map[string]any{
 		"resultId": bgResultID,
 		"section":  "stdout",
 		"offset":   0,
@@ -322,21 +292,21 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	}
 
 	// 7. Assert /transfer/upload/status returns 404 and duplicate /transfer/upload/start returns 409.
-	code, upStatus := doAgentPost(t, agent2.baseURL, token, "/transfer/upload/status", map[string]any{
+	code, upStatus := postTestJSONURL(t, agent2.baseURL, token, "/transfer/upload/status", map[string]any{
 		"uploadId": uploadID,
 	})
 	if code != http.StatusNotFound {
 		t.Fatalf("/transfer/upload/status after crash got %d, want 404: %#v", code, upStatus)
 	}
 
-	code, dupStart := doAgentPost(t, agent2.baseURL, token, "/transfer/upload/start", uploadStartReq)
+	code, dupStart := postTestJSONURL(t, agent2.baseURL, token, "/transfer/upload/start", uploadStartReq)
 	if code != http.StatusConflict {
 		t.Fatalf("duplicate /transfer/upload/start after crash got %d, want 409: %#v", code, dupStart)
 	}
 
 	// 8. Assert /command/reconcile rejects "succeeded" and "unknown", accepts expectedStatus="unknown" + reconcileStatus="canceled".
 	for _, badStatus := range []string{"succeeded", "unknown"} {
-		code, rec := doAgentPost(t, agent2.baseURL, token, "/command/reconcile", map[string]any{
+		code, rec := postTestJSONURL(t, agent2.baseURL, token, "/command/reconcile", map[string]any{
 			"commandId":       "cmd-bg-crash-1",
 			"expectedStatus":  "unknown",
 			"reconcileStatus": badStatus,
@@ -348,7 +318,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	}
 
 	for _, cmdID := range []string{"cmd-bg-crash-1", "cmd-upload-crash-1"} {
-		code, rec := doAgentPost(t, agent2.baseURL, token, "/command/reconcile", map[string]any{
+		code, rec := postTestJSONURL(t, agent2.baseURL, token, "/command/reconcile", map[string]any{
 			"commandId":       cmdID,
 			"expectedStatus":  "unknown",
 			"reconcileStatus": "canceled",
@@ -360,7 +330,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	}
 
 	// 9. After reconciliation, new commandId + next commandSeq execute and commit cleanly.
-	code, execRes := doAgentPost(t, agent2.baseURL, token, "/exec", map[string]any{
+	code, execRes := postTestJSONURL(t, agent2.baseURL, token, "/exec", map[string]any{
 		"command":    "echo recovered-ok",
 		"streamId":   "stream-bg-crash",
 		"commandId":  "cmd-bg-after-2",
@@ -372,7 +342,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 
 	finalPath := filepath.Join(workDir, "recovered-upload.txt")
 	finalData := []byte("clean-after")
-	code, up2Start := doAgentPost(t, agent2.baseURL, token, "/transfer/upload/start", map[string]any{
+	code, up2Start := postTestJSONURL(t, agent2.baseURL, token, "/transfer/upload/start", map[string]any{
 		"path":       finalPath,
 		"totalBytes": len(finalData),
 		"streamId":   "stream-upload-crash",
@@ -383,7 +353,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 		t.Fatalf("post-reconcile /transfer/upload/start status=%d body=%#v", code, up2Start)
 	}
 	up2ID := up2Start["uploadId"].(string)
-	code, up2Part := doAgentPost(t, agent2.baseURL, token, "/transfer/upload/part", map[string]any{
+	code, up2Part := postTestJSONURL(t, agent2.baseURL, token, "/transfer/upload/part", map[string]any{
 		"uploadId": up2ID,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString(finalData),
@@ -391,7 +361,7 @@ func TestSubprocessCrashRecoveryAndReconciliation(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("post-reconcile /transfer/upload/part status=%d body=%#v", code, up2Part)
 	}
-	code, up2Commit := doAgentPost(t, agent2.baseURL, token, "/transfer/upload/commit", map[string]any{
+	code, up2Commit := postTestJSONURL(t, agent2.baseURL, token, "/transfer/upload/commit", map[string]any{
 		"uploadId": up2ID,
 	})
 	if code != http.StatusOK {

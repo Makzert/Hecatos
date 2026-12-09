@@ -483,7 +483,7 @@ func TestCommandHeadFiveTierPriority(t *testing.T) {
 
 	queryHeadBlocked := func(stream string) map[string]any {
 		t.Helper()
-		code, body := postMapJSON(t, srv, "tok", "/command/head", map[string]any{"streamId": stream})
+		code, body := postTestJSONURL(t, srv.URL, "tok", "/command/head", map[string]any{"streamId": stream})
 		if code != http.StatusOK {
 			t.Fatalf("/command/head %s status=%d body=%+v", stream, code, body)
 		}
@@ -683,7 +683,7 @@ func TestMutationQueueDetachedEndpointsRejectDuringDrainBeforeJournaling(t *test
 	// Create a session before draining so we can test detached /session/exec during drain.
 	var sessID string
 	if runtime.GOOS != "windows" {
-		code, sessRes := postMapJSON(t, srv, "test-token", "/session/create", map[string]any{
+		code, sessRes := postTestJSONURL(t, srv.URL, "test-token", "/session/create", map[string]any{
 			"streamId":         "drain-setup-stream",
 			"commandId":        "drain-sess-create-1",
 			"commandSessionId": "sess-drain",
@@ -699,7 +699,7 @@ func TestMutationQueueDetachedEndpointsRejectDuringDrainBeforeJournaling(t *test
 	cfg.mutationQueue.Drain("node-agent shutting down")
 
 	// 1. Detached /exec must return 409 node_draining BEFORE journaling.
-	code, res := postMapJSON(t, srv, "test-token", "/exec", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "test-token", "/exec", map[string]any{
 		"command":          "echo should-not-run",
 		"mutationLane":     "detached",
 		"streamId":         "drain-stream",
@@ -723,7 +723,7 @@ func TestMutationQueueDetachedEndpointsRejectDuringDrainBeforeJournaling(t *test
 		if lane != "" {
 			body["mutationLane"] = lane
 		}
-		code, res = postMapJSON(t, srv, "test-token", "/bg/start", body)
+		code, res = postTestJSONURL(t, srv.URL, "test-token", "/bg/start", body)
 		if code != http.StatusConflict || res["errorCode"] != "node_draining" {
 			t.Fatalf("/bg/start (lane=%q) during drain got %d %+v, want 409 node_draining", lane, code, res)
 		}
@@ -731,7 +731,7 @@ func TestMutationQueueDetachedEndpointsRejectDuringDrainBeforeJournaling(t *test
 
 	// 3. Detached /session/exec must return 409 node_draining BEFORE journaling.
 	if sessID != "" {
-		code, res = postMapJSON(t, srv, "test-token", "/session/exec", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "test-token", "/session/exec", map[string]any{
 			"sessionId":        sessID,
 			"command":          "echo should-not-run",
 			"mutationLane":     "detached",
@@ -746,7 +746,7 @@ func TestMutationQueueDetachedEndpointsRejectDuringDrainBeforeJournaling(t *test
 	}
 
 	// Verify ZERO journal pollution on drain-stream.
-	headCode, head := postMapJSON(t, srv, "test-token", "/command/head", map[string]any{"streamId": "drain-stream"})
+	headCode, head := postTestJSONURL(t, srv.URL, "test-token", "/command/head", map[string]any{"streamId": "drain-stream"})
 	if headCode != http.StatusOK || head["headSeq"] != float64(0) {
 		t.Fatalf("draining rejections polluted journal headSeq: %d %+v", headCode, head)
 	}
@@ -772,7 +772,7 @@ func TestMutationQueueBgStartLeaseReleasedBeforeDoneObserved(t *testing.T) {
 	seq := 0
 	for iter := 0; iter < 15; iter++ {
 		seq++
-		code, startRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+		code, startRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 			"command":          "echo fast-done",
 			"mutationLane":     "exclusive",
 			"streamId":         "bg-release-order-stream",
@@ -789,7 +789,7 @@ func TestMutationQueueBgStartLeaseReleasedBeforeDoneObserved(t *testing.T) {
 		deadline := time.Now().Add(5 * time.Second)
 		observedDone := false
 		for time.Now().Before(deadline) {
-			stCode, stRes := postMapJSON(t, srv, "test-token", "/bg/status", map[string]any{"bgId": bgID})
+			stCode, stRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/status", map[string]any{"bgId": bgID})
 			if stCode == http.StatusOK && stRes["status"] != "running" && stRes["finalizing"] == false {
 				observedDone = true
 				break
@@ -802,7 +802,7 @@ func TestMutationQueueBgStartLeaseReleasedBeforeDoneObserved(t *testing.T) {
 
 		// Immediate queueWaitMs=0 mutating /write MUST succeed (never transient 409).
 		seq++
-		wCode, wRes := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+		wCode, wRes := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 			"path":             target,
 			"content":          fmt.Sprintf("iter-%d", iter),
 			"queueWaitMs":      0,
@@ -855,7 +855,7 @@ func TestMutationQueueHealthRunningBgJobsAndAfterExit(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		sleepCmd = "ping -n 16 127.0.0.1 >nul"
 	}
-	code, startRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	code, startRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      sleepCmd,
 		"mutationLane": "exclusive",
 	})
@@ -866,7 +866,7 @@ func TestMutationQueueHealthRunningBgJobsAndAfterExit(t *testing.T) {
 
 	// While running: /health must show mutationLane.busy=true, runningBgCount>=1,
 	// and our bgID in runningBgJobs with holdsMutationLane=true.
-	hCode, health := postMapJSON(t, srv, "test-token", "/health", map[string]any{})
+	hCode, health := postTestJSONURL(t, srv.URL, "test-token", "/health", map[string]any{})
 	if hCode != http.StatusOK {
 		t.Fatalf("/health failed: %d", hCode)
 	}
@@ -889,13 +889,13 @@ func TestMutationQueueHealthRunningBgJobsAndAfterExit(t *testing.T) {
 	}
 
 	// Kill and wait for completion.
-	killCode, _ := postMapJSON(t, srv, "test-token", "/bg/kill", map[string]any{"bgId": bgID})
+	killCode, _ := postTestJSONURL(t, srv.URL, "test-token", "/bg/kill", map[string]any{"bgId": bgID})
 	if killCode != http.StatusOK {
 		t.Fatalf("/bg/kill failed: %d", killCode)
 	}
 	deadline := time.Now().Add(5 * time.Second)
 	for time.Now().Before(deadline) {
-		_, st := postMapJSON(t, srv, "test-token", "/bg/status", map[string]any{"bgId": bgID})
+		_, st := postTestJSONURL(t, srv.URL, "test-token", "/bg/status", map[string]any{"bgId": bgID})
 		if st["status"] != "running" && st["finalizing"] == false {
 			break
 		}
@@ -903,7 +903,7 @@ func TestMutationQueueHealthRunningBgJobsAndAfterExit(t *testing.T) {
 	}
 
 	// After exit: /health must report mutationLane.busy=false and our bgID no longer in runningBgJobs.
-	hCode, healthAfter := postMapJSON(t, srv, "test-token", "/health", map[string]any{})
+	hCode, healthAfter := postTestJSONURL(t, srv.URL, "test-token", "/health", map[string]any{})
 	if hCode != http.StatusOK {
 		t.Fatalf("/health after exit failed: %d", hCode)
 	}
@@ -928,7 +928,7 @@ func TestMutationQueueTransferUploadCommitBusyAndQueueWait(t *testing.T) {
 
 	target := filepath.Join(dir, "uploaded.bin")
 	payload := []byte("hello-upload-commit")
-	code, upStart := postMapJSON(t, srv, "test-token", "/transfer/upload/start", map[string]any{
+	code, upStart := postTestJSONURL(t, srv.URL, "test-token", "/transfer/upload/start", map[string]any{
 		"path":       target,
 		"totalBytes": len(payload),
 	})
@@ -937,7 +937,7 @@ func TestMutationQueueTransferUploadCommitBusyAndQueueWait(t *testing.T) {
 	}
 	uploadID := upStart["uploadId"].(string)
 
-	code, partRes := postMapJSON(t, srv, "test-token", "/transfer/upload/part", map[string]any{
+	code, partRes := postTestJSONURL(t, srv.URL, "test-token", "/transfer/upload/part", map[string]any{
 		"uploadId": uploadID,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString(payload),
@@ -953,7 +953,7 @@ func TestMutationQueueTransferUploadCommitBusyAndQueueWait(t *testing.T) {
 	}
 
 	// 1. /transfer/upload/commit with queueWaitMs=0 must return 409 node_mutation_busy.
-	cCode, cRes := postMapJSON(t, srv, "test-token", "/transfer/upload/commit", map[string]any{
+	cCode, cRes := postTestJSONURL(t, srv.URL, "test-token", "/transfer/upload/commit", map[string]any{
 		"uploadId":    uploadID,
 		"queueWaitMs": 0,
 	})
@@ -967,7 +967,7 @@ func TestMutationQueueTransferUploadCommitBusyAndQueueWait(t *testing.T) {
 		time.Sleep(40 * time.Millisecond)
 		holdLease.Release()
 	}()
-	cCode, cRes = postMapJSON(t, srv, "test-token", "/transfer/upload/commit", map[string]any{
+	cCode, cRes = postTestJSONURL(t, srv.URL, "test-token", "/transfer/upload/commit", map[string]any{
 		"uploadId":    uploadID,
 		"queueWaitMs": 2000,
 	})
@@ -994,7 +994,7 @@ func TestMutationQueueUpdateBusyAndPreCheckFailureReleasesLease(t *testing.T) {
 	if busy != nil || holdLease == nil {
 		t.Fatalf("hold acquire failed: %+v", busy)
 	}
-	uCode, uRes := postMapJSON(t, srv, "test-token", "/update", map[string]any{
+	uCode, uRes := postTestJSONURL(t, srv.URL, "test-token", "/update", map[string]any{
 		"path":        filepath.Join(dir, "nonexistent.bin"),
 		"sha256":      strings.Repeat("a", 64),
 		"queueWaitMs": 0,
@@ -1010,7 +1010,7 @@ func TestMutationQueueUpdateBusyAndPreCheckFailureReleasesLease(t *testing.T) {
 	if err := os.WriteFile(fakeBin, []byte("not-matching"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	uCode, uRes = postMapJSON(t, srv, "test-token", "/update", map[string]any{
+	uCode, uRes = postTestJSONURL(t, srv.URL, "test-token", "/update", map[string]any{
 		"path":   fakeBin,
 		"sha256": strings.Repeat("0", 64),
 	})
@@ -1024,7 +1024,7 @@ func TestMutationQueueUpdateBusyAndPreCheckFailureReleasesLease(t *testing.T) {
 		t.Fatalf("failed /update pre-check leaked mutation lease: %+v", snap)
 	}
 	// Follow-up /write succeeds cleanly.
-	wCode, wRes := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+	wCode, wRes := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 		"path":    filepath.Join(dir, "after-failed-update.txt"),
 		"content": "still-alive",
 	})
@@ -1084,7 +1084,7 @@ func TestMutationQueueDrainingRejectsUploadPartAndBgWrite(t *testing.T) {
 
 	cfg.mutationQueue.Drain("node-agent shutting down")
 
-	code, res := postMapJSON(t, srv, "test-token", "/transfer/upload/part", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "test-token", "/transfer/upload/part", map[string]any{
 		"uploadId": "any-id",
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString([]byte("abc")),
@@ -1093,7 +1093,7 @@ func TestMutationQueueDrainingRejectsUploadPartAndBgWrite(t *testing.T) {
 		t.Fatalf("/transfer/upload/part during drain got %d %+v, want 409 node_draining", code, res)
 	}
 
-	code, res = postMapJSON(t, srv, "test-token", "/bg/write", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "test-token", "/bg/write", map[string]any{
 		"bgId":     "any-bg",
 		"input":    "hi\n",
 		"inputSeq": 1,
@@ -1119,7 +1119,7 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 	}
 
 	// 1. Negative leaseHoldMs must be rejected with 400.
-	badStatus, badRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	badStatus, badRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      sleepCmd,
 		"mutationLane": "exclusive",
 		"leaseHoldMs":  -1,
@@ -1137,7 +1137,7 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 	// 3. Start exclusive bg job with leaseHoldMs=120:
 	//    - Immediately blocks /write (queueWaitMs=0) with 409 node_mutation_busy
 	//    - Auto-releases after ~120ms so /write succeeds 200 WHILE bg job is still running!
-	startStatus, startRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	startStatus, startRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      sleepCmd,
 		"mutationLane": "exclusive",
 		"leaseHoldMs":  120,
@@ -1151,7 +1151,7 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 	}
 
 	targetFile := filepath.Join(dir, "after-hold.txt")
-	w1Status, w1Res := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+	w1Status, w1Res := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 		"path":        targetFile,
 		"content":     "blocked-while-held",
 		"queueWaitMs": 0,
@@ -1162,7 +1162,7 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 
 	// Wait past 120ms and verify /write succeeds while bg job is still running.
 	time.Sleep(220 * time.Millisecond)
-	w2Status, w2Res := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+	w2Status, w2Res := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 		"path":        targetFile,
 		"content":     "allowed-after-hold",
 		"queueWaitMs": 500,
@@ -1170,15 +1170,15 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 	if w2Status != http.StatusOK {
 		t.Fatalf("expected 200 /write after leaseHoldMs expired, got %d %+v", w2Status, w2Res)
 	}
-	stStatus, stRes := postMapJSON(t, srv, "test-token", "/bg/status", map[string]any{"bgId": bgID})
+	stStatus, stRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/status", map[string]any{"bgId": bgID})
 	if stStatus != http.StatusOK || stRes["status"] != "running" {
 		t.Fatalf("expected bg job %s to still be running after lease auto-release, got %d %+v", bgID, stStatus, stRes)
 	}
-	_, _ = postMapJSON(t, srv, "test-token", "/bg/kill", map[string]any{"bgId": bgID})
+	_, _ = postTestJSONURL(t, srv.URL, "test-token", "/bg/kill", map[string]any{"bgId": bgID})
 	waitBgDrain(5 * time.Second)
 
 	// 4. Huge leaseHoldMs (math.MaxInt64) must NOT overflow negative and release immediately.
-	hugeStatus, hugeRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	hugeStatus, hugeRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      sleepCmd,
 		"mutationLane": "exclusive",
 		"leaseHoldMs":  math.MaxInt64,
@@ -1188,7 +1188,7 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 	}
 	hugeBgID, _ := hugeRes["bgId"].(string)
 	time.Sleep(30 * time.Millisecond)
-	w3Status, w3Res := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+	w3Status, w3Res := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 		"path":        targetFile,
 		"content":     "must-still-block",
 		"queueWaitMs": 0,
@@ -1196,7 +1196,7 @@ func TestBgStartLeaseHoldMsAutoReleaseAndValidation(t *testing.T) {
 	if w3Status != http.StatusConflict || w3Res["errorCode"] != "node_mutation_busy" {
 		t.Fatalf("huge leaseHoldMs released immediately (overflow?): got %d %+v", w3Status, w3Res)
 	}
-	_, _ = postMapJSON(t, srv, "test-token", "/bg/kill", map[string]any{"bgId": hugeBgID})
+	_, _ = postTestJSONURL(t, srv.URL, "test-token", "/bg/kill", map[string]any{"bgId": hugeBgID})
 }
 
 func TestMutationQueueConcurrentWritesDistinctAndSamePath(t *testing.T) {
@@ -1259,7 +1259,7 @@ func TestMutationQueueConcurrentWritesDistinctAndSamePath(t *testing.T) {
 			if idx%2 == 1 {
 				body["mutationLane"] = "concurrent"
 			}
-			code, res := postMapJSON(t, srv, "test-token", "/write", body)
+			code, res := postTestJSONURL(t, srv.URL, "test-token", "/write", body)
 			if code != http.StatusOK {
 				errs <- fmt.Sprintf("distinct write %d status=%d res=%+v", idx, code, res)
 				return
@@ -1293,7 +1293,7 @@ func TestMutationQueueConcurrentWritesDistinctAndSamePath(t *testing.T) {
 		sameWg.Add(1)
 		go func(idx int, data string) {
 			defer sameWg.Done()
-			code, res := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+			code, res := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 				"path":        samePath,
 				"content":     data,
 				"queueWaitMs": 0,
@@ -1334,7 +1334,7 @@ func TestMutationQueueDefaultBgStartWriteExecParallelNoBusy(t *testing.T) {
 	}
 
 	// 1. Default /bg/start (long sleep, omitted mutationLane) launches and releases its shared lease BEFORE HTTP 200.
-	code, bgRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	code, bgRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":     sleepCmd,
 		"queueWaitMs": 0,
 	})
@@ -1356,7 +1356,7 @@ func TestMutationQueueDefaultBgStartWriteExecParallelNoBusy(t *testing.T) {
 	}
 
 	// Explicit "concurrent" /bg/start failure path must also release shared lease cleanly.
-	failCode, _ := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	failCode, _ := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      "",
 		"mutationLane": "concurrent",
 	})
@@ -1379,7 +1379,7 @@ func TestMutationQueueDefaultBgStartWriteExecParallelNoBusy(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			wCode, wRes := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+			wCode, wRes := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 				"path":        filepath.Join(dir, fmt.Sprintf("parallel-w-%d.txt", idx)),
 				"content":     fmt.Sprintf("ok-%d", idx),
 				"queueWaitMs": 0,
@@ -1393,7 +1393,7 @@ func TestMutationQueueDefaultBgStartWriteExecParallelNoBusy(t *testing.T) {
 		wg.Add(1)
 		go func(idx int) {
 			defer wg.Done()
-			eCode, eRes := postMapJSON(t, srv, "test-token", "/exec", map[string]any{
+			eCode, eRes := postTestJSONURL(t, srv.URL, "test-token", "/exec", map[string]any{
 				"command":     quickCmd,
 				"queueWaitMs": 0,
 			})
@@ -1409,11 +1409,11 @@ func TestMutationQueueDefaultBgStartWriteExecParallelNoBusy(t *testing.T) {
 	}
 
 	// Verify the original default bg job is still running cleanly.
-	stCode, stRes := postMapJSON(t, srv, "test-token", "/bg/status", map[string]any{"bgId": bgID})
+	stCode, stRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/status", map[string]any{"bgId": bgID})
 	if stCode != http.StatusOK || stRes["status"] != "running" {
 		t.Fatalf("expected default bg job %s still running, got %d %+v", bgID, stCode, stRes)
 	}
-	_, _ = postMapJSON(t, srv, "test-token", "/bg/kill", map[string]any{"bgId": bgID})
+	_, _ = postTestJSONURL(t, srv.URL, "test-token", "/bg/kill", map[string]any{"bgId": bgID})
 }
 
 func TestMutationQueueExclusiveWriterPriorityBatchWakeAndHeadTimeoutCancel(t *testing.T) {
@@ -1678,7 +1678,7 @@ func TestMutationQueueHTTPExclusiveBlocksSharedAndDetachedBypassesUntilDrain(t *
 	}
 
 	// 2. Shared /write and shared /exec with queueWaitMs=0 are blocked by the exclusive lock.
-	wCode, wRes := postMapJSON(t, srv, "test-token", "/write", map[string]any{
+	wCode, wRes := postTestJSONURL(t, srv.URL, "test-token", "/write", map[string]any{
 		"path":        filepath.Join(dir, "blocked.txt"),
 		"content":     "no",
 		"queueWaitMs": 0,
@@ -1687,7 +1687,7 @@ func TestMutationQueueHTTPExclusiveBlocksSharedAndDetachedBypassesUntilDrain(t *
 		exLease.Release()
 		t.Fatalf("shared /write while exclusive active got %d %+v, want 409 node_mutation_busy", wCode, wRes)
 	}
-	eCode, eRes := postMapJSON(t, srv, "test-token", "/exec", map[string]any{
+	eCode, eRes := postTestJSONURL(t, srv.URL, "test-token", "/exec", map[string]any{
 		"command":     "echo blocked",
 		"queueWaitMs": 0,
 	})
@@ -1697,7 +1697,7 @@ func TestMutationQueueHTTPExclusiveBlocksSharedAndDetachedBypassesUntilDrain(t *
 	}
 
 	// 3. Explicit mutationLane="detached" bypasses the active exclusive lock!
-	detExecCode, detExecRes := postMapJSON(t, srv, "test-token", "/exec", map[string]any{
+	detExecCode, detExecRes := postTestJSONURL(t, srv.URL, "test-token", "/exec", map[string]any{
 		"command":      "echo detached-ok",
 		"mutationLane": "detached",
 	})
@@ -1705,7 +1705,7 @@ func TestMutationQueueHTTPExclusiveBlocksSharedAndDetachedBypassesUntilDrain(t *
 		exLease.Release()
 		t.Fatalf("detached /exec blocked by exclusive lock: %d %+v", detExecCode, detExecRes)
 	}
-	detBgCode, detBgRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	detBgCode, detBgRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      "echo detached-bg-ok",
 		"mutationLane": "detached",
 	})
@@ -1716,14 +1716,14 @@ func TestMutationQueueHTTPExclusiveBlocksSharedAndDetachedBypassesUntilDrain(t *
 
 	// 4. During drain, mutationLane="detached" still returns 409 node_draining!
 	exLease.EnterDrain("node-agent restarting after update")
-	drainExecCode, drainExecRes := postMapJSON(t, srv, "test-token", "/exec", map[string]any{
+	drainExecCode, drainExecRes := postTestJSONURL(t, srv.URL, "test-token", "/exec", map[string]any{
 		"command":      "echo drain-no",
 		"mutationLane": "detached",
 	})
 	if drainExecCode != http.StatusConflict || drainExecRes["errorCode"] != "node_draining" {
 		t.Fatalf("detached /exec during drain got %d %+v, want 409 node_draining", drainExecCode, drainExecRes)
 	}
-	drainBgCode, drainBgRes := postMapJSON(t, srv, "test-token", "/bg/start", map[string]any{
+	drainBgCode, drainBgRes := postTestJSONURL(t, srv.URL, "test-token", "/bg/start", map[string]any{
 		"command":      "echo drain-bg-no",
 		"mutationLane": "detached",
 	})

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -188,6 +189,39 @@ func TestFsMvCrossDeviceEXDEVNoSelfDeadlock(t *testing.T) {
 			}
 			if _, err := os.Lstat(srcLink); !os.IsNotExist(err) {
 				t.Fatalf("expected srcLink removed after EXDEV move, err=%v", err)
+			}
+		})
+	}
+}
+
+func TestCrossDeviceMoveReportsSourceCleanupFailure(t *testing.T) {
+	for _, directory := range []bool{false, true} {
+		t.Run(map[bool]string{false: "file", true: "directory"}[directory], func(t *testing.T) {
+			dir := t.TempDir()
+			src := filepath.Join(dir, "src")
+			dst := filepath.Join(dir, "dst")
+			sourceFile := src
+			targetFile := dst
+			if directory {
+				if err := os.Mkdir(src, 0700); err != nil {
+					t.Fatal(err)
+				}
+				sourceFile = filepath.Join(src, "file")
+				targetFile = filepath.Join(dst, "file")
+			}
+			if err := os.WriteFile(sourceFile, []byte("content"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			failRemove := func(string) error { return errors.New("injected source cleanup failure") }
+			res, code := handleFsMvWithOps(reqBody{Src: &src, Dst: &dst}, func(string, string) error { return syscall.EXDEV }, failRemove, failRemove)
+			if code != 500 || res["moved"] != false || res["copied"] != true || res["errorCode"] != "move_source_cleanup_failed" {
+				t.Fatal(code, res)
+			}
+			for _, file := range []string{sourceFile, targetFile} {
+				data, err := os.ReadFile(file)
+				if err != nil || string(data) != "content" {
+					t.Fatal(file, err)
+				}
 			}
 		})
 	}

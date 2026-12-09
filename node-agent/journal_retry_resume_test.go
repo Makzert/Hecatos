@@ -13,7 +13,6 @@ package main
 //   - legacy node without a journal still starts an upload plainly (compat)
 
 import (
-	"encoding/json"
 	"errors"
 	"net/http"
 	"net/http/httptest"
@@ -22,24 +21,6 @@ import (
 	"testing"
 	"time"
 )
-
-// postJSON issues a POST to the test server and decodes the JSON body. It is the
-// shared HTTP driver for the resume / reconcile / compatibility cases below.
-func postJSON(t *testing.T, srv *httptest.Server, token, path string, body reqBody) (int, map[string]any) {
-	t.Helper()
-	raw, _ := json.Marshal(body)
-	req, _ := http.NewRequest(http.MethodPost, srv.URL+path, strings.NewReader(string(raw)))
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("content-type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	var out map[string]any
-	_ = json.NewDecoder(resp.Body).Decode(&out)
-	return resp.StatusCode, out
-}
 
 // countTmpFiles counts upload/transfer temp side effects in a directory so a
 // test can prove a resume did not create a second temp file.
@@ -164,7 +145,7 @@ func TestTransferUploadStartResponseLostResumesExistingUploadId(t *testing.T) {
 		CommandSeq:       int64Ptr(1),
 	}
 
-	code, first := postJSON(t, srv, "t", "/transfer/upload/start", req)
+	code, first := postTestJSONURL(t, srv.URL, "t", "/transfer/upload/start", req)
 	if code != http.StatusOK {
 		t.Fatalf("first start = %d %#v", code, first)
 	}
@@ -174,7 +155,7 @@ func TestTransferUploadStartResponseLostResumesExistingUploadId(t *testing.T) {
 	}
 	tmpBefore := countTmpFiles(dir)
 
-	code, second := postJSON(t, srv, "t", "/transfer/upload/start", req)
+	code, second := postTestJSONURL(t, srv.URL, "t", "/transfer/upload/start", req)
 	if code != http.StatusOK {
 		t.Fatalf("resume start = %d %#v", code, second)
 	}
@@ -188,7 +169,7 @@ func TestTransferUploadStartResponseLostResumesExistingUploadId(t *testing.T) {
 		t.Fatalf("tmp file count changed %d -> %d; a second side effect was created", tmpBefore, after)
 	}
 
-	postJSON(t, srv, "t", "/transfer/upload/abort", reqBody{UploadId: stringPtr(firstID)})
+	postTestJSONURL(t, srv.URL, "t", "/transfer/upload/abort", reqBody{UploadId: stringPtr(firstID)})
 }
 
 // TestTransferUploadStartInFlightSessionLostReturnsReconcile409 verifies that
@@ -217,7 +198,7 @@ func TestTransferUploadStartInFlightSessionLostReturnsReconcile409(t *testing.T)
 		StreamId:         stringPtr("s"),
 		CommandSeq:       int64Ptr(1),
 	}
-	code, first := postJSON(t, srv, "t", "/transfer/upload/start", req)
+	code, first := postTestJSONURL(t, srv.URL, "t", "/transfer/upload/start", req)
 	if code != http.StatusOK {
 		t.Fatalf("first start = %d %#v", code, first)
 	}
@@ -242,7 +223,7 @@ func TestTransferUploadStartInFlightSessionLostReturnsReconcile409(t *testing.T)
 	}
 	cfg.journal = j
 
-	code, resume := postJSON(t, srv, "t", "/transfer/upload/start", req)
+	code, resume := postTestJSONURL(t, srv.URL, "t", "/transfer/upload/start", req)
 	if code != http.StatusConflict {
 		t.Fatalf("resume code = %d %#v, want 409", code, resume)
 	}
@@ -250,7 +231,7 @@ func TestTransferUploadStartInFlightSessionLostReturnsReconcile409(t *testing.T)
 		t.Fatalf("resume reason = %#v, want in_flight_session_lost", resume["reason"])
 	}
 
-	code, recon := postJSON(t, srv, "t", "/command/reconcile", reqBody{
+	code, recon := postTestJSONURL(t, srv.URL, "t", "/command/reconcile", reqBody{
 		CommandId:       stringPtr("tup-lost-1"),
 		ReconcileStatus: stringPtr("canceled"),
 		ExpectedStatus:  stringPtr("unknown"),
@@ -262,7 +243,7 @@ func TestTransferUploadStartInFlightSessionLostReturnsReconcile409(t *testing.T)
 	if recon["status"] != "canceled" {
 		t.Fatalf("reconciled status = %#v, want canceled", recon["status"])
 	}
-	_, head := postJSON(t, srv, "t", "/command/head", reqBody{StreamId: stringPtr("s")})
+	_, head := postTestJSONURL(t, srv.URL, "t", "/command/head", reqBody{StreamId: stringPtr("s")})
 	if _, blocked := head["blockedBy"]; blocked {
 		t.Fatalf("stream still blocked after reconcile: %#v", head)
 	}
@@ -292,7 +273,7 @@ func TestReconcileCancelsBoundTransferUploadResources(t *testing.T) {
 		StreamId:         stringPtr("s"),
 		CommandSeq:       int64Ptr(1),
 	}
-	code, first := postJSON(t, srv, "t", "/transfer/upload/start", req)
+	code, first := postTestJSONURL(t, srv.URL, "t", "/transfer/upload/start", req)
 	if code != http.StatusOK {
 		t.Fatalf("start = %d %#v", code, first)
 	}
@@ -301,7 +282,7 @@ func TestReconcileCancelsBoundTransferUploadResources(t *testing.T) {
 		t.Fatalf("tmp file count = %d, want 1", countTmpFiles(dir))
 	}
 
-	code, recon := postJSON(t, srv, "t", "/command/reconcile", reqBody{
+	code, recon := postTestJSONURL(t, srv.URL, "t", "/command/reconcile", reqBody{
 		CommandId:       stringPtr("tup-bound-1"),
 		ReconcileStatus: stringPtr("canceled"),
 		ExpectedStatus:  stringPtr("running"),
@@ -347,7 +328,7 @@ func TestReconcileDefaultsCanceledAndReasonMatchDocs(t *testing.T) {
 	defer srv.Close()
 
 	// Reconcile with ONLY commandId: status and reason take their safe defaults.
-	code, out := postJSON(t, srv, "t", "/command/reconcile", reqBody{CommandId: stringPtr("def-1")})
+	code, out := postTestJSONURL(t, srv.URL, "t", "/command/reconcile", reqBody{CommandId: stringPtr("def-1")})
 	if code != http.StatusOK {
 		t.Fatalf("default reconcile = %d %#v, want 200", code, out)
 	}

@@ -60,12 +60,12 @@ func TestTransferMissingPartsDoesNotFinishJournalHTTP(t *testing.T) {
 	srv := httptest.NewServer(handler(&config{journal: j, token: "t"}, time.Now()))
 	defer srv.Close()
 	req := reqBody{Path: stringPtr(filepath.Join(t.TempDir(), "out")), TotalBytes: int64Ptr(3), CommandId: stringPtr("transfer-test"), StreamId: stringPtr("s"), CommandSeq: int64Ptr(1)}
-	code, res := postJSON(t, srv, "t", "/transfer/upload/start", req)
+	code, res := postTestJSONURL(t, srv.URL, "t", "/transfer/upload/start", req)
 	if code != 200 {
 		t.Fatal(code, res)
 	}
 	upload := reqBody{UploadId: stringPtr(res["uploadId"].(string))}
-	code, _ = postJSON(t, srv, "t", "/transfer/upload/commit", upload)
+	code, _ = postTestJSONURL(t, srv.URL, "t", "/transfer/upload/commit", upload)
 	if code != 400 {
 		t.Fatal(code)
 	}
@@ -73,7 +73,7 @@ func TestTransferMissingPartsDoesNotFinishJournalHTTP(t *testing.T) {
 		t.Fatal("premature failure")
 	}
 	fillConsistentUpload(t, upload)
-	code, res = postJSON(t, srv, "t", "/transfer/upload/commit", upload)
+	code, res = postTestJSONURL(t, srv.URL, "t", "/transfer/upload/commit", upload)
 	if code != 200 {
 		t.Fatal(code, res)
 	}

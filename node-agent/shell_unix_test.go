@@ -128,3 +128,7 @@ func TestIsUnsupportedDirSyncErrorUnix(t *testing.T) {
 		}
 	}
 }
+
+func createOptionalTestFIFO(path string) {
+	_ = syscall.Mkfifo(path, 0o600)
+}

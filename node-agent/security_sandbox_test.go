@@ -23,34 +23,6 @@ import (
 	"time"
 )
 
-func postMapJSON(t *testing.T, srv *httptest.Server, token, path string, body any) (int, map[string]any) {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequest(http.MethodPost, srv.URL+path, bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		t.Fatalf("unmarshal %s (%d): %v body=%q", path, resp.StatusCode, err, string(data))
-	}
-	return resp.StatusCode, out
-}
-
 func TestCheckAuthEmptyAndConstantTime(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/health", nil)
 	req.Header.Set("Authorization", "Bearer ")
@@ -175,14 +147,14 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 
 	// 1. shellProfile powershell / pwsh rejected with 403 across /exec, /bg/start, /session/exec
 	for _, profile := range []string{"powershell", "pwsh", "PowerShell"} {
-		code, res := postMapJSON(t, srv, "tok", "/exec", map[string]any{
+		code, res := postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{
 			"command":      "echo ok",
 			"shellProfile": profile,
 		})
 		if code != http.StatusForbidden {
 			t.Fatalf("/exec shellProfile=%s got %d, want 403: %#v", profile, code, res)
 		}
-		code, res = postMapJSON(t, srv, "tok", "/bg/start", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/bg/start", map[string]any{
 			"command":      "echo ok",
 			"shellProfile": profile,
 		})
@@ -211,14 +183,14 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 		"OPENSSL_CONF", "FOO", "SAFE_VAR",
 	}
 	for _, k := range blockedKeys {
-		code, res := postMapJSON(t, srv, "tok", "/exec", map[string]any{
+		code, res := postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{
 			"command": "echo ok",
 			"env":     map[string]string{k: "/evil"},
 		})
 		if code != http.StatusForbidden {
 			t.Fatalf("/exec env %s got %d, want 403: %#v", k, code, res)
 		}
-		code, res = postMapJSON(t, srv, "tok", "/exec", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     map[string]string{k: "/evil"},
@@ -226,7 +198,7 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 		if code != http.StatusForbidden {
 			t.Fatalf("/exec argv env %s got %d, want 403: %#v", k, code, res)
 		}
-		code, res = postMapJSON(t, srv, "tok", "/bg/start", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/bg/start", map[string]any{
 			"command": "echo ok",
 			"env":     map[string]string{k: "/evil"},
 		})
@@ -234,7 +206,7 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 			t.Fatalf("/bg/start env %s got %d, want 403: %#v", k, code, res)
 		}
 		if runtime.GOOS != "windows" {
-			code, res = postMapJSON(t, srv, "tok", "/session/create", map[string]any{
+			code, res = postTestJSONURL(t, srv.URL, "tok", "/session/create", map[string]any{
 				"env": map[string]string{k: "/evil"},
 			})
 			if code != http.StatusForbidden {
@@ -244,7 +216,7 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 	}
 
 	// Explicit SHELLOPTS + PS4 combo attack must be blocked in allowlist mode.
-	code, res := postMapJSON(t, srv, "tok", "/exec", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{
 		"command": "echo ok",
 		"env": map[string]string{
 			"SHELLOPTS": "xtrace",
@@ -257,7 +229,7 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 
 	if runtime.GOOS != "windows" {
 		// /session/create with no env succeeds in allowlist mode, and /session/exec still rejects powershell/injection
-		code, sess := postMapJSON(t, srv, "tok", "/session/create", map[string]any{})
+		code, sess := postTestJSONURL(t, srv.URL, "tok", "/session/create", map[string]any{})
 		if code != http.StatusOK {
 			t.Fatalf("/session/create without env got %d: %#v", code, sess)
 		}
@@ -265,7 +237,7 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 		t.Cleanup(func() {
 			_, _ = handleSessionClose(reqBody{SessionId: &sessID})
 		})
-		code, res := postMapJSON(t, srv, "tok", "/session/exec", map[string]any{
+		code, res := postTestJSONURL(t, srv.URL, "tok", "/session/exec", map[string]any{
 			"sessionId":    sessID,
 			"command":      "echo hi",
 			"shellProfile": "pwsh",
@@ -273,7 +245,7 @@ func TestAllowlistBlocksPowerShellAndDangerousEnvAcrossEndpoints(t *testing.T) {
 		if code != http.StatusForbidden {
 			t.Fatalf("/session/exec pwsh got %d, want 403: %#v", code, res)
 		}
-		code, res = postMapJSON(t, srv, "tok", "/session/exec", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/session/exec", map[string]any{
 			"sessionId": sessID,
 			"command":   "echo hi; id",
 		})
@@ -309,14 +281,14 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		{"open", openSrv},
 		{"allowlist", allowSrv},
 	} {
-		code, res := postMapJSON(t, tc.srv, "tok", "/exec", map[string]any{
+		code, res := postTestJSONURL(t, tc.srv.URL, "tok", "/exec", map[string]any{
 			"command": "echo ok",
 			"env":     badEnv,
 		})
 		if code != http.StatusBadRequest {
 			t.Fatalf("%s /exec shell BASH_FUNC got %d, want 400: %#v", tc.name, code, res)
 		}
-		code, res = postMapJSON(t, tc.srv, "tok", "/exec", map[string]any{
+		code, res = postTestJSONURL(t, tc.srv.URL, "tok", "/exec", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     badEnv,
@@ -324,7 +296,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		if code != http.StatusBadRequest {
 			t.Fatalf("%s /exec argv BASH_FUNC got %d, want 400: %#v", tc.name, code, res)
 		}
-		code, res = postMapJSON(t, tc.srv, "tok", "/bg/start", map[string]any{
+		code, res = postTestJSONURL(t, tc.srv.URL, "tok", "/bg/start", map[string]any{
 			"command": "echo ok",
 			"env":     badEnv,
 		})
@@ -332,7 +304,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 			t.Fatalf("%s /bg/start BASH_FUNC got %d, want 400: %#v", tc.name, code, res)
 		}
 		if runtime.GOOS != "windows" {
-			code, res = postMapJSON(t, tc.srv, "tok", "/session/create", map[string]any{
+			code, res = postTestJSONURL(t, tc.srv.URL, "tok", "/session/create", map[string]any{
 				"env": badEnv,
 			})
 			if code != http.StatusBadRequest {
@@ -343,7 +315,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 
 	// 2. In --allowlist mode WITH --allow-env FOO: FOO is allowed across all endpoints,
 	//    while BAR and SHELLOPTS are rejected with 403.
-	code, res := postMapJSON(t, allowSrv, "tok", "/exec", map[string]any{
+	code, res := postTestJSONURL(t, allowSrv.URL, "tok", "/exec", map[string]any{
 		"command": "echo ok",
 		"env":     map[string]string{"FOO": "bar"},
 	})
@@ -351,7 +323,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		t.Fatalf("/exec allow-env FOO got %d, want 200: %#v", code, res)
 	}
 	if runtime.GOOS != "windows" {
-		code, res = postMapJSON(t, allowSrv, "tok", "/exec", map[string]any{
+		code, res = postTestJSONURL(t, allowSrv.URL, "tok", "/exec", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     map[string]string{"FOO": "bar"},
@@ -360,7 +332,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 			t.Fatalf("/exec argv allow-env FOO got %d, want 200: %#v", code, res)
 		}
 	}
-	code, res = postMapJSON(t, allowSrv, "tok", "/bg/start", map[string]any{
+	code, res = postTestJSONURL(t, allowSrv.URL, "tok", "/bg/start", map[string]any{
 		"command": "echo ok",
 		"env":     map[string]string{"FOO": "bar"},
 	})
@@ -368,7 +340,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		t.Fatalf("/bg/start allow-env FOO got %d, want 200: %#v", code, res)
 	}
 	if runtime.GOOS != "windows" {
-		code, sess := postMapJSON(t, allowSrv, "tok", "/session/create", map[string]any{
+		code, sess := postTestJSONURL(t, allowSrv.URL, "tok", "/session/create", map[string]any{
 			"env": map[string]string{"FOO": "bar"},
 		})
 		if code != http.StatusOK {
@@ -383,7 +355,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		{"SHELLOPTS": "xtrace"},
 		{"FOO": "bar", "BAR": "baz"},
 	} {
-		code, res = postMapJSON(t, allowSrv, "tok", "/exec", map[string]any{
+		code, res = postTestJSONURL(t, allowSrv.URL, "tok", "/exec", map[string]any{
 			"command": "echo ok",
 			"env":     denied,
 		})
@@ -391,7 +363,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 			t.Fatalf("/exec denied env %v got %d, want 403: %#v", denied, code, res)
 		}
 		if runtime.GOOS != "windows" {
-			code, res = postMapJSON(t, allowSrv, "tok", "/session/create", map[string]any{
+			code, res = postTestJSONURL(t, allowSrv.URL, "tok", "/session/create", map[string]any{
 				"env": denied,
 			})
 			if code != http.StatusForbidden {
@@ -402,7 +374,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 
 	// 2b. Default --allowlist (allowlistAllowShell: false) argv path assertions:
 	//     BASH_FUNC -> 400, allowed FOO -> 200, unwhitelisted BAR / dangerous SHELLOPTS -> 403.
-	code, res = postMapJSON(t, allowArgvSrv, "tok", "/exec", map[string]any{
+	code, res = postTestJSONURL(t, allowArgvSrv.URL, "tok", "/exec", map[string]any{
 		"program": "/bin/echo",
 		"args":    []string{"ok"},
 		"env":     badEnv,
@@ -410,7 +382,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 	if code != http.StatusBadRequest {
 		t.Fatalf("argv-only /exec BASH_FUNC got %d, want 400: %#v", code, res)
 	}
-	code, res = postMapJSON(t, allowArgvSrv, "tok", "/bg/start", map[string]any{
+	code, res = postTestJSONURL(t, allowArgvSrv.URL, "tok", "/bg/start", map[string]any{
 		"program": "/bin/echo",
 		"args":    []string{"ok"},
 		"env":     badEnv,
@@ -419,7 +391,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		t.Fatalf("argv-only /bg/start BASH_FUNC got %d, want 400: %#v", code, res)
 	}
 	if runtime.GOOS != "windows" {
-		code, res = postMapJSON(t, allowArgvSrv, "tok", "/exec", map[string]any{
+		code, res = postTestJSONURL(t, allowArgvSrv.URL, "tok", "/exec", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     map[string]string{"FOO": "bar"},
@@ -427,7 +399,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		if code != http.StatusOK {
 			t.Fatalf("argv-only /exec allow-env FOO got %d, want 200: %#v", code, res)
 		}
-		code, res = postMapJSON(t, allowArgvSrv, "tok", "/bg/start", map[string]any{
+		code, res = postTestJSONURL(t, allowArgvSrv.URL, "tok", "/bg/start", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     map[string]string{"FOO": "bar"},
@@ -441,7 +413,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		{"SHELLOPTS": "xtrace"},
 		{"FOO": "bar", "BAR": "baz"},
 	} {
-		code, res = postMapJSON(t, allowArgvSrv, "tok", "/exec", map[string]any{
+		code, res = postTestJSONURL(t, allowArgvSrv.URL, "tok", "/exec", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     denied,
@@ -449,7 +421,7 @@ func TestEnvKeyValidationAndAllowEnvWhitelist(t *testing.T) {
 		if code != http.StatusForbidden {
 			t.Fatalf("argv-only /exec denied env %v got %d, want 403: %#v", denied, code, res)
 		}
-		code, res = postMapJSON(t, allowArgvSrv, "tok", "/bg/start", map[string]any{
+		code, res = postTestJSONURL(t, allowArgvSrv.URL, "tok", "/bg/start", map[string]any{
 			"program": "/bin/echo",
 			"args":    []string{"ok"},
 			"env":     denied,
@@ -544,15 +516,15 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 
 	// 1. /read, /write, /edit block outside paths, symlink escapes, and dangling symlinks pointing outside
 	for _, p := range []string{outsideFile, escapeLink, danglingLink, filepath.Join(escapeDirLink, "new.txt")} {
-		code, res := postMapJSON(t, srv, "tok", "/read", map[string]any{"path": p})
+		code, res := postTestJSONURL(t, srv.URL, "tok", "/read", map[string]any{"path": p})
 		if code != http.StatusForbidden {
 			t.Fatalf("/read %s got %d, want 403: %#v", p, code, res)
 		}
-		code, res = postMapJSON(t, srv, "tok", "/write", map[string]any{"path": p, "content": "x"})
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/write", map[string]any{"path": p, "content": "x"})
 		if code != http.StatusForbidden {
 			t.Fatalf("/write %s got %d, want 403: %#v", p, code, res)
 		}
-		code, res = postMapJSON(t, srv, "tok", "/edit", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/edit", map[string]any{
 			"path":  p,
 			"edits": []map[string]string{{"oldText": "a", "newText": "b"}},
 		})
@@ -562,21 +534,21 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	}
 
 	// 2. /list blocks outside path AND omitted path ("." defaults to daemon cwd which is outside rootDir)
-	code, res := postMapJSON(t, srv, "tok", "/list", map[string]any{})
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/list", map[string]any{})
 	if code != http.StatusForbidden {
 		t.Fatalf("/list omitted path got %d, want 403: %#v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/list", map[string]any{"path": rootDir})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/list", map[string]any{"path": rootDir})
 	if code != http.StatusOK {
 		t.Fatalf("/list rootDir got %d: %#v", code, res)
 	}
 
 	// 3. /fs/stat allows dangling symlink inside root (followLeaf=false), blocks parent symlink escape
-	code, res = postMapJSON(t, srv, "tok", "/fs/stat", map[string]any{"path": danglingLink})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/stat", map[string]any{"path": danglingLink})
 	if code != http.StatusOK || res["type"] != "symlink" {
 		t.Fatalf("/fs/stat danglingLink got %d %#v, want 200 symlink", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/fs/stat", map[string]any{"path": filepath.Join(escapeDirLink, "secret.txt")})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/stat", map[string]any{"path": filepath.Join(escapeDirLink, "secret.txt")})
 	if code != http.StatusForbidden {
 		t.Fatalf("/fs/stat via escapeDirLink got %d, want 403: %#v", code, res)
 	}
@@ -586,17 +558,17 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	if err := os.Symlink(filepath.Join(outerDir, "nope"), danglingRm); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/fs/rm", map[string]any{"path": danglingRm})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/rm", map[string]any{"path": danglingRm})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/rm dangling symlink inside root got %d: %#v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/fs/rm", map[string]any{"path": outsideFile})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/rm", map[string]any{"path": outsideFile})
 	if code != http.StatusForbidden {
 		t.Fatalf("/fs/rm outsideFile got %d, want 403: %#v", code, res)
 	}
 
 	// 5. /media/ticket blocks outside, AND /media re-validates claims.Path (TOCTOU protection)
-	code, res = postMapJSON(t, srv, "tok", "/media/ticket", map[string]any{"path": outsideVideo})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/media/ticket", map[string]any{"path": outsideVideo})
 	if code != http.StatusForbidden {
 		t.Fatalf("/media/ticket outsideVideo got %d, want 403: %#v", code, res)
 	}
@@ -604,7 +576,7 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	if err := os.WriteFile(insideVideo, []byte("0123456789"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, ticketRes := postMapJSON(t, srv, "tok", "/media/ticket", map[string]any{"path": insideVideo})
+	code, ticketRes := postTestJSONURL(t, srv.URL, "tok", "/media/ticket", map[string]any{"path": insideVideo})
 	if code != http.StatusOK {
 		t.Fatalf("/media/ticket insideVideo got %d: %#v", code, ticketRes)
 	}
@@ -626,23 +598,23 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	}
 
 	// 6. /transfer/download/start blocks outside and symlink escape
-	code, res = postMapJSON(t, srv, "tok", "/transfer/download/start", map[string]any{"path": escapeLink})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/download/start", map[string]any{"path": escapeLink})
 	if code != http.StatusForbidden {
 		t.Fatalf("/transfer/download/start escapeLink got %d, want 403: %#v", code, res)
 	}
 
 	// 7. /transfer/upload/start + /transfer/upload/commit TOCTOU re-validation
-	code, res = postMapJSON(t, srv, "tok", "/transfer/upload/start", map[string]any{"path": outsideFile, "totalBytes": 4})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/start", map[string]any{"path": outsideFile, "totalBytes": 4})
 	if code != http.StatusForbidden {
 		t.Fatalf("/transfer/upload/start outside got %d, want 403: %#v", code, res)
 	}
 	toctouUploadTarget := filepath.Join(rootDir, "upload-toctou.txt")
-	code, upStart := postMapJSON(t, srv, "tok", "/transfer/upload/start", map[string]any{"path": toctouUploadTarget, "totalBytes": 4})
+	code, upStart := postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/start", map[string]any{"path": toctouUploadTarget, "totalBytes": 4})
 	if code != http.StatusOK {
 		t.Fatalf("/transfer/upload/start inside got %d: %#v", code, upStart)
 	}
 	upID := upStart["uploadId"].(string)
-	code, res = postMapJSON(t, srv, "tok", "/transfer/upload/part", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/part", map[string]any{
 		"uploadId": upID,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString([]byte("test")),
@@ -654,13 +626,13 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	if err := os.Symlink(outsideFile, toctouUploadTarget); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/transfer/upload/commit", map[string]any{"uploadId": upID})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/commit", map[string]any{"uploadId": upID})
 	if code != http.StatusForbidden {
 		t.Fatalf("/transfer/upload/commit TOCTOU symlink got %d, want 403: %#v", code, res)
 	}
 
 	// 8. /update blocks outside root
-	code, res = postMapJSON(t, srv, "tok", "/update", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/update", map[string]any{
 		"path":   outsideFile,
 		"sha256": strings.Repeat("a", 64),
 	})
@@ -669,24 +641,24 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	}
 
 	// 9. /exec & /bg/start default omitted cwd to cfg.roots[0] and reject outside cwd
-	code, res = postMapJSON(t, srv, "tok", "/exec", map[string]any{"command": "pwd"})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{"command": "pwd"})
 	if code != http.StatusOK {
 		t.Fatalf("/exec omitted cwd got %d: %#v", code, res)
 	}
 	if gotPwd := strings.TrimSpace(res["stdout"].(string)); gotPwd != roots[0] {
 		t.Fatalf("/exec omitted cwd ran in %q, want %q", gotPwd, roots[0])
 	}
-	code, res = postMapJSON(t, srv, "tok", "/exec", map[string]any{"command": "pwd", "cwd": outerDir})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{"command": "pwd", "cwd": outerDir})
 	if code != http.StatusForbidden {
 		t.Fatalf("/exec outside cwd got %d, want 403: %#v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/bg/start", map[string]any{"command": "pwd", "cwd": outerDir})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/bg/start", map[string]any{"command": "pwd", "cwd": outerDir})
 	if code != http.StatusForbidden {
 		t.Fatalf("/bg/start outside cwd got %d, want 403: %#v", code, res)
 	}
 
 	// 10. /session/create defaults omitted cwd to cfg.roots[0]; /session/exec rejects cwd escape
-	code, sess := postMapJSON(t, srv, "tok", "/session/create", map[string]any{})
+	code, sess := postTestJSONURL(t, srv.URL, "tok", "/session/create", map[string]any{})
 	if code != http.StatusOK {
 		t.Fatalf("/session/create omitted cwd got %d: %#v", code, sess)
 	}
@@ -695,11 +667,11 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 	if sess["cwd"] != roots[0] {
 		t.Fatalf("/session/create omitted cwd = %q, want %q", sess["cwd"], roots[0])
 	}
-	code, res = postMapJSON(t, srv, "tok", "/session/create", map[string]any{"cwd": outerDir})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/session/create", map[string]any{"cwd": outerDir})
 	if code != http.StatusForbidden {
 		t.Fatalf("/session/create outside cwd got %d, want 403: %#v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/session/exec", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/session/exec", map[string]any{
 		"sessionId": sessID,
 		"command":   "cd " + shQuote(outerDir),
 	})
@@ -707,7 +679,7 @@ func TestPathSandboxAllEndpointsAndTOCTOU(t *testing.T) {
 		t.Fatalf("/session/exec cwd escape got %d, want 403: %#v", code, res)
 	}
 	// Verify s.cwd was NOT updated to outerDir
-	code, stateRes := postMapJSON(t, srv, "tok", "/session/state", map[string]any{"sessionId": sessID})
+	code, stateRes := postTestJSONURL(t, srv.URL, "tok", "/session/state", map[string]any{"sessionId": sessID})
 	if code != http.StatusOK || stateRes["cwd"] != roots[0] {
 		t.Fatalf("session cwd mutated after rejected escape: %#v", stateRes)
 	}
@@ -918,7 +890,7 @@ func TestHTTPBgStart503DoesNotLeaveGhostJournalRowAndPreservesErrorCode(t *testi
 		"commandId":  "bg-503-cmd-1",
 		"commandSeq": 1,
 	}
-	code, res := postMapJSON(t, srv, "tok", "/bg/start", startBody)
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/bg/start", startBody)
 	if code != http.StatusServiceUnavailable || res["errorCode"] != "bg_journal_unavailable" {
 		t.Fatalf("/bg/start under pending failure got %d %#v, want 503 bg_journal_unavailable", code, res)
 	}
@@ -934,13 +906,13 @@ func TestHTTPBgStart503DoesNotLeaveGhostJournalRowAndPreservesErrorCode(t *testi
 
 	// 2. Recover pending BG journal and retry with the EXACT SAME commandId and commandSeq -> 200 OK.
 	failPending.Store(false)
-	code, res = postMapJSON(t, srv, "tok", "/bg/start", startBody)
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/bg/start", startBody)
 	if code != http.StatusOK {
 		t.Fatalf("retried /bg/start got %d %#v, want 200", code, res)
 	}
 
 	// 3. Also verify errorCode is preserved on non-200 /bg/start validation failures.
-	code, res = postMapJSON(t, srv, "tok", "/bg/start", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/bg/start", map[string]any{
 		"command":    "echo bad-retention",
 		"retention":  "bogus",
 		"streamId":   "bg-503-errcode-stream",
@@ -989,7 +961,7 @@ func TestRootBlocksDestinationSymlinksLoopsAndSelfMove(t *testing.T) {
 	if err := os.Symlink(outsideDir, filepath.Join(dstDir, "sub")); err != nil {
 		t.Fatal(err)
 	}
-	code, res := postMapJSON(t, srv, "tok", "/fs/cp", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/fs/cp", map[string]any{
 		"src": srcDir, "dst": dstDir, "recursive": true,
 	})
 	if code != http.StatusForbidden {
@@ -1026,7 +998,7 @@ func TestRootBlocksDestinationSymlinksLoopsAndSelfMove(t *testing.T) {
 		filepath.Join(loopLink, "root", "secret.txt"),
 		filepath.Join(extLink, "root", "secret.txt"),
 	} {
-		code, res = postMapJSON(t, srv, "tok", "/read", map[string]any{"path": attempt})
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/read", map[string]any{"path": attempt})
 		if code != http.StatusForbidden {
 			t.Fatalf("--root symlink loop attempt %q got %d %#v, want 403", attempt, code, res)
 		}
@@ -1046,11 +1018,11 @@ func TestRootBlocksDestinationSymlinksLoopsAndSelfMove(t *testing.T) {
 	}
 
 	// 5. Removing or moving configured --root directory itself is forbidden (403)
-	code, res = postMapJSON(t, srv, "tok", "/fs/rm", map[string]any{"path": rootDir, "recursive": true})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/rm", map[string]any{"path": rootDir, "recursive": true})
 	if code != http.StatusForbidden {
 		t.Fatalf("/fs/rm on --root itself got %d %#v, want 403", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/fs/mv", map[string]any{"src": rootDir, "dst": filepath.Join(rootDir, "moved-root")})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/mv", map[string]any{"src": rootDir, "dst": filepath.Join(rootDir, "moved-root")})
 	if code != http.StatusForbidden {
 		t.Fatalf("/fs/mv on --root itself got %d %#v, want 403", code, res)
 	}
@@ -1080,7 +1052,7 @@ func TestUpdateAndUninstallForbiddenUnderAllowlistOrRoot(t *testing.T) {
 			srv := httptest.NewServer(handler(tc.cfg, time.Now()))
 			defer srv.Close()
 
-			code, res := postMapJSON(t, srv, "tok", "/update", map[string]any{
+			code, res := postTestJSONURL(t, srv.URL, "tok", "/update", map[string]any{
 				"path":   binFile,
 				"sha256": sha256Text("fake-binary"),
 			})
@@ -1089,7 +1061,7 @@ func TestUpdateAndUninstallForbiddenUnderAllowlistOrRoot(t *testing.T) {
 			}
 
 			for _, body := range []map[string]any{{}, {"dryRun": true}} {
-				code, res = postMapJSON(t, srv, "tok", "/uninstall", body)
+				code, res = postTestJSONURL(t, srv.URL, "tok", "/uninstall", body)
 				if code != http.StatusForbidden || res["error"] == nil {
 					t.Fatalf("/uninstall (%#v) got %d %#v, want 403 with error", body, code, res)
 				}
@@ -1332,7 +1304,7 @@ func TestAllowlistDefaultArgvOnlyBlocksShellAndSessions(t *testing.T) {
 
 	// 1. Shell command mode on /exec and /bg/start MUST return 403 by default.
 	for _, ep := range []string{"/exec", "/bg/start"} {
-		code, res := postMapJSON(t, srv, "tok", ep, map[string]any{
+		code, res := postTestJSONURL(t, srv.URL, "tok", ep, map[string]any{
 			"command": "echo hi",
 		})
 		if code != http.StatusForbidden {
@@ -1359,7 +1331,7 @@ func TestAllowlistDefaultArgvOnlyBlocksShellAndSessions(t *testing.T) {
 		}
 	}
 	for _, ep := range []string{"/session/create", "/session/exec"} {
-		code, res := postMapJSON(t, srv, "tok", ep, map[string]any{
+		code, res := postTestJSONURL(t, srv.URL, "tok", ep, map[string]any{
 			"sessionId": "missing",
 			"command":   "echo hi",
 		})
@@ -1369,14 +1341,14 @@ func TestAllowlistDefaultArgvOnlyBlocksShellAndSessions(t *testing.T) {
 	}
 
 	// 3. argv mode (program + args) succeeds on /exec and /bg/start.
-	code, res := postMapJSON(t, srv, "tok", "/exec", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{
 		"program": prog,
 		"args":    args,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("default allowlist /exec argv got %d, want 200: %#v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/bg/start", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/bg/start", map[string]any{
 		"program": prog,
 		"args":    args,
 	})
@@ -1416,7 +1388,7 @@ func TestAllowlistUnixForbiddenMetacharsUnderAllowShell(t *testing.T) {
 	}, time.Now()))
 	defer srv.Close()
 	for _, cmd := range attacks {
-		code, res := postMapJSON(t, srv, "tok", "/exec", map[string]any{"command": cmd})
+		code, res := postTestJSONURL(t, srv.URL, "tok", "/exec", map[string]any{"command": cmd})
 		if code != http.StatusForbidden {
 			t.Fatalf("--allowlist-allow-shell /exec %q got %d, want 403: %#v", cmd, code, res)
 		}
@@ -1433,34 +1405,6 @@ func TestAllowlistStartupArgsChildHelper(t *testing.T) {
 		t.Fatalf("unmarshal startup args: %v", err)
 	}
 	os.Exit(runWithArgs(args))
-}
-
-func postMapJSONURL(t *testing.T, baseURL, token, path string, body any) (int, map[string]any) {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req, err := http.NewRequest(http.MethodPost, baseURL+path, bytes.NewReader(raw))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	data, err := io.ReadAll(resp.Body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var out map[string]any
-	if err := json.Unmarshal(data, &out); err != nil {
-		t.Fatalf("unmarshal %s (%d): %v body=%q", path, resp.StatusCode, err, string(data))
-	}
-	return resp.StatusCode, out
 }
 
 func startAllowlistStartupChild(t *testing.T, exe string, args []string) (baseURL string, stderrSnapshot func() string, waitWarning func(time.Duration) bool, stop func() error) {
@@ -1601,7 +1545,7 @@ func TestAllowlistRequiresRootAtStartupUnlessOptedIn(t *testing.T) {
 	if errMsg := stderr1(); !strings.Contains(errMsg, "--root") || !strings.Contains(errMsg, "403") {
 		t.Fatalf("stderr warning missing --root/403 guidance: %q", errMsg)
 	}
-	if code, health := postMapJSONURL(t, baseURL1, "unrooted-tok", "/health", map[string]any{}); code != http.StatusOK || health["mode"] != "allowlist" {
+	if code, health := postTestJSONURL(t, baseURL1, "unrooted-tok", "/health", map[string]any{}); code != http.StatusOK || health["mode"] != "allowlist" {
 		t.Fatalf("unrooted --allowlist /health = %d %#v, want 200 allowlist", code, health)
 	}
 	for i, tc := range []struct {
@@ -1626,7 +1570,7 @@ func TestAllowlistRequiresRootAtStartupUnlessOptedIn(t *testing.T) {
 			body["streamId"] = "unrooted-stream"
 			body["commandSeq"] = i + 1
 		}
-		code, res := postMapJSONURL(t, baseURL1, "unrooted-tok", tc.path, body)
+		code, res := postTestJSONURL(t, baseURL1, "unrooted-tok", tc.path, body)
 		if code != http.StatusForbidden || res["error"] != allowlistUnrootedWriteDeniedMsg {
 			t.Fatalf("unrooted child %s got %d %#v, want 403 %q", tc.path, code, res, allowlistUnrootedWriteDeniedMsg)
 		}
@@ -1646,13 +1590,13 @@ func TestAllowlistRequiresRootAtStartupUnlessOptedIn(t *testing.T) {
 		"--allow-unrooted-allowlist",
 		"--state-dir", stateDir2,
 	})
-	if code, _ := postMapJSONURL(t, baseURL2, "unrooted-tok", "/health", map[string]any{}); code != http.StatusOK {
+	if code, _ := postTestJSONURL(t, baseURL2, "unrooted-tok", "/health", map[string]any{}); code != http.StatusOK {
 		t.Fatalf("--allow-unrooted-allowlist /health = %d, want 200", code)
 	}
 	if strings.Contains(stderr2(), "WARNING") {
 		t.Fatalf("--allow-unrooted-allowlist unexpectedly emitted migration WARNING: %q", stderr2())
 	}
-	if code, res := postMapJSONURL(t, baseURL2, "unrooted-tok", "/write", map[string]any{
+	if code, res := postTestJSONURL(t, baseURL2, "unrooted-tok", "/write", map[string]any{
 		"path":       filepath.Join(workDir, "w2.txt"),
 		"content":    "nope",
 		"commandId":  "optin-cmd-1",
@@ -1769,14 +1713,14 @@ func TestAllowlistUnrootedBlocksAllFileWritesWhileAllowingExecAndRootedWrites(t 
 	unrootedSrv := httptest.NewServer(handler(unrootedCfg, time.Now()))
 	defer unrootedSrv.Close()
 
-	code, res := postMapJSON(t, unrootedSrv, "tok", "/exec", map[string]any{
+	code, res := postTestJSONURL(t, unrootedSrv.URL, "tok", "/exec", map[string]any{
 		"program": prog,
 		"args":    args,
 	})
 	if code != http.StatusOK {
 		t.Fatalf("unrooted allowlist /exec argv got %d, want 200: %#v", code, res)
 	}
-	code, res = postMapJSON(t, unrootedSrv, "tok", "/bg/start", map[string]any{
+	code, res = postTestJSONURL(t, unrootedSrv.URL, "tok", "/bg/start", map[string]any{
 		"program": prog,
 		"args":    args,
 	})
@@ -1818,7 +1762,7 @@ func TestAllowlistUnrootedBlocksAllFileWritesWhileAllowingExecAndRootedWrites(t 
 		{"/transfer/upload/commit", map[string]any{"uploadId": seededID}},
 	}
 	for _, tc := range blockedWrites {
-		code, res := postMapJSON(t, unrootedSrv, "tok", tc.path, tc.body)
+		code, res := postTestJSONURL(t, unrootedSrv.URL, "tok", tc.path, tc.body)
 		if code != http.StatusForbidden {
 			t.Fatalf("unrooted allowlist %s got %d, want 403: %#v", tc.path, code, res)
 		}
@@ -1862,14 +1806,14 @@ func TestAllowlistUnrootedBlocksAllFileWritesWhileAllowingExecAndRootedWrites(t 
 	defer rootedSrv.Close()
 
 	insideWrite := filepath.Join(rootDir, "inside.txt")
-	code, res = postMapJSON(t, rootedSrv, "tok", "/write", map[string]any{
+	code, res = postTestJSONURL(t, rootedSrv.URL, "tok", "/write", map[string]any{
 		"path":    insideWrite,
 		"content": "sandboxed-ok",
 	})
 	if code != http.StatusOK {
 		t.Fatalf("--allowlist + --root /write inside got %d, want 200: %#v", code, res)
 	}
-	code, res = postMapJSON(t, rootedSrv, "tok", "/write", map[string]any{
+	code, res = postTestJSONURL(t, rootedSrv.URL, "tok", "/write", map[string]any{
 		"path":    filepath.Join(outer, "escape.txt"),
 		"content": "nope",
 	})
@@ -1878,7 +1822,7 @@ func TestAllowlistUnrootedBlocksAllFileWritesWhileAllowingExecAndRootedWrites(t 
 	}
 
 	insideUpload := filepath.Join(rootDir, "upload.bin")
-	code, upStart := postMapJSON(t, rootedSrv, "tok", "/transfer/upload/start", map[string]any{
+	code, upStart := postTestJSONURL(t, rootedSrv.URL, "tok", "/transfer/upload/start", map[string]any{
 		"path":       insideUpload,
 		"totalBytes": 4,
 	})
@@ -1886,7 +1830,7 @@ func TestAllowlistUnrootedBlocksAllFileWritesWhileAllowingExecAndRootedWrites(t 
 		t.Fatalf("--allowlist + --root /transfer/upload/start got %d, want 200: %#v", code, upStart)
 	}
 	upID := upStart["uploadId"].(string)
-	code, res = postMapJSON(t, rootedSrv, "tok", "/transfer/upload/part", map[string]any{
+	code, res = postTestJSONURL(t, rootedSrv.URL, "tok", "/transfer/upload/part", map[string]any{
 		"uploadId": upID,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString([]byte("data")),
@@ -1894,7 +1838,7 @@ func TestAllowlistUnrootedBlocksAllFileWritesWhileAllowingExecAndRootedWrites(t 
 	if code != http.StatusOK {
 		t.Fatalf("--allowlist + --root /transfer/upload/part got %d, want 200: %#v", code, res)
 	}
-	code, res = postMapJSON(t, rootedSrv, "tok", "/transfer/upload/commit", map[string]any{
+	code, res = postTestJSONURL(t, rootedSrv.URL, "tok", "/transfer/upload/commit", map[string]any{
 		"uploadId": upID,
 	})
 	if code != http.StatusOK {

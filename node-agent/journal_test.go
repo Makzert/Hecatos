@@ -1,13 +1,10 @@
 package main
 
 import (
-	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -172,21 +169,6 @@ func TestExecPIDChildHelper(t *testing.T) {
 	os.Exit(0)
 }
 
-func postAuthedJSON(t *testing.T, h http.Handler, path string, body any) (*httptest.ResponseRecorder, map[string]any) {
-	t.Helper()
-	var buf bytes.Buffer
-	if err := json.NewEncoder(&buf).Encode(body); err != nil {
-		t.Fatalf("encode %s: %v", path, err)
-	}
-	req := httptest.NewRequest(http.MethodPost, path, &buf)
-	req.Header.Set("Authorization", "Bearer secret")
-	rec := httptest.NewRecorder()
-	h.ServeHTTP(rec, req)
-	var out map[string]any
-	_ = json.Unmarshal(rec.Body.Bytes(), &out)
-	return rec, out
-}
-
 func TestCommandJournalRecordPIDUnitAndCrashRecovery(t *testing.T) {
 	dir := t.TempDir()
 	j, err := openCommandJournal(dir)
@@ -302,9 +284,9 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 		if expectedPID > 0 && dbPID != expectedPID {
 			t.Fatalf("sqlite pid for %s = %d, want %d", commandID, dbPID, expectedPID)
 		}
-		rec, statusBody := postAuthedJSON(t, h, "/command/status", map[string]any{"commandId": commandID})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("/command/status %s failed: %d %s", commandID, rec.Code, rec.Body.String())
+		code, statusBody := postTestJSONHandler(t, h, "secret", "/command/status", map[string]any{"commandId": commandID})
+		if code != http.StatusOK {
+			t.Fatalf("/command/status %s failed: %d %v", commandID, code, statusBody)
 		}
 		gotPID, ok := statusBody["pid"].(float64)
 		if !ok || int(gotPID) != dbPID {
@@ -314,7 +296,7 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 	}
 
 	// 1. /exec persists real child PID in SQLite commands.pid and /command/status.
-	rec, execBody := postAuthedJSON(t, h, "/exec", map[string]any{
+	code, execBody := postTestJSONHandler(t, h, "secret", "/exec", map[string]any{
 		"program":    exe,
 		"args":       []string{"-test.run=^TestExecPIDChildHelper$"},
 		"env":        map[string]string{"HECATOS_EXEC_PID_HELPER": "1"},
@@ -322,8 +304,8 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 		"streamId":   "stream-real-pid",
 		"commandSeq": 1,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/exec failed: %d %s", rec.Code, rec.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("/exec failed: %d %v", code, execBody)
 	}
 	stdout, _ := execBody["stdout"].(string)
 	idx := strings.Index(stdout, "PID=")
@@ -338,13 +320,13 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 	assertCommandPID("cmd-exec-real-pid", childPID)
 
 	// 2. /session/exec persists real shell PID in SQLite commands.pid and /command/status.
-	rec, sessBody := postAuthedJSON(t, h, "/session/create", map[string]any{
+	code, sessBody := postTestJSONHandler(t, h, "secret", "/session/create", map[string]any{
 		"commandId":  "cmd-sess-create-pid",
 		"streamId":   "stream-real-pid",
 		"commandSeq": 2,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/session/create failed: %d %s", rec.Code, rec.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("/session/create failed: %d %v", code, sessBody)
 	}
 	sessID, _ := sessBody["sessionId"].(string)
 	if sessID == "" {
@@ -356,15 +338,15 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 	if runtime.GOOS == "windows" {
 		sessCmd = "Write-Output \"SHELL_PID=$PID\""
 	}
-	rec, sessExecBody := postAuthedJSON(t, h, "/session/exec", map[string]any{
+	code, sessExecBody := postTestJSONHandler(t, h, "secret", "/session/exec", map[string]any{
 		"sessionId":  sessID,
 		"command":    sessCmd,
 		"commandId":  "cmd-sess-exec-pid",
 		"streamId":   "stream-real-pid",
 		"commandSeq": 3,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/session/exec failed: %d %s", rec.Code, rec.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("/session/exec failed: %d %v", code, sessExecBody)
 	}
 	sessStdout, _ := sessExecBody["stdout"].(string)
 	sIdx := strings.Index(sessStdout, "SHELL_PID=")
@@ -379,7 +361,7 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 	assertCommandPID("cmd-sess-exec-pid", sessPID)
 
 	// 3. /bg/start persists real osPid in SQLite commands.pid and /command/status.
-	rec, bgStartBody := postAuthedJSON(t, h, "/bg/start", map[string]any{
+	code, bgStartBody := postTestJSONHandler(t, h, "secret", "/bg/start", map[string]any{
 		"program":    exe,
 		"args":       []string{"-test.run=^TestExecPIDChildHelper$"},
 		"env":        map[string]string{"HECATOS_EXEC_PID_HELPER": "1"},
@@ -387,8 +369,8 @@ func TestHTTPExecSessionAndBgPersistRealPIDToSQLiteAndCommandStatus(t *testing.T
 		"streamId":   "stream-real-pid",
 		"commandSeq": 4,
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/bg/start failed: %d %s", rec.Code, rec.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("/bg/start failed: %d %v", code, bgStartBody)
 	}
 	bgOsPID, ok := bgStartBody["osPid"].(float64)
 	if !ok || int(bgOsPID) <= 0 {
@@ -410,15 +392,15 @@ func TestCommandStatusExposesLiveTransferUploadID(t *testing.T) {
 
 	startUpload := func(cmdID string, seq int64, dstName string, totalBytes int) string {
 		t.Helper()
-		rec, startRes := postAuthedJSON(t, h, "/transfer/upload/start", map[string]any{
+		code, startRes := postTestJSONHandler(t, h, "secret", "/transfer/upload/start", map[string]any{
 			"path":       filepath.Join(dir, dstName),
 			"totalBytes": totalBytes,
 			"commandId":  cmdID,
 			"streamId":   "stream-upload-id",
 			"commandSeq": seq,
 		})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("/transfer/upload/start %s failed: %d %s", cmdID, rec.Code, rec.Body.String())
+		if code != http.StatusOK {
+			t.Fatalf("/transfer/upload/start %s failed: %d %v", cmdID, code, startRes)
 		}
 		uploadID, _ := startRes["uploadId"].(string)
 		if uploadID == "" {
@@ -429,9 +411,9 @@ func TestCommandStatusExposesLiveTransferUploadID(t *testing.T) {
 
 	assertLiveUploadStatus := func(cmdID, wantUploadID string) {
 		t.Helper()
-		rec, statusRes := postAuthedJSON(t, h, "/command/status", map[string]any{"commandId": cmdID})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("/command/status %s failed: %d %s", cmdID, rec.Code, rec.Body.String())
+		code, statusRes := postTestJSONHandler(t, h, "secret", "/command/status", map[string]any{"commandId": cmdID})
+		if code != http.StatusOK {
+			t.Fatalf("/command/status %s failed: %d %v", cmdID, code, statusRes)
 		}
 		if statusRes["kind"] != "transfer-upload" {
 			t.Fatalf("kind = %#v, want transfer-upload", statusRes["kind"])
@@ -458,9 +440,9 @@ func TestCommandStatusExposesLiveTransferUploadID(t *testing.T) {
 
 	assertClearedUploadStatus := func(cmdID, wantStatus string) {
 		t.Helper()
-		rec, statusRes := postAuthedJSON(t, h, "/command/status", map[string]any{"commandId": cmdID})
-		if rec.Code != http.StatusOK {
-			t.Fatalf("/command/status %s failed: %d %s", cmdID, rec.Code, rec.Body.String())
+		code, statusRes := postTestJSONHandler(t, h, "secret", "/command/status", map[string]any{"commandId": cmdID})
+		if code != http.StatusOK {
+			t.Fatalf("/command/status %s failed: %d %v", cmdID, code, statusRes)
 		}
 		if statusRes["status"] != wantStatus {
 			t.Fatalf("status = %#v, want %q", statusRes["status"], wantStatus)
@@ -476,40 +458,40 @@ func TestCommandStatusExposesLiveTransferUploadID(t *testing.T) {
 	// 1. Live upload exposes uploadId & native.uploadId, then clears on /transfer/upload/abort.
 	up1 := startUpload("cmd-up-abort", 1, "abort.bin", 3)
 	assertLiveUploadStatus("cmd-up-abort", up1)
-	rec, _ := postAuthedJSON(t, h, "/transfer/upload/abort", map[string]any{"uploadId": up1})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/transfer/upload/abort failed: %d %s", rec.Code, rec.Body.String())
+	code, body := postTestJSONHandler(t, h, "secret", "/transfer/upload/abort", map[string]any{"uploadId": up1})
+	if code != http.StatusOK {
+		t.Fatalf("/transfer/upload/abort failed: %d %v", code, body)
 	}
 	assertClearedUploadStatus("cmd-up-abort", "canceled")
 
 	// 2. Committed upload exposes uploadId while live, then clears on /transfer/upload/commit.
 	up2 := startUpload("cmd-up-commit", 2, "commit.bin", 3)
 	assertLiveUploadStatus("cmd-up-commit", up2)
-	rec, _ = postAuthedJSON(t, h, "/transfer/upload/part", map[string]any{
+	code, body = postTestJSONHandler(t, h, "secret", "/transfer/upload/part", map[string]any{
 		"uploadId": up2,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString([]byte("abc")),
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/transfer/upload/part failed: %d %s", rec.Code, rec.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("/transfer/upload/part failed: %d %v", code, body)
 	}
-	rec, _ = postAuthedJSON(t, h, "/transfer/upload/commit", map[string]any{"uploadId": up2})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/transfer/upload/commit failed: %d %s", rec.Code, rec.Body.String())
+	code, body = postTestJSONHandler(t, h, "secret", "/transfer/upload/commit", map[string]any{"uploadId": up2})
+	if code != http.StatusOK {
+		t.Fatalf("/transfer/upload/commit failed: %d %v", code, body)
 	}
 	assertClearedUploadStatus("cmd-up-commit", "succeeded")
 
 	// 3. Reconciled upload exposes uploadId while live, then clears on /command/reconcile.
 	up3 := startUpload("cmd-up-reconcile", 3, "reconcile.bin", 3)
 	assertLiveUploadStatus("cmd-up-reconcile", up3)
-	rec, _ = postAuthedJSON(t, h, "/command/reconcile", map[string]any{
+	code, body = postTestJSONHandler(t, h, "secret", "/command/reconcile", map[string]any{
 		"commandId":       "cmd-up-reconcile",
 		"reconcileStatus": "canceled",
 		"expectedStatus":  "running",
 		"reason":          "operator aborted live upload",
 	})
-	if rec.Code != http.StatusOK {
-		t.Fatalf("/command/reconcile failed: %d %s", rec.Code, rec.Body.String())
+	if code != http.StatusOK {
+		t.Fatalf("/command/reconcile failed: %d %v", code, body)
 	}
 	assertClearedUploadStatus("cmd-up-reconcile", "canceled")
 }

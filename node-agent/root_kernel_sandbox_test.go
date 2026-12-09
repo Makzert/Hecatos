@@ -33,7 +33,7 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 
 	// 1. /write (creates parent subdir inside root1 via *os.Root)
 	fileA := filepath.Join(root1, "nested", "a.txt")
-	code, res := postMapJSON(t, srv, "tok", "/write", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/write", map[string]any{
 		"path":    fileA,
 		"content": "hello kernel root\n",
 	})
@@ -43,17 +43,17 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	shaA, _ := res["sha256"].(string)
 
 	// 2. /read (raw + hash, and text:true)
-	code, res = postMapJSON(t, srv, "tok", "/read", map[string]any{"path": fileA, "hash": true})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/read", map[string]any{"path": fileA, "hash": true})
 	if code != http.StatusOK || res["content"] != "hello kernel root\n" || res["sha256"] != shaA {
 		t.Fatalf("/read raw under --root failed: %d %+v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/read", map[string]any{"path": fileA, "text": true})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/read", map[string]any{"path": fileA, "text": true})
 	if code != http.StatusOK || res["content"] != "hello kernel root\n" || res["sha256"] != shaA {
 		t.Fatalf("/read text:true under --root failed: %d %+v", code, res)
 	}
 
 	// 3. /edit
-	code, res = postMapJSON(t, srv, "tok", "/edit", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/edit", map[string]any{
 		"path":           fileA,
 		"expectedSha256": shaA,
 		"edits":          []map[string]any{{"oldText": "kernel root", "newText": "os.Root"}},
@@ -64,41 +64,41 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	editedSha, _ := res["sha256"].(string)
 
 	// 4. /fs/stat (with hash)
-	code, res = postMapJSON(t, srv, "tok", "/fs/stat", map[string]any{"path": fileA, "hash": true})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/stat", map[string]any{"path": fileA, "hash": true})
 	if code != http.StatusOK || res["exists"] != true || res["sha256"] != editedSha {
 		t.Fatalf("/fs/stat under --root failed: %d %+v", code, res)
 	}
 
 	// 5. /list (on root itself and nested subdir)
-	code, res = postMapJSON(t, srv, "tok", "/list", map[string]any{"path": root1})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/list", map[string]any{"path": root1})
 	if code != http.StatusOK {
 		t.Fatalf("/list root1 failed: %d %+v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/list", map[string]any{"path": filepath.Join(root1, "nested")})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/list", map[string]any{"path": filepath.Join(root1, "nested")})
 	if code != http.StatusOK {
 		t.Fatalf("/list nested failed: %d %+v", code, res)
 	}
 
 	// 6. /fs/cp (single file + recursive dir across roots)
 	fileCopy := filepath.Join(root1, "nested", "a-copy.txt")
-	code, res = postMapJSON(t, srv, "tok", "/fs/cp", map[string]any{"src": fileA, "dst": fileCopy})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/cp", map[string]any{"src": fileA, "dst": fileCopy})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/cp file failed: %d %+v", code, res)
 	}
 	dirCopy := filepath.Join(root2, "copied-dir")
-	code, res = postMapJSON(t, srv, "tok", "/fs/cp", map[string]any{"src": filepath.Join(root1, "nested"), "dst": dirCopy, "recursive": true})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/cp", map[string]any{"src": filepath.Join(root1, "nested"), "dst": dirCopy, "recursive": true})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/cp recursive dir across roots failed: %d %+v", code, res)
 	}
 
 	// 7. /fs/mv (same-root rename + cross-root copy+delete)
 	sameRootDst := filepath.Join(root1, "nested", "a-renamed.txt")
-	code, res = postMapJSON(t, srv, "tok", "/fs/mv", map[string]any{"src": fileCopy, "dst": sameRootDst})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/mv", map[string]any{"src": fileCopy, "dst": sameRootDst})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/mv same-root failed: %d %+v", code, res)
 	}
 	crossRootDst := filepath.Join(root2, "moved-from-root1.txt")
-	code, res = postMapJSON(t, srv, "tok", "/fs/mv", map[string]any{"src": sameRootDst, "dst": crossRootDst})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/mv", map[string]any{"src": sameRootDst, "dst": crossRootDst})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/mv cross-root failed: %d %+v", code, res)
 	}
@@ -107,7 +107,7 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	}
 
 	// 8. /fs/mv MUST refuse to overwrite a configured --root directory itself (403)
-	code, res = postMapJSON(t, srv, "tok", "/fs/mv", map[string]any{"src": filepath.Join(root1, "nested"), "dst": root2})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/mv", map[string]any{"src": filepath.Join(root1, "nested"), "dst": root2})
 	if code != http.StatusForbidden {
 		t.Fatalf("/fs/mv overwriting configured --root got %d %+v, want 403", code, res)
 	}
@@ -116,7 +116,7 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	upPayload := []byte("uploaded-through-os-root")
 	upSum := sha256.Sum256(upPayload)
 	upTarget := filepath.Join(root2, "sub", "uploaded.bin")
-	code, res = postMapJSON(t, srv, "tok", "/transfer/upload/start", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/start", map[string]any{
 		"path":       upTarget,
 		"totalBytes": len(upPayload),
 		"sha256":     hex.EncodeToString(upSum[:]),
@@ -125,7 +125,7 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 		t.Fatalf("/transfer/upload/start under --root failed: %d %+v", code, res)
 	}
 	uploadID := res["uploadId"].(string)
-	code, res = postMapJSON(t, srv, "tok", "/transfer/upload/part", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/part", map[string]any{
 		"uploadId": uploadID,
 		"offset":   0,
 		"data":     base64.StdEncoding.EncodeToString(upPayload),
@@ -133,18 +133,18 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	if code != http.StatusOK {
 		t.Fatalf("/transfer/upload/part failed: %d %+v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/transfer/upload/commit", map[string]any{"uploadId": uploadID})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/commit", map[string]any{"uploadId": uploadID})
 	if code != http.StatusOK {
 		t.Fatalf("/transfer/upload/commit under --root failed: %d %+v", code, res)
 	}
 
 	// 10. /transfer/download/* (start -> chunk -> close) inside root2
-	code, res = postMapJSON(t, srv, "tok", "/transfer/download/start", map[string]any{"path": upTarget})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/download/start", map[string]any{"path": upTarget})
 	if code != http.StatusOK || res["sha256"] != hex.EncodeToString(upSum[:]) {
 		t.Fatalf("/transfer/download/start under --root failed: %d %+v", code, res)
 	}
 	downloadID := res["downloadId"].(string)
-	code, res = postMapJSON(t, srv, "tok", "/transfer/download/chunk", map[string]any{"downloadId": downloadID})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/download/chunk", map[string]any{"downloadId": downloadID})
 	if code != http.StatusOK {
 		t.Fatalf("/transfer/download/chunk failed: %d %+v", code, res)
 	}
@@ -152,7 +152,7 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	if err != nil || string(gotDown) != string(upPayload) {
 		t.Fatalf("downloaded payload = %q (%v), want %q", string(gotDown), err, string(upPayload))
 	}
-	code, _ = postMapJSON(t, srv, "tok", "/transfer/download/close", map[string]any{"downloadId": downloadID})
+	code, _ = postTestJSONURL(t, srv.URL, "tok", "/transfer/download/close", map[string]any{"downloadId": downloadID})
 	if code != http.StatusOK {
 		t.Fatalf("/transfer/download/close failed: %d", code)
 	}
@@ -162,7 +162,7 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	if err := os.WriteFile(videoPath, []byte("fake-mp4-bytes"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/media/ticket", map[string]any{"path": videoPath})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/media/ticket", map[string]any{"path": videoPath})
 	if code != http.StatusOK {
 		t.Fatalf("/media/ticket under --root failed: %d %+v", code, res)
 	}
@@ -181,11 +181,11 @@ func TestRootKernelSandboxEndToEndAllEndpoints(t *testing.T) {
 	}
 
 	// 12. /fs/rm (single file + recursive dir)
-	code, res = postMapJSON(t, srv, "tok", "/fs/rm", map[string]any{"path": crossRootDst})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/rm", map[string]any{"path": crossRootDst})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/rm file under --root failed: %d %+v", code, res)
 	}
-	code, res = postMapJSON(t, srv, "tok", "/fs/rm", map[string]any{"path": dirCopy, "recursive": true})
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/rm", map[string]any{"path": dirCopy, "recursive": true})
 	if code != http.StatusOK {
 		t.Fatalf("/fs/rm recursive dir under --root failed: %d %+v", code, res)
 	}
@@ -387,7 +387,7 @@ func TestUninstallGracefulShutdownAndNoPkill(t *testing.T) {
 	srv := httptest.NewServer(handler(cfg, time.Now()))
 	defer srv.Close()
 
-	code, res := postMapJSON(t, srv, "tok", "/uninstall", map[string]any{})
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/uninstall", map[string]any{})
 	if code != http.StatusOK || res["ok"] != true {
 		t.Fatalf("POST /uninstall got %d %+v, want 200 ok", code, res)
 	}
@@ -436,7 +436,7 @@ func TestRootFDMetadataPreservationAndUploadTmpSymlinkSwap(t *testing.T) {
 	defer srv.Close()
 
 	// 1. /write under --root preserves extended metadata via FD/handle APIs.
-	code, res := postMapJSON(t, srv, "tok", "/write", map[string]any{
+	code, res := postTestJSONURL(t, srv.URL, "tok", "/write", map[string]any{
 		"path":    target,
 		"content": "v2",
 	})
@@ -449,7 +449,7 @@ func TestRootFDMetadataPreservationAndUploadTmpSymlinkSwap(t *testing.T) {
 
 	// 2. /fs/cp under --root preserves extended metadata via FD/handle APIs.
 	copied := filepath.Join(rootDir, "meta-copy.txt")
-	code, res = postMapJSON(t, srv, "tok", "/fs/cp", map[string]any{
+	code, res = postTestJSONURL(t, srv.URL, "tok", "/fs/cp", map[string]any{
 		"src": target,
 		"dst": copied,
 	})
@@ -468,7 +468,7 @@ func TestRootFDMetadataPreservationAndUploadTmpSymlinkSwap(t *testing.T) {
 			t.Fatal(err)
 		}
 		payload := []byte("upload-v3")
-		code, upStart := postMapJSON(t, srv, "tok", "/transfer/upload/start", map[string]any{
+		code, upStart := postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/start", map[string]any{
 			"path":       target,
 			"totalBytes": len(payload),
 		})
@@ -476,7 +476,7 @@ func TestRootFDMetadataPreservationAndUploadTmpSymlinkSwap(t *testing.T) {
 			t.Fatalf("/transfer/upload/start failed: %d %+v", code, upStart)
 		}
 		uploadID := upStart["uploadId"].(string)
-		code, res = postMapJSON(t, srv, "tok", "/transfer/upload/part", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/part", map[string]any{
 			"uploadId": uploadID,
 			"offset":   0,
 			"data":     base64.StdEncoding.EncodeToString(payload),
@@ -496,7 +496,7 @@ func TestRootFDMetadataPreservationAndUploadTmpSymlinkSwap(t *testing.T) {
 			t.Fatalf("symlink u.tmp -> outsideFile: %v", err)
 		}
 
-		code, res = postMapJSON(t, srv, "tok", "/transfer/upload/commit", map[string]any{
+		code, res = postTestJSONURL(t, srv.URL, "tok", "/transfer/upload/commit", map[string]any{
 			"uploadId": uploadID,
 		})
 		if code != http.StatusForbidden {
@@ -617,7 +617,7 @@ func TestAllowlistArgvBatchBlockingCrossPlatform(t *testing.T) {
 	defer srv.Close()
 	for _, prog := range cfg.allowlist {
 		for _, ep := range []string{"/exec", "/bg/start"} {
-			code, res := postMapJSON(t, srv, "tok", ep, map[string]any{
+			code, res := postTestJSONURL(t, srv.URL, "tok", ep, map[string]any{
 				"program": prog,
 				"args":    []string{"arg1"},
 			})

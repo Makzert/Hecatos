@@ -9,10 +9,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
-	"net/http/httptest"
 	"os"
 	"path/filepath"
-	"runtime"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -20,26 +18,6 @@ import (
 	"time"
 	"unicode/utf16"
 )
-
-func postTestServerJSON(t *testing.T, srv http.Handler, token, path string, body map[string]any) (int, map[string]any) {
-	t.Helper()
-	raw, err := json.Marshal(body)
-	if err != nil {
-		t.Fatal(err)
-	}
-	req := httptest.NewRequest(http.MethodPost, path, bytes.NewReader(raw))
-	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", "application/json")
-	rec := httptest.NewRecorder()
-	srv.ServeHTTP(rec, req)
-	var out map[string]any
-	if rec.Body.Len() > 0 {
-		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
-			t.Fatalf("POST %s (%d) non-JSON body %q: %v", path, rec.Code, rec.Body.String(), err)
-		}
-	}
-	return rec.Code, out
-}
 
 func encodeUTF16LEWithBOM(s string) []byte {
 	u16 := utf16.Encode([]rune(s))
@@ -70,7 +48,7 @@ func TestStreamingReadLinesAndHeadPage(t *testing.T) {
 	if err := os.WriteFile(crlfPath, []byte(crlfText), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res := postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":     crlfPath,
 		"maxBytes": 24576,
 	})
@@ -101,7 +79,7 @@ func TestStreamingReadLinesAndHeadPage(t *testing.T) {
 		t.Fatal(err)
 	}
 	wantSum := sha256.Sum256(u16Bytes)
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":    u16Path,
 		"endLine": 2,
 		"hash":    true,
@@ -129,7 +107,7 @@ func TestStreamingReadLinesAndHeadPage(t *testing.T) {
 	if err := os.WriteFile(ansiPath, []byte(ansiBuf.String()), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":      ansiPath,
 		"startLine": 1,
 		"endLine":   400,
@@ -153,7 +131,7 @@ func TestStreamingReadLinesAndHeadPage(t *testing.T) {
 	if err := os.WriteFile(megaPath, []byte(strings.Repeat("M", 90<<10)+"\nsecond\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":      megaPath,
 		"startLine": 1,
 		"endLine":   1,
@@ -170,7 +148,7 @@ func TestStreamingReadLinesAndHeadPage(t *testing.T) {
 	if err := os.WriteFile(binPath, []byte("header\n\x00\x01\x02\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":      binPath,
 		"startLine": 1,
 		"endLine":   5,
@@ -189,7 +167,7 @@ func TestStreamingTailLinesSmallAndLarge(t *testing.T) {
 	if err := os.WriteFile(smallPath, []byte("L1\nL2\nL3\nL4\nL5\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res := postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":      smallPath,
 		"tailLines": 2,
 	})
@@ -222,7 +200,7 @@ func TestStreamingTailLinesSmallAndLarge(t *testing.T) {
 	}
 	_ = f.Close()
 
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":      largePath,
 		"tailLines": 3,
 	})
@@ -258,7 +236,7 @@ func TestReadTextByteRangeUTF8AndMultibyte(t *testing.T) {
 	}
 
 	// Offset 1 lands inside BOM -> aligns to byte 3 ("你"); limit 7 lands mid-"世" -> trims back to "你好" (6 bytes).
-	code, res := postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":   utf8Path,
 		"text":   true,
 		"offset": 1,
@@ -272,7 +250,7 @@ func TestReadTextByteRangeUTF8AndMultibyte(t *testing.T) {
 	}
 
 	// Mid-rune offset (byte 4, second byte of "你") skips continuation bytes forward to "好" (byte 6) and reads to EOF.
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":   utf8Path,
 		"text":   true,
 		"offset": 4,
@@ -290,7 +268,7 @@ func TestReadTextByteRangeUTF8AndMultibyte(t *testing.T) {
 	if err := os.WriteFile(badUTF8Path, []byte("valid\xff\xfeinvalid\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path":   badUTF8Path,
 		"text":   true,
 		"offset": 0,
@@ -334,9 +312,7 @@ func TestStreamingGrepSingleFileAndDirectorySandbox(t *testing.T) {
 	}
 	linkPath := filepath.Join(rootDir, "src", "escape_link.txt")
 	hasSymlink := os.Symlink(filepath.Join(outsideDir, "secret.txt"), linkPath) == nil
-	if runtime.GOOS != "windows" {
-		_ = syscall.Mkfifo(filepath.Join(rootDir, "src", "blocking.fifo"), 0o600)
-	}
+	createOptionalTestFIFO(filepath.Join(rootDir, "src", "blocking.fifo"))
 
 	sandboxCfg := &config{
 		token: "tok",
@@ -347,7 +323,7 @@ func TestStreamingGrepSingleFileAndDirectorySandbox(t *testing.T) {
 
 	// 1. Directory grep under --root: matches app.go + UTF-16LE win.txt, skips .git, node_modules, binary, symlink, and FIFO!
 	caseSensitive := false
-	code, res := postTestServerJSON(t, sandboxSrv, "tok", "/read", map[string]any{
+	code, res := postTestJSONHandler(t, sandboxSrv, "tok", "/read", map[string]any{
 		"path":          rootDir,
 		"grep":          "needle",
 		"caseSensitive": caseSensitive,
@@ -374,7 +350,7 @@ func TestStreamingGrepSingleFileAndDirectorySandbox(t *testing.T) {
 
 	// 2. Direct grep on symlink target must fail closed (403 under --root, 400 in open mode).
 	if hasSymlink {
-		code, _ = postTestServerJSON(t, sandboxSrv, "tok", "/read", map[string]any{
+		code, _ = postTestJSONHandler(t, sandboxSrv, "tok", "/read", map[string]any{
 			"path": linkPath,
 			"grep": "NEEDLE",
 		})
@@ -383,7 +359,7 @@ func TestStreamingGrepSingleFileAndDirectorySandbox(t *testing.T) {
 		}
 
 		openSrv := handler(&config{token: "tok"}, time.Now())
-		code, _ = postTestServerJSON(t, openSrv, "tok", "/read", map[string]any{
+		code, _ = postTestJSONHandler(t, openSrv, "tok", "/read", map[string]any{
 			"path": linkPath,
 			"grep": "NEEDLE",
 		})
@@ -393,7 +369,7 @@ func TestStreamingGrepSingleFileAndDirectorySandbox(t *testing.T) {
 	}
 
 	// 3. Invalid regex returns 400 invalid_regex.
-	code, res = postTestServerJSON(t, sandboxSrv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, sandboxSrv, "tok", "/read", map[string]any{
 		"path":    filepath.Join(rootDir, "src", "app.go"),
 		"grep":    "([unclosed",
 		"isRegex": true,
@@ -459,7 +435,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 		}
 		return nil
 	})
-	code, listRes := postTestServerJSON(t, srv, "tok", "/list", map[string]any{"path": bigListDir})
+	code, listRes := postTestJSONHandler(t, srv, "tok", "/list", map[string]any{"path": bigListDir})
 	j.setTestInjectSqliteFull(nil)
 	if code != http.StatusOK {
 		t.Fatalf("expected /list to fail-open on SQLITE_FULL, got %d %+v", code, listRes)
@@ -494,7 +470,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 	})
 
 	// Sequence gap (seq=2 when head=0) MUST fail-closed with 409 sequence_gap without deleting victimA!
-	code, gapRes := postTestServerJSON(t, srv, "tok", "/fs/rm", map[string]any{
+	code, gapRes := postTestJSONHandler(t, srv, "tok", "/fs/rm", map[string]any{
 		"path":       victimA,
 		"streamId":   "rm-stream",
 		"commandId":  "rm-gap",
@@ -508,7 +484,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 	}
 
 	// Valid seq=1 deletes victimA, frees space, and atomically records seq=1 in commands + streams.head_seq=1!
-	code, rmRes := postTestServerJSON(t, srv, "tok", "/fs/rm", map[string]any{
+	code, rmRes := postTestJSONHandler(t, srv, "tok", "/fs/rm", map[string]any{
 		"path":       victimA,
 		"streamId":   "rm-stream",
 		"commandId":  "rm-cmd-1",
@@ -531,7 +507,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 
 	// Duplicate commandId while disk is full again MUST fail-closed with 409 duplicate_command_id!
 	j.setTestInjectSqliteFull(func(op string) error { return syscall.ENOSPC })
-	code, dupRes := postTestServerJSON(t, srv, "tok", "/fs/rm", map[string]any{
+	code, dupRes := postTestJSONHandler(t, srv, "tok", "/fs/rm", map[string]any{
 		"path":       victimA,
 		"streamId":   "rm-stream",
 		"commandId":  "rm-cmd-1",
@@ -547,7 +523,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 	if err := os.WriteFile(victimB, []byte("cross-mount"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, bypassRes := postTestServerJSON(t, srv, "tok", "/fs/rm", map[string]any{
+	code, bypassRes := postTestJSONHandler(t, srv, "tok", "/fs/rm", map[string]any{
 		"path":       victimB,
 		"streamId":   "rm-stream",
 		"commandId":  "rm-cmd-2",
@@ -568,7 +544,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 	}
 
 	// Lost-response retry of the already-removed path while disk is still full returns 404 + journalBypassed:"disk_full".
-	code, retry404Res := postTestServerJSON(t, srv, "tok", "/fs/rm", map[string]any{
+	code, retry404Res := postTestJSONHandler(t, srv, "tok", "/fs/rm", map[string]any{
 		"path":       victimB,
 		"streamId":   "rm-stream",
 		"commandId":  "rm-cmd-2",
@@ -581,7 +557,7 @@ func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 
 	// Once disk space recovers, seq=2 is cleanly accepted for the next normal mutation!
 	nextWritePath := filepath.Join(dir, "recovered.txt")
-	code, writeRes := postTestServerJSON(t, srv, "tok", "/write", map[string]any{
+	code, writeRes := postTestJSONHandler(t, srv, "tok", "/write", map[string]any{
 		"path":       nextWritePath,
 		"content":    "healthy again",
 		"streamId":   "rm-stream",
@@ -628,7 +604,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 
 	rmDone := make(chan int, 1)
 	go func() {
-		code, _ := postTestServerJSON(t, srv, "tok", "/fs/rm", map[string]any{
+		code, _ := postTestJSONHandler(t, srv, "tok", "/fs/rm", map[string]any{
 			"path":       victimRace,
 			"streamId":   "race-stream",
 			"commandId":  "race-rm-1",
@@ -642,7 +618,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	// it MUST wait on diskFullBypassMu.RLock() until /fs/rm commits seq=1, then receive 409 sequence_already_used!
 	writeDone := make(chan int, 1)
 	go func() {
-		code, _ := postTestServerJSON(t, srv, "tok", "/write", map[string]any{
+		code, _ := postTestJSONHandler(t, srv, "tok", "/write", map[string]any{
 			"path":       filepath.Join(dir, "concurrent.txt"),
 			"content":    "contender",
 			"streamId":   "race-stream",
@@ -672,7 +648,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 		t.Fatal(err)
 	}
 	// limit=1 on "\n" (1 raw byte, 2 JSON-escaped bytes) MUST return "\n" with nextOffset=1 (not empty infinite loop!).
-	code, res := postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": nlPath, "text": true, "offset": 0, "limit": 1,
 	})
 	if code != http.StatusOK || res["content"] != "\n" || res["nextOffset"] != float64(1) {
@@ -683,7 +659,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	if err := os.WriteFile(mbPath, []byte("你好"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": mbPath, "text": true, "offset": 0, "limit": 2,
 	})
 	if code != http.StatusBadRequest || res["errorCode"] != "invalid_read_params" {
@@ -695,7 +671,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	if err := os.WriteFile(gbkLeadPath, append([]byte{0xB0, 0xA1}, []byte("hello")...), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": gbkLeadPath, "text": true, "offset": 0, "limit": 32,
 	})
 	if code != http.StatusUnsupportedMediaType || res["errorCode"] != "text_decode_failed" {
@@ -707,7 +683,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	if err := os.WriteFile(boundaryPath, []byte("aaaa\x80bbbb"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": boundaryPath, "text": true, "offset": 0, "limit": 5,
 	})
 	if code != http.StatusUnsupportedMediaType || res["errorCode"] != "text_decode_failed" {
@@ -733,7 +709,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(grepDir, "02-long.js"), []byte(longMatchLine), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": grepDir, "grep": "NEEDLE_",
 	})
 	if code != http.StatusOK {
@@ -756,7 +732,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	if err := os.WriteFile(tailHeavyPath, heavyBuf.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": tailHeavyPath, "tailLines": 2000,
 	})
 	if code != http.StatusOK {
@@ -785,12 +761,12 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 		{"path": gbkNoBomPath, "startLine": 1, "endLine": 2},
 		{"path": gbkNoBomPath, "tailLines": 2},
 	} {
-		code, res = postTestServerJSON(t, srv, "tok", "/read", probeBody)
+		code, res = postTestJSONHandler(t, srv, "tok", "/read", probeBody)
 		if code != http.StatusUnsupportedMediaType || res["errorCode"] != "text_decode_failed" {
 			t.Fatalf("expected 415 text_decode_failed on un-BOMed GBK for %+v, got %d %+v", probeBody, code, res)
 		}
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": gbkNoBomPath, "maxBytes": 24576, "sourceEncoding": "gbk",
 	})
 	if code != http.StatusOK || res["content"] != "中文配置=正常\n第二行=通过\n" {
@@ -802,7 +778,7 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	if err := os.WriteFile(legitFFFDPath, []byte(legitFFFD), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	code, res = postTestServerJSON(t, srv, "tok", "/read", map[string]any{
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
 		"path": legitFFFDPath, "maxBytes": 24576,
 	})
 	if code != http.StatusOK || res["content"] != legitFFFD {

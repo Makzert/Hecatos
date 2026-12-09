@@ -601,7 +601,7 @@ func TestWindowsAllowlistArgvCwdRelativeBatchScripts(t *testing.T) {
 	defer srv.Close()
 
 	for _, ep := range []string{"/exec", "/bg/start"} {
-		code, res := postMapJSON(t, srv, "tok", ep, map[string]any{
+		code, res := postTestJSONURL(t, srv.URL, "tok", ep, map[string]any{
 			"program": `.\build`,
 			"args":    []string{"& calc"},
 			"cwd":     workDir,
@@ -629,7 +629,7 @@ func TestWindowsAllowlistArgvCwdRelativeBatchScripts(t *testing.T) {
 	rootSrv := httptest.NewServer(handler(rootCfg, time.Now()))
 	defer rootSrv.Close()
 	for _, ep := range []string{"/exec", "/bg/start"} {
-		code, res := postMapJSON(t, rootSrv, "tok", ep, map[string]any{
+		code, res := postTestJSONURL(t, rootSrv.URL, "tok", ep, map[string]any{
 			"program": `.\build`,
 			"args":    []string{"& calc"},
 		})
@@ -678,3 +678,5 @@ func TestWindowsAllowlistArgvCwdRelativeBatchScripts(t *testing.T) {
 		}
 	}
 }
+
+func createOptionalTestFIFO(string) {}

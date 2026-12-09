@@ -514,7 +514,7 @@ func TestUpdateSignatureVerificationAndSingleFDStaging(t *testing.T) {
 	srv := httptest.NewServer(handler(cfg, time.Now()))
 	defer srv.Close()
 
-	httpCode, httpRes := postMapJSON(t, srv, "tok", "/update", map[string]any{
+	httpCode, httpRes := postTestJSONURL(t, srv.URL, "tok", "/update", map[string]any{
 		"path":           uploadHex,
 		"sha256":         payloadSha,
 		"targetVersion":  targetNext,
