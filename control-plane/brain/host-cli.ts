@@ -1,7 +1,7 @@
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { createGatewayServer } from "../gateway/gateway-server.ts";
-import { assertSafeBindAuth, formatUrlHost, normalizeBindHost } from "../gateway/http-routes.ts";
+import { assertSafeBindAuth, formatUrlHost, normalizeBindHost, resolveBindHost } from "../gateway/http-routes.ts";
 import { loadConfig } from "../gateway/nodes-config.ts";
 import { configFilePath, getBootstrapConfig } from "../gateway/onboarding/config.ts";
 import { startEmbeddedBrain, type EmbeddedBrainHandle } from "./embedded-brain.ts";
@@ -125,7 +125,7 @@ export function resolveHostBearerToken(
 export async function runBrainHostMain(factory: BrainHostCliFactory): Promise<void> {
   const parsed = parseHostArgs(process.argv.slice(2), process.env);
   const port = parsed.port ?? resolveEnvPort(process.env.BRAIN_HOST_PORT, 9080);
-  const bind = normalizeBindHost(parsed.bind ?? process.env.BRAIN_HOST_BIND ?? "") || "127.0.0.1";
+  const bind = resolveBindHost(parsed.bind ?? process.env.BRAIN_HOST_BIND ?? "") || "127.0.0.1";
   const displayHost = formatUrlHost(bind);
   const hostToken = resolveHostBearerToken(parsed, process.env);
   assertSafeBindAuth(

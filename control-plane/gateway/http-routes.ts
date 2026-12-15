@@ -1,9 +1,10 @@
 import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import type { NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
 import type { McpToggleController } from "./mcp-config.ts";
 import type { McpGatewayHandler } from "./mcp-server.ts";
-import { callNodeHostReconcileProbe } from "./node-client.ts";
+import { callNodeHostReconcileProbe, isTailscaleHostname } from "./node-client.ts";
 import { loadConfig } from "./nodes-config.ts";
 import {
   activeInvites,
@@ -15,7 +16,7 @@ import {
   pruneExpiredInvites,
   type BootstrapConfig,
 } from "./onboarding/config.ts";
-import { lanIP } from "./onboarding/network.ts";
+import { lanIP, tailscaleIP } from "./onboarding/network.ts";
 import { MAX_BOOTSTRAP_INVITES } from "./onboarding/server.ts";
 import { constantTimeEqual } from "./onboarding/signing.ts";
 import type { OnboardingTlsInfo } from "./onboarding/tls.ts";
@@ -44,6 +45,23 @@ export function normalizeBindHost(host: string): string {
   return trimmed;
 }
 
+export function resolveBindHost(
+  rawHost: string,
+  ifaces?: NodeJS.Dict<NetworkInterfaceInfo[]>,
+): string {
+  const normalized = normalizeBindHost(rawHost);
+  if (normalized.toLowerCase() === "tailscale") {
+    const ip = tailscaleIP(ifaces);
+    if (!ip) {
+      throw new Error(
+        "Unable to resolve local Tailscale interface IP for --bind tailscale; ensure Tailscale is running and connected",
+      );
+    }
+    return ip;
+  }
+  return normalized;
+}
+
 export function formatUrlHost(host: string): string {
   const bare = normalizeBindHost(host);
   return bare.includes(":") ? `[${bare}]` : bare;
@@ -69,43 +87,90 @@ export function parseRequestUrl(request: IncomingMessage): URL | undefined {
   }
 }
 
-export function resolveCorsOrigin(request: IncomingMessage, configuredOrigin?: string): string | undefined {
-  const origin = request.headers.origin;
-  if (!origin) return undefined;
-  if (configuredOrigin) {
-    if (configuredOrigin === "*" || configuredOrigin === origin) return configuredOrigin;
-    return undefined;
-  }
+export function parseHttpOrigin(raw: string): URL | undefined {
+  if (typeof raw !== "string" || raw.length === 0) return undefined;
   try {
-    const parsed = new URL(origin);
-    if (
-      (parsed.protocol === "http:" || parsed.protocol === "https:") &&
-      (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1" || parsed.hostname === "[::1]")
-    ) {
-      return origin;
-    }
+    const parsed = new URL(raw);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return undefined;
+    if (parsed.origin !== raw) return undefined;
+    return parsed;
   } catch {
     return undefined;
+  }
+}
+
+export function parseConfiguredOrigins(configuredOrigin?: string): string[] {
+  if (!configuredOrigin) return [];
+  return configuredOrigin
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter((entry) => entry.length > 0);
+}
+
+export function isWildcardCorsOrigin(configuredOrigin?: string): boolean {
+  return parseConfiguredOrigins(configuredOrigin).includes("*");
+}
+
+export function resolveCorsOrigin(
+  request: IncomingMessage,
+  configuredOrigin?: string,
+  options: { hasBearerToken?: boolean } = {},
+): string | undefined {
+  const origin = request.headers.origin;
+  if (!origin || typeof origin !== "string") return undefined;
+
+  const entries = parseConfiguredOrigins(configuredOrigin);
+  if (entries.length > 0) {
+    if (entries.includes("*")) return "*";
+    if (entries.some((entry) => entry.toLowerCase() !== "tailscale" && entry === origin)) return origin;
+    if (entries.some((entry) => entry.toLowerCase() === "tailscale")) {
+      const parsed = parseHttpOrigin(origin);
+      if (parsed && isTailscaleHostname(normalizeBindHost(parsed.hostname))) {
+        return origin;
+      }
+    }
+    return undefined;
+  }
+
+  const parsed = parseHttpOrigin(origin);
+  if (!parsed) return undefined;
+  const host = normalizeBindHost(parsed.hostname);
+  if (host === "localhost" || host === "127.0.0.1" || host === "::1") {
+    return origin;
+  }
+  if (
+    options.hasBearerToken === true &&
+    isTailscaleHostname(normalizeBindHost(request.socket?.localAddress ?? "")) &&
+    isTailscaleHostname(host)
+  ) {
+    return origin;
   }
   return undefined;
 }
 
-export function isOriginAllowed(request: IncomingMessage, configuredOrigin?: string): boolean {
+export function isOriginAllowed(
+  request: IncomingMessage,
+  configuredOrigin?: string,
+  options: { hasBearerToken?: boolean } = {},
+): boolean {
   if (!request.headers.origin) return true;
-  return resolveCorsOrigin(request, configuredOrigin) !== undefined;
+  return resolveCorsOrigin(request, configuredOrigin, options) !== undefined;
 }
 
 /**
  * Mitigates DNS rebinding against unauthenticated loopback listeners:
  * when no Bearer token is configured and the socket is bound to loopback,
- * require the Host header hostname to be loopback (or the explicitly configured
- * CORS origin's hostname, unless corsOrigin === "*").
+ * require the Host header hostname to be loopback (or an explicitly configured
+ * concrete CORS origin's hostname, unless corsOrigin includes "*").
+ * Note: the `"tailscale"` CORS keyword intentionally does NOT wildcard-allow
+ * arbitrary `*.ts.net` Host headers on unauthenticated loopback listeners.
  */
 export function isHostAllowedForRequest(
   request: IncomingMessage,
   options: { hasBearerToken: boolean; configuredOrigin?: string },
 ): boolean {
-  if (options.hasBearerToken || options.configuredOrigin === "*") return true;
+  const entries = parseConfiguredOrigins(options.configuredOrigin);
+  if (options.hasBearerToken || entries.includes("*")) return true;
   if (!isLoopbackAddress(request.socket?.localAddress)) return true;
   const rawHost = request.headers.host;
   if (!rawHost || typeof rawHost !== "string") return false;
@@ -115,12 +180,12 @@ export function isHostAllowedForRequest(
       return false;
     }
     if (isLoopbackAddress(parsed.hostname)) return true;
-    if (options.configuredOrigin) {
-      try {
-        const originHost = new URL(options.configuredOrigin).hostname.toLowerCase();
-        if (parsed.hostname.toLowerCase() === originHost) return true;
-      } catch {
-        // Ignore unparseable configuredOrigin; stay strict.
+    const reqHostLower = normalizeBindHost(parsed.hostname).toLowerCase();
+    for (const entry of entries) {
+      if (entry === "*" || entry.toLowerCase() === "tailscale") continue;
+      const originUrl = parseHttpOrigin(entry);
+      if (originUrl && normalizeBindHost(originUrl.hostname).toLowerCase() === reqHostLower) {
+        return true;
       }
     }
     return false;

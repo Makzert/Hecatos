@@ -5,10 +5,12 @@
   "type": "module",
   "scripts": {
     "dev": "vite",
+    "dev:tailscale": "node scripts/vite-tailscale.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --experimental-strip-types --test src/*.test.ts",
     "build": "tsc --noEmit && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "preview:tailscale": "node scripts/vite-tailscale.mjs preview"
   },
   "dependencies": {
     "@assistant-ui/react": "0.15.38",

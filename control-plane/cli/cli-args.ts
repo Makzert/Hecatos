@@ -30,7 +30,7 @@ Options:
   --gateway-only        Start lightweight Brain-free Gateway + MCP server only
   --mcp / --no-mcp      Enable or disable Gateway MCP (/mcp) on startup
   --port <n>            Listen port for --gateway-only (or standalone local server)
-  --bind <host>         Listen bind host for --gateway-only (default 127.0.0.1)
+  --bind <host>         Listen bind host (default 127.0.0.1; use "tailscale" for local Tailscale IP)
   --url <url>           Connect to remote Brain Host / cluster (or BRAIN_HOST_URL)
   --token <token>       Bearer token for Brain Host / Gateway (or BRAIN_HOST_TOKEN)
   --peers <u1,u2>       Additional Brain Host peer URLs for failover

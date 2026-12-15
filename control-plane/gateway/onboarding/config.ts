@@ -1,8 +1,8 @@
-import { chmodSync, existsSync, renameSync, unlinkSync, writeFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
+import { chmodSync, existsSync, renameSync, statSync, unlinkSync, writeFileSync, mkdirSync, readFileSync, realpathSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { homedir } from "node:os";
 import { basename, dirname, join, resolve } from "node:path";
-import { configCandidates, type NodesConfig } from "../nodes-config.ts";
+import { configCandidates, normalizeConfigPath, type NodesConfig } from "../nodes-config.ts";
 import {
   acquireOsLock,
   NODES_CONFIG_LOCK_SCOPE,
@@ -67,13 +67,48 @@ export function pruneExpiredInvites(b: BootstrapConfig, now = Date.now()): strin
   return remaining;
 }
 
-export function bootstrapAgentDir(cfg: NodesConfig): string {
+export const BUNDLED_NODE_AGENT_DIR = resolve(import.meta.dirname, "../../../node-agent");
+
+export type BootstrapAgentDirSource = "hecatos_env" | "config" | "pi_env" | "bundled" | "default";
+
+export interface ResolvedBootstrapAgentDir {
+  dir: string;
+  source: BootstrapAgentDirSource;
+}
+
+export const normalizeAgentDirPath = normalizeConfigPath;
+
+export function isExistingDirectory(dirPath: string): boolean {
+  try {
+    return statSync(dirPath).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+export function resolveBootstrapAgentDir(cfg: NodesConfig): ResolvedBootstrapAgentDir {
+  const hecatosEnv = normalizeAgentDirPath(process.env.HECATOS_NODE_AGENT_DIR);
+  if (hecatosEnv) return { dir: hecatosEnv, source: "hecatos_env" };
   const b = getBootstrapConfig(cfg);
-  return b.agentDir || process.env.PI_NODE_AGENT_DIR || join(homedir(), "node-agent");
+  const configured = normalizeAgentDirPath(b.agentDir);
+  if (configured) return { dir: configured, source: "config" };
+  const piEnv = normalizeAgentDirPath(process.env.PI_NODE_AGENT_DIR);
+  if (piEnv) return { dir: piEnv, source: "pi_env" };
+  if (isExistingDirectory(BUNDLED_NODE_AGENT_DIR)) {
+    return { dir: BUNDLED_NODE_AGENT_DIR, source: "bundled" };
+  }
+  return { dir: join(homedir(), "node-agent"), source: "default" };
+}
+
+export function bootstrapAgentDir(cfg: NodesConfig): string {
+  return resolveBootstrapAgentDir(cfg).dir;
 }
 
 export function configFilePath(): string {
-  if (process.env.PI_NODES_CONFIG) return process.env.PI_NODES_CONFIG;
+  const hecatosEnv = normalizeConfigPath(process.env.HECATOS_NODES_CONFIG);
+  if (hecatosEnv) return hecatosEnv;
+  const piEnv = normalizeConfigPath(process.env.PI_NODES_CONFIG);
+  if (piEnv) return piEnv;
   for (const f of configCandidates()) if (existsSync(f)) return f;
   return join(homedir(), ".pi", "agent", "nodes.json");
 }

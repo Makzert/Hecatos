@@ -4,6 +4,7 @@ import {
   handleSharedGatewayRoutes,
   isHostAllowedForRequest,
   isOriginAllowed,
+  isWildcardCorsOrigin,
   matchesBearer,
   parseRequestUrl,
   RequestBodyTooLargeError,
@@ -69,23 +70,28 @@ export function createGatewayServer(options: GatewayServerOptions = {}): Gateway
   );
 
   const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
-    const corsOrigin = resolveCorsOrigin(request, options.corsOrigin);
+    const hasBearerToken = Boolean(options.bearerToken);
+    const corsOrigin = resolveCorsOrigin(request, options.corsOrigin, { hasBearerToken });
     const corsHeaders = buildCorsHeaders(corsOrigin);
 
-    const send = (status: number, value: unknown) => {
+    const send = (status: number, value: unknown, extraHeaders?: Record<string, string>) => {
       if (response.destroyed || response.writableEnded) return;
-      response.writeHead(status, { "content-type": "application/json", ...corsHeaders });
+      response.writeHead(status, { "content-type": "application/json", ...corsHeaders, ...extraHeaders });
       response.end(JSON.stringify(value));
     };
 
-    if (!isOriginAllowed(request, options.corsOrigin)) {
-      send(403, { error: "forbidden_origin", message: "Origin header is not allowed" });
+    if (!isOriginAllowed(request, options.corsOrigin, { hasBearerToken })) {
+      send(
+        403,
+        { error: "forbidden_origin", message: "Origin header is not allowed" },
+        !isWildcardCorsOrigin(options.corsOrigin) ? { vary: "Origin" } : undefined,
+      );
       return;
     }
 
     if (
       !isHostAllowedForRequest(request, {
-        hasBearerToken: Boolean(options.bearerToken),
+        hasBearerToken,
         configuredOrigin: options.corsOrigin,
       })
     ) {
