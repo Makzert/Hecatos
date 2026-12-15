@@ -73,6 +73,7 @@ async function observeOriginalOperation(op: RecoveryOperation) {
       const updateQueued = typeof lane?.updateQueued === "boolean" ? lane.updateQueued : Number(lane?.queueDepth ?? 0) > 0;
       const updateInFlight = Boolean(lane?.draining) || lane?.holder?.kind === "update" || updateQueued;
       let previousInstanceId: string | undefined;
+      let previousBinarySha256: string | undefined;
       const stageCtx = currentToolStageContext();
       if (stageCtx) {
         const stages = await stageCtx.coordinator.readStages(op.sessionId, "main");
@@ -81,17 +82,22 @@ async function observeOriginalOperation(op: RecoveryOperation) {
           if (
             stage.kind === "context_change" &&
             p?.action === "update_target" &&
-            typeof p?.previousInstanceId === "string" &&
             (op.callInstanceId ? p.callInstanceId === op.callInstanceId : p.toolCallId === op.toolCallId)
           ) {
-            previousInstanceId = p.previousInstanceId;
+            if (typeof p?.previousInstanceId === "string" && p.previousInstanceId.length > 0) {
+              previousInstanceId = p.previousInstanceId;
+            }
+            if (typeof p?.previousBinarySha256 === "string" && p.previousBinarySha256.length > 0) {
+              previousBinarySha256 = p.previousBinarySha256;
+            }
           }
         }
       }
       const shaMatched = typeof op.body.sha256 === "string" && op.body.sha256.length > 0 && health.binarySha256 === op.body.sha256;
+      const hasLiveInstanceId = typeof health.instanceId === "string" && health.instanceId.length > 0;
       const instanceRestarted = previousInstanceId
-        ? typeof health.instanceId === "string" && health.instanceId.length > 0 && health.instanceId !== previousInstanceId
-        : true;
+        ? hasLiveInstanceId && health.instanceId !== previousInstanceId
+        : hasLiveInstanceId && (previousBinarySha256 ? health.binarySha256 !== previousBinarySha256 : true);
       command = {
         status: updateInFlight ? "running" : shaMatched && instanceRestarted ? "succeeded" : "failed",
         binarySha256: health.binarySha256,
@@ -117,8 +123,14 @@ async function observeOriginalOperation(op: RecoveryOperation) {
   if (typeof op.body.streamId === "string") head = await callNode(cfg, "/command/head", { streamId: op.body.streamId });
   command = compactObservation(command, cfg.name);
   head = head ? compactObservation(head, cfg.name) : undefined;
+  const epochMatches =
+    op.pathname === "/update" && !op.journalEpoch
+      ? true
+      : !!op.journalEpoch &&
+        health.journalEpoch === op.journalEpoch &&
+        [command.journalEpoch, head?.journalEpoch].every((epoch) => epoch === undefined || epoch === op.journalEpoch);
   const observation = { status: command.status, journalEpoch: health.journalEpoch, expectedJournalEpoch: op.journalEpoch,
-    epochMatches: !!op.journalEpoch && health.journalEpoch === op.journalEpoch && [command.journalEpoch, head?.journalEpoch].every((epoch) => epoch === undefined || epoch === op.journalEpoch), capabilities: health.capabilities, command, ...(head ? { head } : {}) };
+    epochMatches, capabilities: health.capabilities, command, ...(head ? { head } : {}) };
   await recordRecoveryObservation(operationRef, observation);
   const metadata = resultMetadata(command, cfg.name);
   return toolResult(JSON.stringify({ operationRef, ...observation }), { operationRef, node: cfg.name, ...metadata });
@@ -161,8 +173,12 @@ async function resolveCompositeAdopt(
     const p = stage.payload as any;
     return p?.decision === "cancel" && typeof p?.operationRef === "string" && allRequestIds.has(p.operationRef);
   });
+  const allowedMutatingPaths =
+    toolName === "node_update"
+      ? new Set([...compositeMutationPaths, "/command/reconcile"])
+      : compositeMutationPaths;
   const mutating = (call?.requests ?? []).filter(({ stage }) =>
-    compositeMutationPaths.has(String((stage.payload as any)?.pathname ?? "")),
+    allowedMutatingPaths.has(String((stage.payload as any)?.pathname ?? "")),
   );
   const lastMutating = mutating.at(-1);
   if (!lastMutating) return { allowed: false };
@@ -192,10 +208,14 @@ async function resolveCompositeAdopt(
     if (prev.stage.stageId === operation.operationRef) continue;
     const prevCmdId = parseCmdId(prev.stage);
     if (prevCmdId && currentCmdId && prevCmdId === currentCmdId) continue;
+    const prevPathname = String((prev.stage.payload as any)?.pathname ?? "");
+    if (toolName === "node_update" && prevPathname === "/command/reconcile") {
+      continue;
+    }
     if (
       toolName === "node_update" &&
       operation.pathname === "/update" &&
-      String((prev.stage.payload as any)?.pathname ?? "").startsWith("/transfer/upload/")
+      prevPathname.startsWith("/transfer/upload/")
     ) {
       continue;
     }
@@ -219,6 +239,13 @@ async function resolveCompositeAdopt(
         allowed: true,
         forceError: true,
         messageOverride: "Update binary upload completed prior to interruption, but /update was never dispatched; node remains on its previous binary.",
+      };
+    }
+    if (operation.pathname === "/command/reconcile" && terminal.has(commandStatus)) {
+      return {
+        allowed: true,
+        forceError: true,
+        messageOverride: "Stale upload reconciliation completed prior to interruption, but /update was never dispatched; node remains on its previous binary.",
       };
     }
     if (

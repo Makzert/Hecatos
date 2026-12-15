@@ -60,25 +60,28 @@ export function hasNonEmptySessionId(value: unknown): value is string {
 const MCP_NODE_EXEC_ADVERTISED_SCHEMA = Type.Object({
   node: Type.String({ description: "Target node name" }),
   command: Type.Optional(Type.String({ description: "Shell command (mutually exclusive with program)" })),
-  program: Type.Optional(Type.String({ description: "Executable for direct argv mode without shell" })),
+  program: Type.Optional(Type.String({ description: "Executable for argv mode without shell" })),
   args: Type.Optional(Type.Array(Type.String(), { description: "Arguments for program" })),
-  stdin: Type.Optional(Type.String({ description: "Stdin text sent before closing EOF (up to 256 KiB; keeps open if keepStdin=true)" })),
-  keepStdin: Type.Optional(Type.Boolean({ description: "Keep stdin pipe open for node_bg write (default false)" })),
-  cwd: Type.Optional(Type.String({ description: "Working directory (absolute, or relative to sessionId cwd)" })),
-  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Environment variable overrides" })),
-  sessionId: Type.Optional(Type.String({ minLength: 1, description: "Session id from node_session for persistent cwd/env" })),
-  shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell for command mode" })),
-  timeout: Type.Optional(Type.Number({ description: "Command lifetime in ms (default 120000, max 600000)" })),
+  stdin: Type.Optional(Type.String({ description: "Stdin text up to 256 KiB (EOF unless keepStdin=true)" })),
+  keepStdin: Type.Optional(Type.Boolean({ description: "Keep stdin open for node_bg write" })),
+  cwd: Type.Optional(Type.String({ description: "Working dir (absolute, or relative to sessionId)" })),
+  env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Environment overrides" })),
+  sessionId: Type.Optional(Type.String({ minLength: 1, description: "Session id from node_session" })),
+  shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell" })),
+  timeout: Type.Optional(Type.Number({ description: "Lifetime ms (default 120000, max 600000; 0=unlimited)" })),
+  detached: Type.Optional(Type.Boolean({ description: "Long-lived bg job with no timeout (implies timeout=0, waitTimeout=0)" })),
   waitTimeout: Type.Optional(Type.Number({
     minimum: 0,
     maximum: MCP_NODE_EXEC_WAIT_MAX_MS,
-    description: `Sync wait budget in ms before returning bgId (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}, max ${MCP_NODE_EXEC_WAIT_MAX_MS}; 0 = background immediately)`,
+    description: `Sync wait ms before bgId (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}, max ${MCP_NODE_EXEC_WAIT_MAX_MS}; 0=immediate)`,
   })),
-  exclusive: Type.Optional(Type.Boolean({ description: "Acquire node-wide exclusive lock (default false = shared concurrent)" })),
+  exclusive: Type.Optional(Type.Boolean({ description: "Node-wide exclusive lock (default false)" })),
 });
 
 const MCP_NODE_BG_ADVERTISED_SCHEMA = Type.Object({
-  action: StringEnum(["status", "read", "write", "kill", "list"] as const),
+  action: StringEnum(["status", "read", "write", "kill", "list"] as const, {
+    description: "kill requests termination. Use node_wait or status to verify the job reached a terminal state.",
+  }),
   node: Type.String({ description: "Target node name" }),
   bgId: Type.Optional(Type.String({ description: "Background job id (required for status/read/write/kill)" })),
   input: Type.Optional(Type.String({ description: "Text for action=write (up to 16 KiB; optional when eof=true)" })),
@@ -114,7 +117,7 @@ export function adaptToolForMcp(tool: HecatosToolDefinition): HecatosToolDefinit
     return {
       ...tool,
       description:
-        `Run a command or program on a remote node. Waits up to waitTimeout (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}ms, max ${MCP_NODE_EXEC_WAIT_MAX_MS}ms) and returns a background handle (bgId) if still running; follow up with node_wait or node_bg.`,
+        `Run a command or program on a remote node. Waits up to waitTimeout (default ${MCP_NODE_EXEC_WAIT_DEFAULT_MS}ms, max ${MCP_NODE_EXEC_WAIT_MAX_MS}ms) and returns bgId if still running; follow up with node_wait/node_bg. Use detached:true or timeout:0 for long-lived jobs; prefer argv ({program,args,stdin}) on Windows.`,
       parameters: runtimeParams,
       mcpInputSchema: MCP_NODE_EXEC_ADVERTISED_SCHEMA,
       execute(toolCallId, params: any, signal, onUpdate, ctx) {
@@ -269,8 +272,22 @@ export function validateToolArguments(tool: HecatosToolDefinition, args: Record<
     if (args.keepStdin !== undefined && typeof args.keepStdin !== "boolean") {
       return "keepStdin must be a boolean";
     }
+    if (args.detached !== undefined && typeof args.detached !== "boolean") {
+      return "detached must be a boolean";
+    }
     if (args.exclusive === true && args.concurrent === true) {
       return "exclusive and concurrent cannot both be true";
+    }
+    if (args.detached === true) {
+      if (hasNonEmptySessionId(args.sessionId)) {
+        return "detached:true cannot be combined with sessionId; pass cwd and env directly";
+      }
+      if (args.exclusive === true || args.concurrent === false) {
+        return "detached:true cannot be combined with exclusive:true (or concurrent:false)";
+      }
+      if (args.timeout !== undefined && args.timeout !== 0) {
+        return "detached:true cannot be combined with a positive timeout; omit timeout (or pass 0) for unlimited lifetime";
+      }
     }
   }
   if (tool.name === "node_bg" && args.action === "write") {

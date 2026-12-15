@@ -55,8 +55,15 @@ const dashIdx = extraArgs.indexOf("--");
 const preDashArgs = dashIdx === -1 ? extraArgs : extraArgs.slice(0, dashIdx);
 const postDashArgs = dashIdx === -1 ? [] : extraArgs.slice(dashIdx);
 
+const testEnv = { ...process.env };
+delete testEnv.HECATOS_NODES_CONFIG;
+delete testEnv.HECATOS_NODE_AGENT_DIR;
+delete testEnv.PI_NODES_CONFIG;
+delete testEnv.PI_NODE_AGENT_DIR;
+
 const child = spawn(process.execPath, [tsxCli, "--test", ...preDashArgs, ...files, ...postDashArgs], {
   cwd: CONTROL_PLANE_ROOT,
+  env: testEnv,
   stdio: "inherit",
 });
 

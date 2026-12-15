@@ -1,6 +1,6 @@
 import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { NodeConfig } from "./node-client.ts";
 
 export interface NodesConfig {
@@ -20,9 +20,23 @@ export function getNodesConfigProvider(): NodesConfigProvider | undefined {
   return activeNodesConfigProvider;
 }
 
+export function normalizeConfigPath(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.includes("\0")) return undefined;
+  if (trimmed === "~") return resolve(homedir());
+  if (trimmed.startsWith("~/") || trimmed.startsWith("~\\")) {
+    return resolve(join(homedir(), trimmed.slice(2)));
+  }
+  return resolve(trimmed);
+}
+
 export function configCandidates(agentDir?: string): string[] {
+  const hecatosEnv = normalizeConfigPath(process.env.HECATOS_NODES_CONFIG);
+  const piEnv = normalizeConfigPath(process.env.PI_NODES_CONFIG);
   return [
-    process.env.PI_NODES_CONFIG,
+    hecatosEnv,
+    piEnv,
     agentDir ? join(agentDir, "nodes.json") : join(homedir(), ".pi", "agent", "nodes.json"),
     process.env.HECATOS_ALLOW_CWD_NODES_CONFIG === "1" ? join(process.cwd(), ".pi", "nodes.json") : undefined,
   ].filter((path): path is string => !!path);

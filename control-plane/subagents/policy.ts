@@ -3,7 +3,7 @@ import { isManagedBrain } from "../brain/managed-runtime.ts";
 import { assertRecoveryActionAllowedForSession } from "../brain/recovery-actions.ts";
 import type { NodeConfig } from "../gateway/node-types.ts";
 import { loadConfig } from "../gateway/nodes-config.ts";
-import { appendUntrustedRemoteEventRule } from "../hecatos-context.ts";
+import { assembleHecatosSystemPrompt } from "../hecatos-context.ts";
 import {
   isSubagentCandidateTool,
   MAX_TASK_PROMPT_BYTES,
@@ -320,6 +320,7 @@ export function buildSubagentSystemPrompt(task: {
   name: string;
   mode: SubagentMode;
   allowedNodes?: readonly string[];
+  effectiveTools?: readonly string[];
   maxTurns: number;
   timeoutMs: number;
 }): string {
@@ -329,11 +330,15 @@ export function buildSubagentSystemPrompt(task: {
   const roleLine = task.mode === "act"
     ? "Role: Bounded execution subagent (mode=act). Execute only the delegated single-task operations synchronously, verify results, and never launch long-lived daemons or detached background jobs."
     : "Role: Read-only investigation/review subagent (mode=readonly). Gather concrete evidence without mutating any remote machine.";
-  return appendUntrustedRemoteEventRule([
-    `You are Hecatos Subagent "${task.name}" running in an isolated context.`,
-    roleLine,
-    scopeLine,
-    `Budget: at most ${task.maxTurns} tool-call turn(s) and ${Math.round(task.timeoutMs / 1000)}s total wall-clock time.`,
-    "Return a concise, factual, self-contained summary answering the delegated task so the parent orchestrator can act on your findings directly.",
-  ].join("\n"));
+  return assembleHecatosSystemPrompt({
+    basePrompt: [
+      `You are Hecatos Subagent "${task.name}" running in an isolated context.`,
+      roleLine,
+      scopeLine,
+      `Budget: at most ${task.maxTurns} tool-call turn(s) and ${Math.round(task.timeoutMs / 1000)}s total wall-clock time.`,
+      "Return a concise, factual, self-contained summary answering the delegated task so the parent orchestrator can act on your findings directly.",
+    ].join("\n"),
+    role: "subagent",
+    activeTools: task.effectiveTools ?? [],
+  });
 }

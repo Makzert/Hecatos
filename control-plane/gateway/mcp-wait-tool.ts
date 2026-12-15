@@ -14,6 +14,7 @@ const NODE_WAIT_TIMEOUT_TAIL_BYTES = 4096;
 const DEFAULT_TAIL_PATH_BYTES = 4096;
 const MAX_TAIL_PATH_BYTES = 12_288;
 const MODEL_SAFE_BUDGET_BYTES = MODEL_RESULT_BYTES - 512;
+const FINAL_POLL_RESERVE_MS = 150;
 
 export function truncateTailUtf8(text: string, maxBytes: number): string {
   if (maxBytes <= 0) return "";
@@ -363,11 +364,11 @@ export function createNodeWaitTool(): HecatosToolDefinition {
           if (left <= 0) break;
           pollCount++;
           delay = Math.min(NODE_EXEC_POLL_MAX_MS, NODE_EXEC_POLL_BASE_MS * 2 ** Math.min(pollCount, 3));
-          if (delay >= left) {
+          if (left <= FINAL_POLL_RESERVE_MS) {
             await sleep(left, signal);
             break;
           }
-          await sleep(delay, signal);
+          await sleep(Math.min(delay, left - FINAL_POLL_RESERVE_MS), signal);
         }
 
         if (!lastStatus) {

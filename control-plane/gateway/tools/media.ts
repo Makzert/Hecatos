@@ -15,7 +15,7 @@ export function createMediaTools(_commands: CommandLanes, media: MediaService) {
       description: "Show a remote image to the USER in the web UI as an inline preview (does not enter the model context). For the model to see the image, use node_image_model instead.",
       promptSnippet: "Show a remote image to the user in the web UI",
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute path to an image on the node" }),
       }),
       async execute(_toolCallId, params: any, _signal, _onUpdate, _ctx) {
@@ -56,7 +56,7 @@ export function createMediaTools(_commands: CommandLanes, media: MediaService) {
       description: "Show a remote video to the USER in the web UI as a blurred preview; click to reveal and play (does not enter the model context). For the model to reference the video, use node_video_model instead.",
       promptSnippet: "Show a remote video to the user in the web UI",
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute path to a video on the node" }),
       }),
       async execute(_toolCallId, params: any, _signal, _onUpdate, _ctx) {
@@ -97,7 +97,7 @@ export function createMediaTools(_commands: CommandLanes, media: MediaService) {
       description: "Read an image from a remote node and return it as a visual attachment for the MODEL (enters the model context). To show the image to the user instead, use node_image.",
       promptSnippet: "View an image on a remote node machine (model context)",
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute path to an image on the node" }),
       }),
       async execute(_toolCallId, params: any, _signal, _onUpdate, _ctx) {
@@ -118,7 +118,7 @@ export function createMediaTools(_commands: CommandLanes, media: MediaService) {
       description: "Reference a remote video for the MODEL (metadata only: path, size, mimeType). Models currently cannot receive video input, so no media payload is returned; use node_video to show the video to the user.",
       promptSnippet: "Reference a remote video for the model (metadata only)",
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute path to a video on the node" }),
       }),
       async execute(_toolCallId, params: any, _signal, _onUpdate, _ctx) {

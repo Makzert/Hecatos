@@ -1,7 +1,8 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { isIP } from "node:net";
 import { createEnvHecatosFetch } from "../brain/tls-fetch.ts";
-import { assertManagedDispatchReady, assertManagedExecution, assertNodeOutcomeKnown, commitNodeRequest, currentNodeFenceToken, exitDirectGatewayContext, exitNodeFenceToken, exitToolStageContext, isDirectGatewayExecution, isProductionManagedExecution, JOURNALED_MUTATION_PATHS, markNodeOutcomeUnknown, RECONCILE_PROBE_PATHS, releaseUndispatchedNodeRequest } from "../brain/managed-runtime.ts";
+import { assertManagedDispatchReady, assertManagedExecution, assertNodeOutcomeKnown, commitNodeRequest, currentNodeFenceToken, currentToolStageContext, exitDirectGatewayContext, exitNodeFenceToken, exitToolStageContext, isDirectGatewayExecution, isManagedBrain, isProductionManagedExecution, JOURNALED_MUTATION_PATHS, markNodeOutcomeUnknown, RECONCILE_PROBE_PATHS, releaseUndispatchedNodeRequest } from "../brain/managed-runtime.ts";
+import { StageCommitUnavailableError } from "../brain/stage-store.ts";
 import { currentCommandTicket, exitCommandTicket } from "../brain/command-ticket.ts";
 import { sleep } from "./execution-policy.ts";
 import { currentNodeVerification, exitNodeVerification, NODE_VERIFICATION_PATHS } from "./node-verification.ts";
@@ -642,6 +643,8 @@ export interface SerializedNodeOptions {
   fenceToken?: string;
   /** Invoked immediately before dispatching the underlying HTTP request. */
   onDispatch?: () => void;
+  /** Permit node_update /update stage commit on legacy nodes lacking persistent-results-v1/journal-epoch-v1. */
+  allowLegacyBootstrapUpdate?: boolean;
 }
 
 async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializedBody: string, timeoutMs: number, skipManaged: boolean, options: SerializedNodeOptions = {}): Promise<any> {
@@ -663,10 +666,18 @@ async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializ
   if (resultBearing) clearNodeResult();
   const key = `${cfg.name}\0${cfg.url}`;
   let epoch = options.journalEpoch ?? nodeJournalEpoch(cfg);
+  const legacyBootstrapUpdate =
+    !skipManaged &&
+    pathname === "/update" &&
+    options.allowLegacyBootstrapUpdate === true &&
+    !options.confirmedRecovery;
+  if (legacyBootstrapUpdate) {
+    epoch = undefined;
+  }
   const baseHeaders = { "content-type": "application/json", authorization: `Bearer ${cfg.token}` };
   if (!skipManaged && mutation && !options.confirmedRecovery) assertManagedExecution();
 
-  if (!skipManaged && !isDirectGatewayExecution() && mutation && !control && !resource && (process.env.HECATOS_MANAGED_BRAIN === "1" || isProductionManagedExecution())) {
+  if (!legacyBootstrapUpdate && !skipManaged && !isDirectGatewayExecution() && mutation && !control && !resource && (process.env.HECATOS_MANAGED_BRAIN === "1" || isProductionManagedExecution())) {
     const healthObj = await resolveCachedNodeHealth(cfg, {
       requiredJournalEpoch: options.journalEpoch,
       allowStaleOnBusy: options.journalEpoch === undefined,
@@ -810,7 +821,9 @@ async function requestSerializedNode(cfg: NodeConfig, pathname: string, serializ
     parsed = JSON.parse(text);
     if (mutation && (parsed === null || typeof parsed !== "object" || Array.isArray(parsed))) throw new Error("Node mutation response is not an object");
   } catch (error) {
-    if (!skipManaged && mutation && operationRef && (res.ok || res.status >= 500)) unknown(new Error(`node "${cfg.name}" returned an unreadable execution result`, { cause: error }));
+    if (mutation && (res.ok || (!skipManaged && operationRef && res.status >= 500))) {
+      unknown(new Error(`node "${cfg.name}" returned an unreadable execution result`, { cause: error }));
+    }
     parsed = { raw: text.slice(0, 500) };
   }
   if (!skipManaged && mutation && operationRef && (isUnverifiedOutcome(parsed)
@@ -977,4 +990,35 @@ export function callNodeMediaTicket(cfg: NodeConfig, remotePath: string, timeout
   return exitAllRuntimeContexts(() =>
     requestSerializedNode(cfg, "/media/ticket", JSON.stringify({ path: remotePath }), timeoutMs, true, { confirmedRecovery: true }),
   );
+}
+
+export type BootstrapStagingPath = "/transfer/upload/start" | "/transfer/upload/commit" | "/command/reconcile";
+
+const BOOTSTRAP_STAGING_PATHS: ReadonlySet<string> = new Set<BootstrapStagingPath>([
+  "/transfer/upload/start",
+  "/transfer/upload/commit",
+  "/command/reconcile",
+]);
+
+/**
+ * Fenced bootstrap staging/reconcile call used strictly inside node_update before /update.
+ * Preserves leadership check, x-hecatos-fence, caller AbortSignal, and CommandTicket callbacks
+ * without committing unrecoverable pre-update node_request stages to Raft.
+ */
+export function callNodeBootstrapStaging(
+  cfg: NodeConfig,
+  pathname: BootstrapStagingPath,
+  serializedBody: string,
+  timeoutMs = 60_000,
+  options: SerializedNodeOptions = {},
+): Promise<any> {
+  if (!BOOTSTRAP_STAGING_PATHS.has(pathname)) {
+    throw new Error(`Bootstrap staging only allows upload start/commit or reconcile paths, got ${pathname}`);
+  }
+  if (isManagedBrain() && !currentToolStageContext()) {
+    throw new StageCommitUnavailableError(pathname, new Error("effect has no managed tool context"));
+  }
+  assertNodeOutcomeKnown();
+  assertManagedExecution();
+  return requestSerializedNode(cfg, pathname, serializedBody, timeoutMs, true, options);
 }

@@ -28,7 +28,9 @@ export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
 }
 
 export function resolveWaitTimeoutMs(params: any, directGateway = false): number {
-  const defaultMs = directGateway ? MCP_EXEC_WAIT_DEFAULT_MS : NODE_EXEC_WAIT_DEFAULT_MS;
+  const defaultMs = params?.detached === true
+    ? 0
+    : (directGateway ? MCP_EXEC_WAIT_DEFAULT_MS : NODE_EXEC_WAIT_DEFAULT_MS);
   const maxMs = directGateway ? MCP_EXEC_WAIT_MAX_MS : NODE_EXEC_WAIT_MAX_MS;
   const raw = params.waitTimeout ?? params.waitTimeoutMs;
   const n = Number(raw);
@@ -36,7 +38,8 @@ export function resolveWaitTimeoutMs(params: any, directGateway = false): number
   return Math.min(Math.floor(n), maxMs);
 }
 
-export function resolveExecTimeoutMs(params: any): number {
+export function resolveExecTimeoutMs(params: any): number | undefined {
+  if (params?.detached === true || params?.timeout === 0) return undefined;
   const n = Number(params.timeout);
   if (!Number.isFinite(n) || n <= 0) return 120_000;
   return Math.min(Math.max(Math.floor(n), 120_000), 600_000);

@@ -3,13 +3,15 @@ import * as fsp from "node:fs/promises";
 import { join } from "node:path";
 import { executionStreamId } from "./command-lanes.ts";
 import type { NodeCommandMeta } from "./command-types.ts";
-import { callNode, isDeterministicQueueReject, NodeHttpError, NodeTransportError, type NodeConfig } from "./node-client.ts";
+import { callNode, callNodeBootstrapStaging, callNodeSerialized, isDeterministicQueueReject, NodeHttpError, NodeTransportError, type NodeConfig } from "./node-client.ts";
 import { loadConfig } from "./nodes-config.ts";
 import { bootstrapAgentDir } from "./onboarding/config.ts";
 import { uploadLocalFileToNode } from "./transfer.ts";
 
-export async function reconcileStaleUpload(cfg: NodeConfig): Promise<void> {
-  const head = await callNode(cfg, "/command/head", { streamId: executionStreamId(cfg) });
+export async function reconcileStaleUpload(cfg: NodeConfig, sessionId?: string): Promise<void> {
+  const normalizedSessionId = typeof sessionId === "string" ? sessionId.trim() : "";
+  const streamId = executionStreamId(cfg, normalizedSessionId || undefined);
+  const head = await callNode(cfg, "/command/head", { streamId });
   const blocked = head.blockedBy;
   if (!blocked) return;
   if (blocked.kind !== "transfer-upload" && blocked.kind !== "upload") {
@@ -27,24 +29,24 @@ export async function reconcileStaleUpload(cfg: NodeConfig): Promise<void> {
   if (Number.isFinite(updatedAt) && Date.now() - updatedAt < 60_000) {
     throw new Error(`node "${cfg.name}" upload ${blocked.commandId} is still fresh; refusing automatic reconciliation`);
   }
-  await callNode(cfg, "/command/reconcile", {
+  await callNodeBootstrapStaging(cfg, "/command/reconcile", JSON.stringify({
     commandId: blocked.commandId,
     reconcileStatus: "canceled",
     expectedStatus: blocked.status,
     reason: "node-agent upload timed out; upload temp file is absent; reconciled before node-agent update",
-  }, 30_000);
+  }), 30_000);
 }
 
-export function nodeAgentBinaryPath(health: any): string {
+export function nodeAgentBinaryPath(health: any, agentDir = bootstrapAgentDir(loadConfig())): string {
   const ext = health.os === "windows" ? ".exe" : "";
-  return join(bootstrapAgentDir(loadConfig()), `node-agent-${health.os}-${health.arch}${ext}`);
+  return join(agentDir, `node-agent-${health.os}-${health.arch}${ext}`);
 }
 
 export function nodeAgentUpdatePath(health: any): string {
   const suffix = `${Date.now()}-${randomBytes(4).toString("hex")}`;
   return health.os === "windows"
-    ? `C:\\Windows\\Temp\\pi-node-agent-${suffix}.exe`
-    : `/tmp/pi-node-agent-${suffix}`;
+    ? `C:\\Windows\\Temp\\hecatos-node-agent-${suffix}.exe`
+    : `/tmp/hecatos-node-agent-${suffix}`;
 }
 
 export async function waitForNodeRestart(cfg: NodeConfig, previousVersion: string, previousUptime: number, timeoutMs = 15_000, expectedSha256?: string, previousInstanceId?: string, signal?: AbortSignal): Promise<any> {
@@ -303,7 +305,14 @@ export async function requestAndObserveUpdate(
   sha256: string,
   before: any,
   timeoutMs = 15_000,
-  options?: { queueWaitMs?: number; signal?: AbortSignal; signature?: string; targetVersion?: string; targetBuildSeq?: number },
+  options?: {
+    queueWaitMs?: number;
+    signal?: AbortSignal;
+    signature?: string;
+    targetVersion?: string;
+    targetBuildSeq?: number;
+    allowLegacyBootstrapUpdate?: boolean;
+  },
 ): Promise<any> {
   let requestError: unknown;
   let queuedMs: number | undefined;
@@ -312,19 +321,21 @@ export async function requestAndObserveUpdate(
   const targetVersion = options?.targetVersion !== undefined ? options.targetVersion.trim() : undefined;
   const targetBuildSeq = options?.targetBuildSeq;
   const httpTimeoutMs = Math.max(45_000, (queueWaitMs ?? 0) + 20_000);
+  const serializedUpdateBody = JSON.stringify({
+    path: remotePath,
+    sha256,
+    ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+    ...(signature !== undefined ? { signature } : {}),
+    ...(targetVersion !== undefined ? { targetVersion } : {}),
+    ...(targetBuildSeq !== undefined ? { targetBuildSeq } : {}),
+  });
   try {
-    const res = await callNode(
+    const res = await callNodeSerialized(
       cfg,
       "/update",
-      {
-        path: remotePath,
-        sha256,
-        ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
-        ...(signature !== undefined ? { signature } : {}),
-        ...(targetVersion !== undefined ? { targetVersion } : {}),
-        ...(targetBuildSeq !== undefined ? { targetBuildSeq } : {}),
-      },
+      serializedUpdateBody,
       httpTimeoutMs,
+      options?.allowLegacyBootstrapUpdate ? { allowLegacyBootstrapUpdate: true } : undefined,
     );
     if (typeof res?.queuedMs === "number" && res.queuedMs > 0) queuedMs = res.queuedMs;
   } catch (error) {
@@ -348,8 +359,8 @@ export async function uploadNodeAgent(
   totalBytes: number,
   sha256: string,
   onUpdate: ((update: any) => void) | undefined,
-  meta: NodeCommandMeta,
-  options?: { queueWaitMs?: number },
+  meta: NodeCommandMeta | undefined,
+  options?: { queueWaitMs?: number; bootstrapStaging?: boolean },
 ): Promise<{ path: string; bytes: number; queuedMs?: number }> {
   return uploadLocalFileToNode(cfg, localPath, remotePath, totalBytes, sha256, onUpdate, meta, options);
 }

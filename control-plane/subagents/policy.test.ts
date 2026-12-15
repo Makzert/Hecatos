@@ -5,7 +5,7 @@ import { registerSessionExecution, setTestStageCoordinator } from "../brain/mana
 import { StageCoordinator } from "../brain/stage-coordinator.ts";
 import { MemoryStageStore } from "../brain/stage-store.ts";
 import type { NodeConfig } from "../gateway/node-types.ts";
-import { UNTRUSTED_REMOTE_EVENT_RULE } from "../hecatos-context.ts";
+import { SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE, UNTRUSTED_REMOTE_EVENT_RULE } from "../hecatos-context.ts";
 import {
   buildSubagentSystemPrompt,
   countExecutedToolTurns,
@@ -733,7 +733,7 @@ test("policy audit regressions: plain-object checks, Object.hasOwn recovery, str
     undefined,
   );
 
-  // node_exec timeout: 0.5 / waitTimeout: 0.5 / timeout: "100" rejected (never floored to 0)
+  // node_exec timeout: 0.5 / waitTimeout: 0.5 / timeout: "100" / detached: true rejected
   assert.equal(
     (await gate.runToolCall("node_exec", { node: "node-a", command: "ls", timeout: 0.5 }, ctx))?.block,
     true,
@@ -744,6 +744,14 @@ test("policy audit regressions: plain-object checks, Object.hasOwn recovery, str
   );
   assert.equal(
     (await gate.runToolCall("node_exec", { node: "node-a", command: "ls", timeout: "100" as any }, ctx))?.block,
+    true,
+  );
+  assert.equal(
+    (await gate.runToolCall("node_exec", { node: "node-a", command: "ls", detached: true }, ctx))?.block,
+    true,
+  );
+  assert.equal(
+    (await gate.runToolCall("node_exec", { node: "node-a", command: "ls", detached: "true" as any }, ctx))?.block,
     true,
   );
 
@@ -797,7 +805,9 @@ test("N6 buildSubagentSystemPrompt includes UNTRUSTED_REMOTE_EVENT_RULE for read
     timeoutMs: 30_000,
   });
   assert.ok(roPrompt.includes('You are Hecatos Subagent "inspector"'));
-  assert.ok(roPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  assert.ok(roPrompt.includes(SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE));
+  assert.ok(!roPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  assert.doesNotMatch(roPrompt, /## Hecatos identity and remote-work rules/);
 
   const actPrompt = buildSubagentSystemPrompt({
     name: "deployer",
@@ -807,5 +817,7 @@ test("N6 buildSubagentSystemPrompt includes UNTRUSTED_REMOTE_EVENT_RULE for read
     timeoutMs: 45_000,
   });
   assert.ok(actPrompt.includes("Allowed target nodes: node-a."));
-  assert.ok(actPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  assert.ok(actPrompt.includes(SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE));
+  assert.ok(!actPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  assert.doesNotMatch(actPrompt, /## Hecatos identity and remote-work rules/);
 });

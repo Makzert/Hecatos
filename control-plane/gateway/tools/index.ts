@@ -13,6 +13,7 @@ import { createMediaTools } from "./media.ts";
 import { createOperationsTools } from "./operations.ts";
 import { createTransferTools } from "./transfer.ts";
 import { createSessionWaitTool, type SessionEventWaitSource } from "./session.ts";
+import { gatewayToolModelView } from "./model-view.ts";
 
 export const LOCAL_RESOURCE_TOOL_NAMES = new Set(["node_upload", "node_download", "node_update"]);
 export const UNBUDGETED_RESULT_TOOL_NAMES = new Set([
@@ -68,6 +69,7 @@ export function buildGatewayTools(
     const recoverable = !["node_status", "session_wait"].includes(registered.name);
     return {
       ...registered,
+      modelView: (scope) => gatewayToolModelView(registered, scope),
       ...(recoverable ? { parameters: Type.Union([registered.parameters, recoveryParameter]) } : {}),
       execute(toolCallId, params, signal, onUpdate, ctx) {
         const sessionId = String(ctx.sessionId ?? "");

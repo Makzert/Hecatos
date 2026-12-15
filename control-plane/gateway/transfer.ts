@@ -6,6 +6,7 @@ import { commandMetadata, type NodeCommandMeta } from "./command-types.ts";
 import { sha256File } from "./local-files.ts";
 import {
   callNode,
+  callNodeBootstrapStaging,
   callNodeSerialized,
   callNodeUploadCleanup,
   currentNodeRequestSignal,
@@ -232,17 +233,19 @@ function isConfirmedNoUploadCreated(err: unknown): boolean {
 async function settleUploadOnExit(
   cfg: NodeConfig,
   uploadId: string | undefined,
-  meta: NodeCommandMeta,
+  meta: NodeCommandMeta | undefined,
   startOperationRef: string | undefined,
   startEpoch: string | undefined,
   lifecycle: UploadLifecycle,
   startMayHaveCreatedUpload = false,
+  options?: TransferCommitOptions,
 ): Promise<void> {
   const hadConfirmedUploadId = uploadId !== undefined;
+  const managedTransfer = !options?.bootstrapStaging && isManagedTransferContext();
   if (lifecycle !== "open" || (hadConfirmedUploadId && isNodeOutcomeAlreadyUnknown())) return;
   let activeUploadId = uploadId;
   if (!activeUploadId) {
-    if (!startMayHaveCreatedUpload || !meta.commandId) return;
+    if (!startMayHaveCreatedUpload || !meta?.commandId) return;
     try {
       const journal = await callNodeUploadCleanup(cfg, "/command/status", {
         commandId: meta.commandId,
@@ -266,13 +269,13 @@ async function settleUploadOnExit(
   try {
     await callNodeUploadCleanup(cfg, "/transfer/upload/abort", { uploadId: activeUploadId }, 10_000);
   } catch (abortErr) {
-    if (!hadConfirmedUploadId || !isManagedTransferContext() || isNodeOutcomeAlreadyUnknown()) {
+    if (!hadConfirmedUploadId || !managedTransfer || isNodeOutcomeAlreadyUnknown()) {
       return;
     }
     const errInfo = extractNodeErrorMeta(abortErr);
     // 404/410 means the upload is no longer in node-agent RAM (expired, already finalized, or node restarted).
     // Query the SQLite command journal as the authoritative source of truth instead of guessing.
-    if (errInfo && (errInfo.status === 404 || errInfo.status === 410) && meta.commandId) {
+    if (errInfo && (errInfo.status === 404 || errInfo.status === 410) && meta?.commandId) {
       try {
         const journal = await callNodeUploadCleanup(cfg, "/command/status", { commandId: meta.commandId }, 5_000);
         const liveEpoch = typeof journal?.journalEpoch === "string" && journal.journalEpoch ? journal.journalEpoch : undefined;
@@ -289,31 +292,38 @@ async function settleUploadOnExit(
   }
 }
 
+export class TransferCommitOutcomeUnknownError extends Error {
+  constructor(cause: unknown) {
+    super(`Transfer commit outcome is unknown: ${cause instanceof Error ? cause.message : String(cause)}`, { cause });
+    this.name = "TransferCommitOutcomeUnknownError";
+  }
+}
+
 export interface TransferCommitOptions {
   queueWaitMs?: number;
+  bootstrapStaging?: boolean;
 }
 
 async function commitTransferUpload(
   cfg: NodeConfig,
   uploadId: string,
-  meta: NodeCommandMeta,
+  meta: NodeCommandMeta | undefined,
   startOperationRef: string | undefined,
   onLifecycle: (next: UploadLifecycle) => void,
   options?: TransferCommitOptions,
 ): Promise<any> {
+  const managedTransfer = !options?.bootstrapStaging && isManagedTransferContext();
   try {
     const queueWaitMs = options?.queueWaitMs;
     const commitTimeoutMs = Math.max(45_000, (queueWaitMs ?? 0) + 20_000);
-    const result = await callNode(
-      cfg,
-      "/transfer/upload/commit",
-      {
-        uploadId,
-        ...commandMetadata(meta),
-        ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
-      },
-      commitTimeoutMs,
-    );
+    const commitBody = {
+      uploadId,
+      ...commandMetadata(meta),
+      ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+    };
+    const result = options?.bootstrapStaging
+      ? await callNodeBootstrapStaging(cfg, "/transfer/upload/commit", JSON.stringify(commitBody), commitTimeoutMs)
+      : await callNode(cfg, "/transfer/upload/commit", commitBody, commitTimeoutMs);
     onLifecycle("committed");
     return result;
   } catch (originalError) {
@@ -324,10 +334,10 @@ async function commitTransferUpload(
     const errInfo = extractNodeErrorMeta(originalError);
     if (errInfo?.errorCode === "command_journal_conflict") {
       onLifecycle("unknown");
-      if (isManagedTransferContext()) {
+      if (managedTransfer) {
         markNodeOutcomeUnknown(originalError, currentLastOperationRef() ?? startOperationRef);
       }
-      throw originalError;
+      throw new TransferCommitOutcomeUnknownError(originalError);
     }
     if (isDeterministicUploadCommitFailure(originalError)) {
       onLifecycle("terminal_failed");
@@ -335,42 +345,55 @@ async function commitTransferUpload(
     }
     // 400 size mismatch leaves the upload open in RAM/SQLite — skip pointless /command/status polling
     // and let settleUploadOnExit cleanly abort the remote upload.
-    if (errInfo?.status === 400 || currentNodeRequestSignal()?.aborted) {
+    if (errInfo?.status === 400 || (originalError instanceof NodeTransportError && !originalError.dispatched)) {
       throw originalError;
+    }
+    if (currentNodeRequestSignal()?.aborted) {
+      onLifecycle("unknown");
+      if (managedTransfer) {
+        markNodeOutcomeUnknown(originalError, currentLastOperationRef() ?? startOperationRef);
+      }
+      throw new TransferCommitOutcomeUnknownError(originalError);
     }
     // A commit can reach the node while its HTTP response is lost. The
     // command journal is the recovery source; do not retry by blindly
     // starting another upload or report a false failure after an atomic commit.
-    for (let attempt = 0; attempt < 3; attempt++) {
-      let observedUnknown = false;
-      try {
-        const status = await callNode(cfg, "/command/status", { commandId: meta.commandId }, 30_000);
-        if (status.status === "succeeded" && status.result) {
-          onLifecycle("committed");
-          return typeof status.result === "string" ? JSON.parse(status.result) : status.result;
+    if (meta?.commandId) {
+      for (let attempt = 0; attempt < 3; attempt++) {
+        let observedUnknown = false;
+        try {
+          const status = await callNode(cfg, "/command/status", { commandId: meta.commandId }, 30_000);
+          if (status.status === "succeeded" && status.result) {
+            onLifecycle("committed");
+            return typeof status.result === "string" ? JSON.parse(status.result) : status.result;
+          }
+          if (DETERMINISTIC_NON_SUCCESS_JOURNAL_STATUSES.has(String(status.status))) {
+            onLifecycle("terminal_failed");
+            throw originalError;
+          }
+          if (String(status.status) === "unknown") {
+            onLifecycle("unknown");
+            observedUnknown = true;
+          }
+        } catch (error) {
+          assertNodeOutcomeKnown();
+          if (error === originalError) throw originalError;
+          /* the original error remains authoritative */
         }
-        if (DETERMINISTIC_NON_SUCCESS_JOURNAL_STATUSES.has(String(status.status))) {
-          onLifecycle("terminal_failed");
+        if (observedUnknown) {
+          if (managedTransfer) {
+            markNodeOutcomeUnknown(originalError, currentLastOperationRef() ?? startOperationRef);
+          }
           break;
         }
-        if (String(status.status) === "unknown") {
-          onLifecycle("unknown");
-          observedUnknown = true;
-        }
-      } catch {
-        assertNodeOutcomeKnown();
-        /* the original error remains authoritative */
+        if (currentNodeRequestSignal()?.aborted) break;
+        await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
       }
-      if (observedUnknown) {
-        if (isManagedTransferContext()) {
-          markNodeOutcomeUnknown(originalError, currentLastOperationRef() ?? startOperationRef);
-        }
-        break;
-      }
-      if (currentNodeRequestSignal()?.aborted) break;
-      await new Promise((resolve) => setTimeout(resolve, 250 * (attempt + 1)));
     }
-    throw originalError;
+    if (managedTransfer) {
+      markNodeOutcomeUnknown(originalError, currentLastOperationRef() ?? startOperationRef);
+    }
+    throw new TransferCommitOutcomeUnknownError(originalError);
   }
 }
 
@@ -381,7 +404,7 @@ export async function uploadLocalFileToNode(
   totalBytes: number,
   sha256: string,
   onUpdate: ((update: any) => void) | undefined,
-  meta: NodeCommandMeta,
+  meta: NodeCommandMeta | undefined,
   options?: TransferCommitOptions,
 ): Promise<{ path: string; bytes: number; queuedMs?: number }> {
   let uploadId: string | undefined;
@@ -391,17 +414,21 @@ export async function uploadLocalFileToNode(
   let startMayHaveCreatedUpload = false;
   try {
     let start: any;
+    const startSerialized = JSON.stringify({
+      path: remotePath,
+      totalBytes,
+      sha256,
+      ...commandMetadata(meta),
+    });
+    const startDispatchOpts = {
+      onDispatch: () => {
+        startMayHaveCreatedUpload = true;
+      },
+    };
     try {
-      start = await callNodeSerialized(cfg, "/transfer/upload/start", JSON.stringify({
-        path: remotePath,
-        totalBytes,
-        sha256,
-        ...commandMetadata(meta),
-      }), 30_000, {
-        onDispatch: () => {
-          startMayHaveCreatedUpload = true;
-        },
-      });
+      start = options?.bootstrapStaging
+        ? await callNodeBootstrapStaging(cfg, "/transfer/upload/start", startSerialized, 30_000, startDispatchOpts)
+        : await callNodeSerialized(cfg, "/transfer/upload/start", startSerialized, 30_000, startDispatchOpts);
     } catch (err) {
       startOperationRef = currentLastOperationRef() ?? startOperationRef;
       startEpoch = nodeJournalEpoch(cfg) ?? startEpoch;
@@ -410,10 +437,15 @@ export async function uploadLocalFileToNode(
       }
       throw err;
     }
+    if (typeof start?.uploadId !== "string" || !start.uploadId) {
+      throw new Error(`node "${cfg.name}" returned an invalid upload start response without uploadId`);
+    }
     // /transfer/upload/start durably admitted commandSeq in commands.sqlite3;
     // release the per-node admission lane before multi-chunk streaming so express
     // and concurrent calls are not head-of-line blocked during large uploads.
-    currentCommandTicket()?.admitted?.(cfg.name, cfg.url, JSON.stringify(commandMetadata(meta)));
+    if (meta) {
+      currentCommandTicket()?.admitted?.(cfg.name, cfg.url, JSON.stringify(commandMetadata(meta)));
+    }
     uploadId = start.uploadId;
     startOperationRef = currentLastOperationRef();
     startEpoch = nodeJournalEpoch(cfg);
@@ -443,7 +475,7 @@ export async function uploadLocalFileToNode(
     const queuedMs = typeof commit?.queuedMs === "number" && commit.queuedMs > 0 ? commit.queuedMs : undefined;
     return { path: commit.path, bytes: commit.bytes, ...(queuedMs ? { queuedMs } : {}) };
   } finally {
-    await settleUploadOnExit(cfg, uploadId, meta, startOperationRef, startEpoch, lifecycle, startMayHaveCreatedUpload);
+    await settleUploadOnExit(cfg, uploadId, meta, startOperationRef, startEpoch, lifecycle, startMayHaveCreatedUpload, options);
   }
 }
 

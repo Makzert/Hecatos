@@ -908,3 +908,151 @@ test("standalone gateway-only MCP deducts same-sessionId queue wait from node_ex
   });
   assert.equal(writeAfterKill.result.isError, false, JSON.stringify(writeAfterKill));
 });
+
+test("node_exec detached:true and timeout:0 support unlimited lifetime, MCP decoupled poll forwarding, and fail-closed validation", async (t) => {
+  let seq = 0;
+  const startedBodies: any[] = [];
+  let legacyCaps = false;
+  const cfg = await startMockNode(t, "detach-node", (req, res, body) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/health") {
+      res.end(JSON.stringify({
+        ok: true,
+        version: "0.4.0",
+        os: "windows",
+        arch: "amd64",
+        capabilities: legacyCaps
+          ? ["command-journal-v1", "bg-io-v1", "mutation-queue-v1"]
+          : ["command-journal-v1", "bg-io-v1", "exec-argv-v1", "exec-session-stdin-v1", "mutation-queue-v1", "text-encoding-v1"],
+      }));
+      return;
+    }
+    if (req.url === "/command/head") {
+      res.end(JSON.stringify({ streamId: body.streamId, headSeq: seq, nextSeq: seq + 1 }));
+      return;
+    }
+    if (req.url === "/bg/start") {
+      seq = body.commandSeq ?? seq + 1;
+      startedBodies.push(body);
+      const osPid = body.command === "zero-pid-case" ? 0 : 7000 + seq;
+      res.end(JSON.stringify({ bgId: `bg-det-${seq}`, osPid, status: "running" }));
+      return;
+    }
+    if (req.url === "/bg/status") {
+      res.end(JSON.stringify({ bgId: body.bgId, osPid: 7000 + seq, status: "running", runningMs: 100, stdout: "", stderr: "" }));
+      return;
+    }
+    res.end(JSON.stringify({ ok: true }));
+  });
+
+  setNodesConfigProvider(() => ({ nodes: [cfg] }));
+  t.after(() => setNodesConfigProvider(undefined));
+
+  // 1. Direct gateway MCP with wrapToolCall (exercises decoupled poll path AND immediate detached path)
+  const services = createGatewayServices();
+  const controller = new McpToggleController({ initialEnabled: true, mode: "gateway-only", allowLocalResources: true });
+  const mcp = createMcpGatewayHandler(services, controller, {
+    wrapToolCall: async ({ execute }) => execute("runtime:mcp-exec:detach-node"),
+  });
+  const srv = http.createServer((req, res) => { void mcp.handleRequest(req, res, {}); });
+  srv.listen(0, "127.0.0.1");
+  await once(srv, "listening");
+  t.after(async () => {
+    mcp.closeAllSessions();
+    srv.closeAllConnections?.();
+    await new Promise<void>((r) => srv.close(() => r()));
+  });
+  const url = `http://127.0.0.1:${(srv.address() as any).port}/mcp`;
+  const rpc = async (id: number, method: string, params: Record<string, unknown>) => {
+    const r = await fetch(url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id, method, params }),
+    });
+    return (await r.json()) as any;
+  };
+
+  // tools/list advertises detached on node_exec and clarifies node_list & Windows argv guidance
+  const listed = await rpc(1, "tools/list", {});
+  const execSchema = listed.result.tools.find((tool: any) => tool.name === "node_exec");
+  const listSchema = listed.result.tools.find((tool: any) => tool.name === "node_list");
+  assert.ok(execSchema?.inputSchema?.properties?.detached, "node_exec must advertise detached");
+  assert.match(String(execSchema.description), /detached:true/);
+  assert.match(String(execSchema.description), /argv/);
+  assert.match(String(listSchema.description), /node_status/);
+
+  // 1a. detached:true omits timeout on /bg/start, skips 25s poll immediately, and prints osPid + timeout: none
+  const t0 = Date.now();
+  const detRes = await rpc(2, "tools/call", {
+    name: "node_exec",
+    arguments: { node: "detach-node", program: "python", args: ["train.py"], detached: true },
+  });
+  assert.ok(Date.now() - t0 < 2_000, "detached:true must not wait 25s when waitTimeout is omitted");
+  assert.equal(detRes.result.isError, false, JSON.stringify(detRes));
+  assert.match(String(detRes.result.content[0].text), /osPid: 7001/);
+  assert.match(String(detRes.result.content[0].text), /timeout: none \(no auto-kill\)/);
+  assert.equal("timeout" in startedBodies[0], false, "detached:true must omit timeout on /bg/start");
+
+  // 1b. Decoupled MCP poll with timeout:0 + waitTimeout:150 MUST preserve timeout: none after polling
+  const zeroTimeoutPoll = await rpc(3, "tools/call", {
+    name: "node_exec",
+    arguments: { node: "detach-node", command: "python server.py", timeout: 0, waitTimeout: 150 },
+  });
+  assert.equal(zeroTimeoutPoll.result.isError, false, JSON.stringify(zeroTimeoutPoll));
+  assert.match(String(zeroTimeoutPoll.result.content[0].text), /timeout: none \(no auto-kill\)/);
+  assert.equal("timeout" in startedBodies[1], false, "timeout:0 must omit timeout on /bg/start");
+
+  // 1c. Decoupled MCP poll with normal finite timeout MUST NOT print timeout: none
+  const finiteTimeoutPoll = await rpc(4, "tools/call", {
+    name: "node_exec",
+    arguments: { node: "detach-node", command: "sleep 60", waitTimeout: 150 },
+  });
+  assert.equal(finiteTimeoutPoll.result.isError, false, JSON.stringify(finiteTimeoutPoll));
+  assert.doesNotMatch(String(finiteTimeoutPoll.result.content[0].text), /timeout: none/);
+  assert.equal(startedBodies[2].timeout, 120_000);
+
+  // 1d. osPid=0 must not emit "osPid: 0"
+  const zeroPidRes = await rpc(5, "tools/call", {
+    name: "node_exec",
+    arguments: { node: "detach-node", command: "zero-pid-case", detached: true },
+  });
+  assert.equal(zeroPidRes.result.isError, false);
+  assert.doesNotMatch(String(zeroPidRes.result.content[0].text), /osPid:/);
+
+  // 1e. MCP validation rejects invalid detached combinations (sessionId, exclusive, concurrent:false, positive timeout)
+  for (const [id, badArgs, pattern] of [
+    [6, { node: "detach-node", command: "echo hi", detached: true, sessionId: "s1" }, /sessionId/],
+    [7, { node: "detach-node", command: "echo hi", detached: true, exclusive: true }, /exclusive/],
+    [8, { node: "detach-node", command: "echo hi", detached: true, concurrent: false }, /exclusive|concurrent/],
+    [9, { node: "detach-node", command: "echo hi", detached: true, timeout: 5000 }, /positive timeout/],
+  ] as const) {
+    const badRes = await rpc(id, "tools/call", { name: "node_exec", arguments: badArgs });
+    assert.ok(badRes.error, `expected JSON-RPC validation error for ${JSON.stringify(badArgs)}`);
+    assert.match(String(badRes.error.message), pattern);
+  }
+
+  // 2. Direct tool-level validation: subagent rejects detached:true, legacy sessionId rejects timeout:0
+  const gatewayTools = new Map(buildGatewayTools(services).map((tool) => [tool.name, tool]));
+  const subRes = await gatewayTools.get("node_exec")!.execute(
+    "sub-det",
+    { node: "detach-node", command: "sleep 10", detached: true },
+    undefined,
+    undefined,
+    { sessionId: "subagent-0123456789abcdef0123456789abcdef", hasUI: false, getBranch: () => [] } as any,
+  );
+  assert.equal(subRes.isError, true);
+  assert.match(String((subRes.content[0] as any).text), /not permitted in subagent/);
+
+  // Legacy node without exec-session-stdin-v1 must reject sessionId + timeout:0
+  legacyCaps = true;
+  invalidateNodeHealthCache(cfg);
+  const legacyRes = await gatewayTools.get("node_exec")!.execute(
+    "legacy-zero",
+    { node: "detach-node", command: "echo hi", sessionId: "s-legacy", timeout: 0 },
+    undefined,
+    undefined,
+    { sessionId: "main-sess", hasUI: false, getBranch: () => [] } as any,
+  );
+  assert.equal(legacyRes.isError, true);
+  assert.match(String((legacyRes.content[0] as any).text), /exec-session-stdin-v1/);
+});

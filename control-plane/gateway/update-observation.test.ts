@@ -6,8 +6,16 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { createCommandLanes } from "./command-lanes.ts";
+import { MemoryStageStore, StageCommitUnavailableError } from "../brain/stage-store.ts";
+import { StageCoordinator } from "../brain/stage-coordinator.ts";
+import { registerSessionExecution, registerSessionStageCoordinator, sessionIsRecovering, unregisterSessionStageCoordinator, withNodeFenceToken } from "../brain/managed-runtime.ts";
+import { createHecatosToolContext, HecatosToolRegistry } from "../runtime/tool-contract.ts";
+import { createGatewayServices } from "./runtime.ts";
+import { registerHecatosGatewayTools } from "./tools/index.ts";
+import { configCandidates } from "./nodes-config.ts";
+import { BUNDLED_NODE_AGENT_DIR, configFilePath, resolveBootstrapAgentDir } from "./onboarding/config.ts";
 import { createOperationsTools } from "./tools/operations.ts";
-import { createTransferTools, validateDownloadLocalPath } from "./tools/transfer.ts";
+import { createTransferTools, hasWindowsNtfsStreamSyntax, isWindowsAbsolutePathSyntax, validateDownloadLocalPath } from "./tools/transfer.ts";
 import * as updateModule from "./update.ts";
 import {
   isValidUpdateTargetVersion,
@@ -534,4 +542,580 @@ test("node_download guard rejects symlinks, relative/NUL paths, and protected ag
   assert.equal(res.isError, true);
   assert.match(String(res.content[0].text), /protected/);
   assert.equal(nodeCalled, false);
+});
+
+test("resolveBootstrapAgentDir precedence, dangling-symlink download guard, and actionable node_update ENOENT diagnostics", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-agentdir-guard-"));
+  const cfgDir = join(dir, "cfg");
+  const safeDir = join(dir, "safe");
+  const customEnvDir = join(dir, "hecatos-env-agent");
+  const cfgAgentDir = join(dir, "cfg-agent");
+  const piEnvDir = join(dir, "pi-env-agent");
+  await mkdir(cfgDir, { recursive: true });
+  await mkdir(safeDir, { recursive: true });
+  await mkdir(cfgAgentDir, { recursive: true });
+
+  const prevHecatosCfg = process.env.HECATOS_NODES_CONFIG;
+  const prevPiCfg = process.env.PI_NODES_CONFIG;
+  const prevHecatosDir = process.env.HECATOS_NODE_AGENT_DIR;
+  const prevPiDir = process.env.PI_NODE_AGENT_DIR;
+
+  t.after(async () => {
+    if (prevHecatosCfg === undefined) delete process.env.HECATOS_NODES_CONFIG;
+    else process.env.HECATOS_NODES_CONFIG = prevHecatosCfg;
+    if (prevPiCfg === undefined) delete process.env.PI_NODES_CONFIG;
+    else process.env.PI_NODES_CONFIG = prevPiCfg;
+    if (prevHecatosDir === undefined) delete process.env.HECATOS_NODE_AGENT_DIR;
+    else process.env.HECATOS_NODE_AGENT_DIR = prevHecatosDir;
+    if (prevPiDir === undefined) delete process.env.PI_NODE_AGENT_DIR;
+    else process.env.PI_NODE_AGENT_DIR = prevPiDir;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  // 1. HECATOS_NODES_CONFIG trims and wins over PI_NODES_CONFIG
+  const cfgFileA = join(cfgDir, "hecatos-nodes.json");
+  const cfgFileB = join(cfgDir, "pi-nodes.json");
+  process.env.HECATOS_NODES_CONFIG = `  ${cfgFileA}  `;
+  process.env.PI_NODES_CONFIG = cfgFileB;
+  assert.equal(configFilePath(), cfgFileA);
+  assert.equal(configCandidates()[0], cfgFileA);
+
+  // 2. Precedence: HECATOS_NODE_AGENT_DIR > bootstrap.agentDir (fail-closed) > PI_NODE_AGENT_DIR > BUNDLED_NODE_AGENT_DIR
+  delete process.env.HECATOS_NODE_AGENT_DIR;
+  delete process.env.PI_NODE_AGENT_DIR;
+  assert.deepEqual(resolveBootstrapAgentDir({ nodes: [] }), {
+    dir: BUNDLED_NODE_AGENT_DIR,
+    source: "bundled",
+  });
+
+  process.env.PI_NODE_AGENT_DIR = piEnvDir;
+  assert.deepEqual(resolveBootstrapAgentDir({ nodes: [] }), {
+    dir: piEnvDir,
+    source: "pi_env",
+  });
+
+  // Explicit bootstrap.agentDir stays fail-closed even when missing on disk
+  const missingConfigured = join(dir, "unmounted-signed-dir");
+  assert.deepEqual(
+    resolveBootstrapAgentDir({ nodes: [], bootstrap: { agentDir: missingConfigured } } as any),
+    { dir: missingConfigured, source: "config" },
+  );
+
+  // Tilde expansion works consistently
+  assert.deepEqual(
+    resolveBootstrapAgentDir({ nodes: [], bootstrap: { agentDir: "~/custom-hecatos-agents" } } as any),
+    { dir: join(homedir(), "custom-hecatos-agents"), source: "config" },
+  );
+
+  process.env.HECATOS_NODE_AGENT_DIR = customEnvDir;
+  assert.deepEqual(
+    resolveBootstrapAgentDir({ nodes: [], bootstrap: { agentDir: cfgAgentDir } } as any),
+    { dir: customEnvDir, source: "hecatos_env" },
+  );
+
+  // 3. Dangling symlink in agentDir does NOT DoS safe node_download, while blocking BOTH symlink & symlink target AND ~/node-agent
+  const danglingAgentLink = join(dir, "current-agent-link");
+  const uncreatedReleaseTarget = join(dir, "releases", "v2", "node-agent");
+  await symlink(uncreatedReleaseTarget, danglingAgentLink);
+  process.env.HECATOS_NODE_AGENT_DIR = danglingAgentLink;
+  await writeFile(cfgFileA, JSON.stringify({
+    nodes: [],
+    bootstrap: { agentDir: danglingAgentLink },
+  }));
+
+  assert.equal(validateDownloadLocalPath(join(safeDir, "safe.bin")), join(safeDir, "safe.bin"));
+  assert.throws(() => validateDownloadLocalPath(join(danglingAgentLink, "node-agent-linux-amd64")), /protected|dangling symlink/);
+  assert.throws(() => validateDownloadLocalPath(join(uncreatedReleaseTarget, "node-agent-linux-amd64")), /protected/);
+  assert.throws(() => validateDownloadLocalPath(join(homedir(), "node-agent", "node-agent-linux-amd64")), /protected/);
+  assert.throws(() => validateDownloadLocalPath(join(BUNDLED_NODE_AGENT_DIR, "node-agent-linux-amd64")), /protected/);
+
+  // 3b. Symlinked ancestor at depth N -> physical dir at depth M != N containing dangling relative symlink ../shared-bins
+  const optDir = join(dir, "opt");
+  const srvV2Dir = join(dir, "srv", "deployments", "v2");
+  const realSharedBinsTarget = join(dir, "srv", "deployments", "shared-bins");
+  await mkdir(optDir, { recursive: true });
+  await mkdir(srvV2Dir, { recursive: true });
+  await symlink(srvV2Dir, join(optDir, "hecatos"));
+  await symlink("../shared-bins", join(srvV2Dir, "current-agent"));
+  process.env.HECATOS_NODE_AGENT_DIR = join(optDir, "hecatos", "current-agent");
+  assert.throws(
+    () => validateDownloadLocalPath(join(realSharedBinsTarget, "node-agent-linux-amd64")),
+    /protected/,
+    "relative symlink inside symlinked parent must protect physical canonicalParent target",
+  );
+
+  // 3c. Windows NTFS stream syntax detector, Windows-path-on-POSIX diagnostics, & tilde-prefixed HECATOS_NODES_CONFIG
+  assert.equal(hasWindowsNtfsStreamSyntax("C:\\Users\\Admin\\node-agent::$INDEX_ALLOCATION\\bin"), true);
+  assert.equal(hasWindowsNtfsStreamSyntax("C:\\dir\\file:ads"), true);
+  assert.equal(hasWindowsNtfsStreamSyntax("\\\\?\\C:\\dir\\file:$DATA"), true);
+  assert.equal(hasWindowsNtfsStreamSyntax("C:\\Users\\Admin\\safe\\file.bin"), false);
+  assert.equal(hasWindowsNtfsStreamSyntax("\\\\server\\share\\safe\\file.bin"), false);
+
+  assert.equal(isWindowsAbsolutePathSyntax("C:\\Users\\Admin\\out.png"), true);
+  assert.equal(isWindowsAbsolutePathSyntax("C:/Users/Admin/out.png"), true);
+  assert.equal(isWindowsAbsolutePathSyntax("\\\\server\\share\\out.png"), true);
+  assert.equal(isWindowsAbsolutePathSyntax("\\\\?\\C:\\Users\\Admin\\out.png"), true);
+  assert.equal(isWindowsAbsolutePathSyntax("\\\\.\\C:\\Users\\Admin\\out.png"), true);
+  assert.equal(isWindowsAbsolutePathSyntax("C:relative.png"), false);
+  assert.equal(isWindowsAbsolutePathSyntax("/tmp/out.png"), false);
+  assert.equal(isWindowsAbsolutePathSyntax("//server/share/out.png"), false);
+
+  if (process.platform !== "win32") {
+    assert.throws(
+      () => validateDownloadLocalPath("C:\\Users\\Admin\\out.png"),
+      /gateway host.*POSIX absolute path.*node_transfer/i,
+    );
+    assert.throws(
+      () => validateDownloadLocalPath("C:/Users/Admin/out.png"),
+      /gateway host.*POSIX absolute path.*node_transfer/i,
+    );
+  }
+
+  process.env.HECATOS_NODES_CONFIG = "~/hecatos-test-tilde-cfg/nodes.json";
+  assert.equal(validateDownloadLocalPath(join(homedir(), "hecatos-safe-sibling-download.bin")), join(homedir(), "hecatos-safe-sibling-download.bin"));
+  assert.throws(() => validateDownloadLocalPath(join(homedir(), "hecatos-test-tilde-cfg", "nodes.json")), /protected/);
+  process.env.HECATOS_NODES_CONFIG = cfgFileA;
+
+  // 4. Actionable ENOENT diagnostic flags stale bootstrap.agentDir vs bundled node-agent/ and pre-lstat rejects outside binaryPath
+  delete process.env.HECATOS_NODE_AGENT_DIR;
+  delete process.env.PI_NODE_AGENT_DIR;
+  const srv = http.createServer((req, res) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, os: "linux", arch: "amd64", version: "0.3.0", uptime: 12, capabilities: [] }));
+      return;
+    }
+    res.writeHead(404).end();
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(async () => {
+    srv.closeAllConnections?.();
+    await new Promise<void>((r) => srv.close(() => r()));
+  });
+  const port = (srv.address() as any).port;
+  await writeFile(cfgFileA, JSON.stringify({
+    nodes: [{ name: "test-linux", url: `http://127.0.0.1:${port}`, token: "tok" }],
+    bootstrap: { agentDir: cfgAgentDir },
+  }));
+
+  const tools = createOperationsTools(createCommandLanes());
+  const ctx: any = { sessionId: "sess-diag", getBranch: () => [] };
+  const missingRes = await tools.node_update.execute("tc-enoent", { node: "test-linux" }, undefined, undefined, ctx);
+  assert.equal(missingRes.isError, true);
+  assert.equal((missingRes.details as any).updateStatus, "not_attempted");
+  assert.equal((missingRes.details as any).agentDirSource, "config");
+  const diagText = String((missingRes.content[0] as any).text);
+  assert.match(diagText, /Missing controller node-agent binary for linux\/amd64/);
+  assert.ok(diagText.includes(cfgAgentDir));
+  assert.ok(diagText.includes(`bash "${join(BUNDLED_NODE_AGENT_DIR, "build-all.sh")}"`), diagText);
+  assert.ok(diagText.includes(`copy the built binary to "${cfgAgentDir}"`), diagText);
+
+  // Empty, relative, and nonexistent-outside binaryPath all fail closed before lstat oracle
+  for (const badPath of ["", "relative/bin", join(dir, "nonexistent-outside", "node-agent-linux-amd64")]) {
+    const badRes = await tools.node_update.execute("tc-bad-bin", { node: "test-linux", binaryPath: badPath }, undefined, undefined, ctx);
+    assert.equal(badRes.isError, true);
+    assert.equal((badRes.details as any).updateStatus, "not_attempted");
+    assert.doesNotMatch(String((badRes.content[0] as any).text), /ENOENT/);
+  }
+
+  // On POSIX gateway hosts, node_upload rejects Windows paths BEFORE contacting the remote node
+  if (process.platform !== "win32") {
+    const transferTools = createTransferTools(createCommandLanes());
+    const uploadWinPathRes = await transferTools.node_upload.execute(
+      "tc-win-upload",
+      { node: "test-linux", localPath: "C:\\Users\\Admin\\in.bin", remotePath: "/tmp/in.bin" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(uploadWinPathRes.isError, true);
+    assert.match(String((uploadWinPathRes.content[0] as any).text), /gateway host.*POSIX absolute path.*node_transfer/i);
+  }
+});
+
+test("Managed Brain node_update bootstraps legacy Generation A (pre-journal) and Generation B (genB) nodes while keeping business mutations fail-closed", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-managed-legacy-upd-"));
+  const agentDir = join(dir, "agent-bins");
+  await mkdir(agentDir, { recursive: true });
+  const winBin = join(agentDir, "node-agent-windows-amd64.exe");
+  const linuxBin = join(agentDir, "node-agent-linux-amd64");
+  const winBytes = Buffer.from("hecatos-new-win-binary-0.4.0");
+  const linuxBytes = Buffer.from("hecatos-new-linux-binary-0.4.0");
+  const winSha = createHash("sha256").update(winBytes).digest("hex");
+  const linuxSha = createHash("sha256").update(linuxBytes).digest("hex");
+  await writeFile(winBin, winBytes);
+  await writeFile(linuxBin, linuxBytes);
+
+  // Generation A server: no command-journal-v1 (/command/head -> 501), no instanceId, no journalEpoch before update
+  let genAUpgraded = false;
+  let genAFailCommit = false;
+  const genACalls: Array<{ url: string; body: any; fence?: string; epoch?: string }> = [];
+  const srvGenA = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    genACalls.push({
+      url: req.url ?? "",
+      body,
+      fence: req.headers["x-hecatos-fence"] as string | undefined,
+      epoch: req.headers["x-hecatos-journal-epoch"] as string | undefined,
+    });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/health") {
+      res.end(JSON.stringify(
+        genAUpgraded
+          ? {
+              ok: true,
+              os: "linux",
+              arch: "amd64",
+              version: "0.4.0-new",
+              uptime: 1,
+              instanceId: "inst-genA-new",
+              binarySha256: linuxSha,
+              journalEpoch: "epoch-genA-minted",
+              capabilities: ["transfer-v2", "command-journal-v1", "persistent-results-v1", "journal-epoch-v1", "acl-preserve-v1", "xattr-preserve-v1"],
+            }
+          : {
+              ok: true,
+              os: "linux",
+              arch: "amd64",
+              version: "0.2.0-ancient",
+              uptime: 900,
+              capabilities: [],
+            },
+      ));
+      return;
+    }
+    if (req.url?.startsWith("/command/")) {
+      if (!genAUpgraded) {
+        res.statusCode = 501;
+        res.end(JSON.stringify({ error: "command journal is disabled" }));
+        return;
+      }
+      res.end(JSON.stringify({ headSeq: 0, nextSeq: 1 }));
+      return;
+    }
+    if (req.url === "/transfer/upload/start") {
+      assert.equal(body.commandId, undefined, "Gen A must not receive commandId");
+      res.end(JSON.stringify({ uploadId: "up-genA" }));
+      return;
+    }
+    if (req.url === "/transfer/upload/status") {
+      res.end(JSON.stringify({ ranges: [] }));
+      return;
+    }
+    if (req.url === "/transfer/upload/part") {
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/transfer/upload/commit") {
+      if (genAFailCommit) {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: "disk io error" }));
+        return;
+      }
+      res.end(JSON.stringify({ path: body.path ?? "/tmp/staged", bytes: linuxBytes.length }));
+      return;
+    }
+    if (req.url === "/transfer/upload/abort") {
+      if (genAFailCommit) {
+        res.statusCode = 500;
+        res.end(JSON.stringify({ error: "abort failed too" }));
+        return;
+      }
+      res.end(JSON.stringify({ aborted: true }));
+      return;
+    }
+    if (req.url === "/update") {
+      genAUpgraded = true;
+      res.end(JSON.stringify({ ok: true, version: "0.4.0-new" }));
+      return;
+    }
+    if (req.url === "/write") {
+      res.end(JSON.stringify({ ok: true, path: body.path, bytes: 2 }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+
+  // Generation B ("genB") server: has command-journal-v1 + ephemeral journalEpoch, lacks persistent-results-v1,
+  // has a stale >60s upload blocking the session stream while global stream has unrelated activity!
+  let genBUpgraded = false;
+  let genBSessionReconciled = false;
+  let genBReturnHtmlOnStart = false;
+  let deposeBeforeBootstrapStaging = false;
+  let genBSeq = 5;
+  const genBCalls: Array<{ url: string; body: any; fence?: string; epoch?: string }> = [];
+  const srvGenB = http.createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const c of req) chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c));
+    const body = chunks.length ? JSON.parse(Buffer.concat(chunks).toString("utf8")) : {};
+    genBCalls.push({
+      url: req.url ?? "",
+      body,
+      fence: req.headers["x-hecatos-fence"] as string | undefined,
+      epoch: req.headers["x-hecatos-journal-epoch"] as string | undefined,
+    });
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/health") {
+      res.end(JSON.stringify(
+        genBUpgraded
+          ? {
+              ok: true,
+              os: "windows",
+              arch: "amd64",
+              version: "0.4.0-new",
+              uptime: 1,
+              instanceId: "inst-genB-new",
+              binarySha256: winSha,
+              journalEpoch: "durable-genB-epoch-v2",
+              capabilities: ["transfer-v2", "command-journal-v1", "persistent-results-v1", "journal-epoch-v1", "mutation-queue-v1", "acl-preserve-v1", "ads-preserve-v1"],
+            }
+          : {
+              ok: true,
+              os: "windows",
+              arch: "amd64",
+              version: "0.4.0-bfe3948",
+              uptime: 500,
+              instanceId: "inst-genB-old",
+              binarySha256: "f".repeat(64),
+              journalEpoch: "ephemeral-genB-epoch-v1",
+              capabilities: ["transfer-v2", "command-journal-v1", "journal-epoch-v1", "acl-preserve-v1", "ads-preserve-v1"],
+            },
+      ));
+      return;
+    }
+    if (req.url === "/command/head") {
+      if (body.streamId === "node:genB") {
+        // Unrelated global stream has an active exec that would throw if probed!
+        res.end(JSON.stringify({
+          headSeq: 9,
+          nextSeq: 10,
+          blockedBy: { commandId: "global-exec-1", kind: "exec", status: "running" },
+        }));
+        return;
+      }
+      if (body.streamId === "node:genB:session:sess-biz") {
+        res.end(JSON.stringify({ headSeq: 0, nextSeq: 1 }));
+        return;
+      }
+      assert.equal(body.streamId, "node:genB:session:sess-managed");
+      res.end(JSON.stringify({
+        headSeq: genBSeq - 1,
+        nextSeq: genBSeq,
+        ...(genBSessionReconciled
+          ? {}
+          : {
+              blockedBy: {
+                commandId: "stale-up-0",
+                kind: "transfer-upload",
+                status: "running",
+                preview: "C:\\Windows\\Temp\\old-up.exe",
+                updatedAt: new Date(Date.now() - 120_000).toISOString(),
+              },
+            }),
+      }));
+      return;
+    }
+    if (req.url === "/fs/stat") {
+      if (deposeBeforeBootstrapStaging) {
+        leaderAlive = false;
+      }
+      res.end(JSON.stringify({ exists: false }));
+      return;
+    }
+    if (req.url === "/command/reconcile") {
+      assert.equal(body.commandId, "stale-up-0");
+      genBSessionReconciled = true;
+      res.end(JSON.stringify({ commandId: "stale-up-0", status: "canceled" }));
+      return;
+    }
+    if (req.url === "/transfer/upload/start") {
+      if (genBReturnHtmlOnStart) {
+        res.setHeader("content-type", "text/html");
+        res.end("<html>proxy ok</html>");
+        return;
+      }
+      if (!body.commandId || !body.streamId || !body.commandSeq) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ error: "commandId is required" }));
+        return;
+      }
+      assert.equal(body.streamId, "node:genB:session:sess-managed");
+      assert.equal(body.commandSeq, genBSeq);
+      genBSeq++;
+      res.end(JSON.stringify({ uploadId: "up-genB-1" }));
+      return;
+    }
+    if (req.url === "/transfer/upload/status") {
+      res.end(JSON.stringify({ ranges: [] }));
+      return;
+    }
+    if (req.url === "/transfer/upload/part") {
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/transfer/upload/commit") {
+      res.end(JSON.stringify({ path: "C:\\Windows\\Temp\\staged.exe", bytes: winBytes.length }));
+      return;
+    }
+    if (req.url === "/update") {
+      assert.equal(req.headers["x-hecatos-journal-epoch"], undefined, "legacy bootstrap /update must omit old epoch header");
+      genBUpgraded = true;
+      res.end(JSON.stringify({ ok: true, version: "0.4.0-new" }));
+      return;
+    }
+    if (req.url === "/write") {
+      assert.equal(body.streamId, "node:genB:session:sess-managed");
+      assert.equal(body.commandSeq, genBSeq);
+      assert.equal(req.headers["x-hecatos-journal-epoch"], "durable-genB-epoch-v2");
+      genBSeq++;
+      res.end(JSON.stringify({ ok: true, path: body.path, bytes: 2, journalEpoch: "durable-genB-epoch-v2" }));
+      return;
+    }
+    res.statusCode = 404;
+    res.end("{}");
+  });
+
+  await Promise.all([
+    new Promise<void>((r) => srvGenA.listen(0, "127.0.0.1", r)),
+    new Promise<void>((r) => srvGenB.listen(0, "127.0.0.1", r)),
+  ]);
+  const cfgPath = join(dir, "nodes.json");
+  await writeFile(cfgPath, JSON.stringify({
+    nodes: [
+      { name: "genA", url: `http://127.0.0.1:${(srvGenA.address() as any).port}`, token: "tok" },
+      { name: "genB", url: `http://127.0.0.1:${(srvGenB.address() as any).port}`, token: "tok" },
+    ],
+    bootstrap: { agentDir },
+  }));
+
+  const prevCfg = process.env.HECATOS_NODES_CONFIG;
+  const prevManaged = process.env.HECATOS_MANAGED_BRAIN;
+  process.env.HECATOS_NODES_CONFIG = cfgPath;
+  process.env.HECATOS_MANAGED_BRAIN = "1";
+
+  const sid = "sess-managed";
+  const bizSid = "sess-biz";
+  const store = new MemoryStageStore();
+  store.setOwner(sid, "leader-tok");
+  store.setOwner(bizSid, "leader-tok");
+  const coordinator = new StageCoordinator(store, "leader-tok");
+  registerSessionStageCoordinator(sid, coordinator);
+  registerSessionStageCoordinator(bizSid, coordinator);
+  let leaderAlive = true;
+  const unregExec = registerSessionExecution(sid, {
+    assertReady() {
+      if (!leaderAlive) {
+        throw new StageCommitUnavailableError("leadership-lost", new Error("leader deposed"));
+      }
+    },
+    recovering: false,
+    allowLocalResources: true,
+    fenceToken: "clusterA:3:9",
+  });
+  const unregBizExec = registerSessionExecution(bizSid, {
+    assertReady() {},
+    recovering: false,
+    allowLocalResources: true,
+    fenceToken: "clusterA:3:9",
+  });
+
+  t.after(async () => {
+    unregBizExec();
+    unregisterSessionStageCoordinator(bizSid, coordinator);
+    unregExec();
+    unregisterSessionStageCoordinator(sid, coordinator);
+    srvGenA.closeAllConnections?.();
+    srvGenB.closeAllConnections?.();
+    await Promise.all([
+      new Promise<void>((r) => srvGenA.close(() => r())),
+      new Promise<void>((r) => srvGenB.close(() => r())),
+    ]);
+    if (prevCfg === undefined) delete process.env.HECATOS_NODES_CONFIG;
+    else process.env.HECATOS_NODES_CONFIG = prevCfg;
+    if (prevManaged === undefined) delete process.env.HECATOS_MANAGED_BRAIN;
+    else process.env.HECATOS_MANAGED_BRAIN = prevManaged;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const registry = new HecatosToolRegistry();
+  registerHecatosGatewayTools(registry, createGatewayServices());
+  const ctx = createHecatosToolContext({ sessionId: sid });
+  const bizCtx = createHecatosToolContext({ sessionId: bizSid });
+
+  // 1. Business mutation (node_write) on genB BEFORE upgrade still fails closed!
+  await coordinator.commit(bizSid, "main", "tool_call", { toolCallId: "tc-w-pre", toolName: "node_write" }, undefined, "ci-w-pre");
+  const preWrite = await registry.get("node_write")!.execute("tc-w-pre", { node: "genB", path: "C:\\temp\\a.txt", content: "hi" }, undefined, undefined, bizCtx);
+  assert.equal(preWrite.isError, true);
+  assert.match(String((preWrite.content[0] as any)?.text), /lacks persistent-results-v1\/journal-epoch-v1 required for managed execution/);
+
+  // 1b. Lost leadership mid-node_update right before callNodeBootstrapStaging propagates StageCommitUnavailableError (never swallowed into toolErrorResult)!
+  deposeBeforeBootstrapStaging = true;
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-upd-deposed", toolName: "node_update" }, undefined, "ci-upd-deposed");
+  await assert.rejects(
+    () => registry.get("node_update")!.execute("tc-upd-deposed", { node: "genB" }, undefined, undefined, ctx),
+    (err: any) => err?.code === "STAGE_COMMIT_UNAVAILABLE",
+  );
+  assert.equal(genBSessionReconciled, false, "deposed leader must fail closed before /command/reconcile dispatches");
+  deposeBeforeBootstrapStaging = false;
+  leaderAlive = true;
+
+  // 1c. Non-JSON HTTP 200 HTML response during bootstrapStaging fails cleanly without advancing lane.nextSeq!
+  genBReturnHtmlOnStart = true;
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-upd-genB-html", toolName: "node_update" }, undefined, "ci-upd-genB-html");
+  const htmlFailRes = await registry.get("node_update")!.execute("tc-upd-genB-html", { node: "genB" }, undefined, undefined, ctx);
+  assert.equal(htmlFailRes.isError, true);
+  assert.equal(genBSeq, 5, "non-JSON 200 on bootstrapStaging /start must not consume sequence");
+  genBReturnHtmlOnStart = false;
+
+  // 2. Generation B ("genB") node_update reconciles session stream, uploads with commandSeq, commits ONLY /update stage (epoch undefined), and upgrades!
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-upd-genB", toolName: "node_update" }, undefined, "ci-upd-genB");
+  const genBRes = await withNodeFenceToken("clusterA:3:9", () =>
+    registry.get("node_update")!.execute("tc-upd-genB", { node: "genB" }, undefined, undefined, ctx),
+  );
+  assert.equal(genBRes.isError, false, JSON.stringify(genBRes.content));
+  assert.equal((genBRes.details as any).updateStatus, "verified");
+  assert.equal(genBSessionReconciled, true);
+  // Every mutating bootstrap request carried x-hecatos-fence
+  for (const c of genBCalls.filter((x) => ["/command/reconcile", "/transfer/upload/start", "/transfer/upload/commit", "/update"].includes(x.url))) {
+    assert.equal(c.fence, "clusterA:3:9", `missing fence on ${c.url}`);
+  }
+  const genBStages = (await coordinator.readStages(sid, "main")).filter(
+    ({ stage }) => stage.kind === "node_request" && (stage.payload as any)?.callInstanceId === "ci-upd-genB",
+  );
+  assert.equal(genBStages.length, 1, "only /update must commit a node_request stage on legacy bootstrap");
+  assert.equal((genBStages[0]!.stage.payload as any).pathname, "/update");
+  assert.equal((genBStages[0]!.stage.payload as any).journalEpoch, undefined);
+
+  // 2b. Post-upgrade node_write on genB in the SAME session sid preserves lane.nextSeq continuity (seq 6) and refreshes to durable-genB-epoch-v2!
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-w-genB-post", toolName: "node_write" }, undefined, "ci-w-genB-post");
+  const genBPostWrite = await registry.get("node_write")!.execute(
+    "tc-w-genB-post",
+    { node: "genB", path: "C:\\temp\\post.txt", content: "ok" },
+    undefined,
+    undefined,
+    ctx,
+  );
+  assert.equal(genBPostWrite.isError, false, JSON.stringify(genBPostWrite.content));
+
+  // 3. Generation A: staging commit + abort 500 failure before /update does NOT poison recovering = true!
+  genAFailCommit = true;
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-upd-genA-fail", toolName: "node_update" }, undefined, "ci-upd-genA-fail");
+  const genAFailRes = await registry.get("node_update")!.execute("tc-upd-genA-fail", { node: "genA" }, undefined, undefined, ctx);
+  assert.equal(genAFailRes.isError, true);
+  assert.equal(sessionIsRecovering(sid), false, "failed bootstrap staging must never wedge session in recovering");
+  assert.equal(genACalls.some((c) => c.url.startsWith("/command/")), false, "Gen A must never call /command/*");
+
+  // 4. Generation A: node_update succeeds without /command/head, invalidates health cache, and unlocks managed node_write!
+  genAFailCommit = false;
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-upd-genA-ok", toolName: "node_update" }, undefined, "ci-upd-genA-ok");
+  const genAOkRes = await registry.get("node_update")!.execute("tc-upd-genA-ok", { node: "genA" }, undefined, undefined, ctx);
+  assert.equal(genAOkRes.isError, false, JSON.stringify(genAOkRes.content));
+  assert.equal((genAOkRes.details as any).updateStatus, "verified");
+
+  await coordinator.commit(sid, "main", "tool_call", { toolCallId: "tc-w-post", toolName: "node_write" }, undefined, "ci-w-post");
+  const postWrite = await registry.get("node_write")!.execute("tc-w-post", { node: "genA", path: "/tmp/a.txt", content: "hi" }, undefined, undefined, ctx);
+  assert.equal(postWrite.isError, false, JSON.stringify(postWrite.content));
 });

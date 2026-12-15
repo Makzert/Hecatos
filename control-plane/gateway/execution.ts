@@ -87,6 +87,21 @@ function bgLaunchSignature(command: string | undefined, options: any): string {
   });
 }
 
+function backgroundNextStep(node: string, bgId: string, directGateway: boolean, activeTools?: readonly string[]): string {
+  const target = `node: ${JSON.stringify(node)}, bgId: ${JSON.stringify(bgId)}`;
+  const independent = "可先继续独立工作。不要重复启动。";
+  if (directGateway) {
+    return `${independent} 要等终态可调用 node_wait({ ${target}, timeoutMs: 25000 })，或用 node_bg 查询状态或读取输出。`;
+  }
+  if (activeTools?.includes("session_wait")) {
+    return `${independent} 无独立工作且仍需结果时，单独调用 session_wait({timeoutMs: ...}) 等待回执。`;
+  }
+  if (activeTools?.includes("node_bg")) {
+    return `${independent} 可在需要时用 node_bg({ action: "status", ${target} }) 核实当前状态。`;
+  }
+  return `${independent} 当前回执只确认作业已启动。`;
+}
+
 export function formatNodeExecBackgroundedResult(
   cfg: NodeConfig,
   meta: NodeCommandMeta,
@@ -96,19 +111,20 @@ export function formatNodeExecBackgroundedResult(
   directGateway = false,
   queuedMs?: number,
   nodeSessionId?: string,
+  unlimitedTimeout = false,
+  activeTools?: readonly string[],
 ): HecatosToolResult {
   const bgId = String(start?.bgId ?? "").trim();
-  const osPid = Number.isInteger(Number(start?.osPid)) ? Number(start.osPid) : undefined;
+  const osPid = typeof start?.osPid === "number" && Number.isInteger(start.osPid) && start.osPid > 0 ? start.osPid : undefined;
   const statusName = String(start?.status ?? "running");
-  const nextHint = directGateway
-    ? `可先继续独立工作；需要等待完成时调用 node_wait({ node: ${JSON.stringify(cfg.name)}, bgId: ${JSON.stringify(bgId)}, timeoutMs: 25000 })，或用 node_bg({ action: "status"|"read"|"kill", node: ${JSON.stringify(cfg.name)}, bgId: ${JSON.stringify(bgId)} })。不要重复启动。`
-    : `可先继续独立工作；无独立工作且仍需结果时，调用 session_wait({timeoutMs: ...})。不要重复启动或轮询。`;
   const lines = [
     `【NODE_EXEC_ACCEPTED_BACKGROUND】已转后台（勿重复启动）`,
     `node: ${cfg.name}`,
     `bgId: ${bgId}`,
+    ...(osPid !== undefined ? [`osPid: ${osPid}`] : []),
     `status: ${statusName}`,
-    nextHint,
+    ...(unlimitedTimeout ? [`timeout: none (no auto-kill)`] : []),
+    backgroundNextStep(cfg.name, bgId, directGateway, activeTools),
   ];
   const details = commandDetails(meta, {
     node: cfg.name,
@@ -121,6 +137,7 @@ export function formatNodeExecBackgroundedResult(
     retryable: false,
     waitTimeoutMs,
     watcher: directGateway ? "none" : "gateway",
+    ...(unlimitedTimeout ? { unlimitedTimeout: true } : {}),
     ...(nodeSessionId ? { nodeSessionId } : {}),
     ...(typeof queuedMs === "number" && queuedMs > 0 ? { queuedMs } : {}),
   });
@@ -198,13 +215,13 @@ export async function pollNodeExecBgWait(
   return { completed: false, lastStatus, pollCount };
 }
 
-function duplicateBackgroundResult(record: BgWatcherRecord) {
+function duplicateBackgroundResult(record: BgWatcherRecord, directGateway: boolean, activeTools?: readonly string[]) {
   const lines = [
     `【NODE_EXEC_DEDUPLICATED】已跳过重复启动`,
     `node: ${record.node}`,
     `bgId: ${record.bgId}`,
     `status: ${record.lastStatus ?? record.state}`,
-    `已有任务仍在运行；可继续独立工作，或调用 session_wait 等待回执。不要重复启动或轮询。`,
+    backgroundNextStep(record.node, record.bgId, directGateway, activeTools),
   ];
   return toolResult(lines.join("\n"), {
     node: record.node,
@@ -264,12 +281,28 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
     if (params.keepStdin !== undefined && typeof params.keepStdin !== "boolean") {
       return toolResult("keepStdin must be a boolean", {}, true);
     }
+    if (params.detached !== undefined && typeof params.detached !== "boolean") {
+      return toolResult("detached must be a boolean", {}, true);
+    }
+    const detachedProcess = params.detached === true;
     if (params.exclusive === true && params.concurrent === true) {
       return toolResult("exclusive and concurrent cannot both be true", {}, true);
+    }
+    if (detachedProcess && trimmedSessionId) {
+      return toolResult("detached:true cannot be combined with sessionId; pass cwd and env directly", {}, true);
+    }
+    if (detachedProcess && (params.exclusive === true || params.concurrent === false)) {
+      return toolResult("detached:true cannot be combined with exclusive:true (or concurrent:false)", {}, true);
+    }
+    if (detachedProcess && params.timeout !== undefined && params.timeout !== 0) {
+      return toolResult("detached:true cannot be combined with a positive timeout; omit timeout (or pass 0) for unlimited lifetime", {}, true);
     }
 
     const sessionId = String(ctx.sessionId ?? "");
     const subagent = isSubagentSessionId(sessionId);
+    if (subagent && detachedProcess) {
+      return toolResult("detached:true (persistent background process) is not permitted in subagent sessions", {}, true);
+    }
     if (subagent && params.keepStdin === true) {
       return toolResult("keepStdin:true (interactive background pipe) is not permitted in subagent sessions", {}, true);
     }
@@ -320,6 +353,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
             hasStdin ||
             keepStdin ||
             rawWaitProvided ||
+            params.timeout === 0 ||
             params.env !== undefined ||
             params.sourceEncoding !== undefined ||
             params.shellProfile !== undefined
@@ -429,7 +463,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
         const existingDuplicate = directGateway || params.allowDuplicate === true
           ? undefined
           : watchers.bg.findDuplicate(cfg.name, sessionId, commandDisplay, params.cwd, signature, legacyCompatible);
-        if (existingDuplicate) return duplicateBackgroundResult(existingDuplicate);
+        if (existingDuplicate) return duplicateBackgroundResult(existingDuplicate, directGateway, ctx.activeTools);
 
         let timeoutMs: number | undefined;
         let userWaitTimeoutMs: number;
@@ -530,7 +564,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
               commandSeq: commandMeta.commandSeq,
               ...(hasCommand ? { command: trimmedCommand } : {}),
               cwd: params.cwd,
-              timeout: timeoutMs,
+              ...(timeoutMs !== undefined ? { timeout: timeoutMs } : {}),
               ...launchOptions,
               ...queueWireOptions,
             }, startHttpTimeoutMs);
@@ -555,7 +589,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
           priority: isDetached ? "express" : "normal",
           ...(isExclusive ? { exclusive: true } : {}),
         });
-        if (start?.__hecatosDeduplicated) return duplicateBackgroundResult(start.record as BgWatcherRecord);
+        if (start?.__hecatosDeduplicated) return duplicateBackgroundResult(start.record as BgWatcherRecord, directGateway, ctx.activeTools);
         const bgId = String(start?.bgId ?? "").trim();
         const queuedMs = typeof start?.queuedMs === "number" && start.queuedMs > 0 ? start.queuedMs : undefined;
         launchedBgId = bgId;
@@ -577,7 +611,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
             const bgRecord = watchers.bg.get(cfg.name, bgId);
             if (bgRecord) watchers.bg.schedule(bgRecord);
           }
-          return formatNodeExecBackgroundedResult(cfg, meta, start, commandDisplay, waitTimeoutMs, directGateway, queuedMs, trimmedSessionId);
+          return formatNodeExecBackgroundedResult(cfg, meta, start, commandDisplay, waitTimeoutMs, directGateway, queuedMs, trimmedSessionId, timeoutMs === undefined, ctx.activeTools);
         }
 
         const polled = await pollNodeExecBgWait({
@@ -623,7 +657,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
           const bgRecord = watchers.bg.get(cfg.name, bgId);
           if (bgRecord) watchers.bg.schedule(bgRecord);
         }
-        return formatNodeExecBackgroundedResult(cfg, meta, lastStatus ?? start, commandDisplay, waitTimeoutMs, directGateway, queuedMs, trimmedSessionId);
+        return formatNodeExecBackgroundedResult(cfg, meta, lastStatus ?? start, commandDisplay, waitTimeoutMs, directGateway, queuedMs, trimmedSessionId, timeoutMs === undefined, ctx.activeTools);
       } catch (e) {
         const code = (e as any)?.code;
         outcomeUnknown = code === "NODE_OUTCOME_UNKNOWN";
@@ -708,7 +742,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
           const command = trimmedCommand ?? [trimmedProgram!, ...(params.args ?? [])].join(" ");
           const signature = bgLaunchSignature(trimmedCommand, options);
           const existingDuplicate = directGateway || params.allowDuplicate === true ? undefined : watchers.bg.findDuplicate(cfg.name, ownerId, command, params.cwd, signature);
-          if (existingDuplicate) return duplicateBackgroundResult(existingDuplicate);
+          if (existingDuplicate) return duplicateBackgroundResult(existingDuplicate, directGateway, ctx.activeTools);
           const queueWireOptions = hasMutationQueue ? { mutationLane: "detached" } : {};
           const { value: r, meta } = await enqueueNodeCommand(cfg, ctx, _toolCallId, async (commandMeta) => {
             if (directGateway) {
@@ -731,7 +765,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
             if (queuedDuplicate) return { __hecatosDeduplicated: true, record: queuedDuplicate };
             return watchers.bg.startDetached(cfg, commandMeta, trimmedCommand, params.cwd, params.timeout, { ...options, ...queueWireOptions });
           }, _signal, { priority: "express" });
-          if (r?.__hecatosDeduplicated) return duplicateBackgroundResult(r.record as BgWatcherRecord);
+          if (r?.__hecatosDeduplicated) return duplicateBackgroundResult(r.record as BgWatcherRecord, directGateway, ctx.activeTools);
           if (!directGateway) {
             watchers.bg.register(cfg, meta, { ...r, launchSignature: signature }, command, params.cwd, false);
             watchers.bg.forgetPendingStart(cfg, meta.commandId);
@@ -743,9 +777,7 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
             const bgRecord = watchers.bg.get(cfg.name, String(r.bgId));
             if (bgRecord) watchers.bg.schedule(bgRecord);
           }
-          const bgStartText = directGateway
-            ? `【NODE_BG_ACCEPTED】已启动 bgId=${r.bgId}（勿重复启动；等待结果请调用 node_wait({ node: ${JSON.stringify(cfg.name)}, bgId: ${JSON.stringify(r.bgId)}, timeoutMs: 25000 }) 或 node_bg({ action: "status"|"read"|"kill", node: ${JSON.stringify(cfg.name)}, bgId: ${JSON.stringify(r.bgId)} })）`
-            : `【NODE_BG_ACCEPTED】已启动 bgId=${r.bgId}（勿重复启动；继续独立工作，无事可做时调用 session_wait 等待结果）`;
+          const bgStartText = `【NODE_BG_ACCEPTED】已启动 bgId=${r.bgId}\n${backgroundNextStep(cfg.name, r.bgId, directGateway, ctx.activeTools)}`;
           return toolResult(bgStartText, commandDetails(meta, {
             node: cfg.name,
             bgId: r.bgId,
@@ -836,16 +868,14 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
           if (!params.bgId) return toolResult("bgId is required for kill", {}, true);
           const r = await callNode(cfg, "/job/cancel", { jobId: params.bgId });
           forgetBgInputState(cfg, params.bgId);
-          if (!directGateway) {
-            const existing = watchers.bg.get(cfg.name, params.bgId);
-            if (existing?.commandSessionId === callerSessionId) {
-              watchers.bg.wake(cfg.name, params.bgId);
-            }
+          const watcher = directGateway ? undefined : watchers.bg.get(cfg.name, params.bgId);
+          const watching = watcher?.commandSessionId === callerSessionId && !watcher.notified
+            && !watcher.deliverySuppressed && !watcher.trackingStopped;
+          if (watching) {
+            watchers.bg.wake(cfg.name, params.bgId);
           }
           return toolResult(
-            directGateway
-              ? `Job ${params.bgId.slice(0, 8)} cancel requested (status: ${r.status}).`
-              : `Job ${params.bgId.slice(0, 8)} cancel requested; watcher will deliver the final status`,
+            `Job ${params.bgId.slice(0, 8)} cancel requested (status: ${r.status}).${watching ? " Active watcher will deliver final status." : ""}`,
             { node: cfg.name, bgId: params.bgId, status: r.status },
           );
         }

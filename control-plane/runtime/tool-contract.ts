@@ -1,4 +1,5 @@
-import type { TSchema, Tool } from "@earendil-works/pi-ai";
+import type { Tool } from "@earendil-works/pi-ai";
+import type { TSchema } from "typebox";
 
 export interface HecatosTextContent {
   type: "text";
@@ -26,6 +27,7 @@ export interface HecatosSessionWaitResult {
 
 export interface HecatosToolContext {
   sessionId: string;
+  activeTools?: readonly string[];
   cwd?: string;
   model?: any;
   thinkingLevel?: string;
@@ -37,6 +39,12 @@ export interface HecatosToolContext {
   waitForSessionEvent?(timeoutMs: number, signal?: AbortSignal): Promise<HecatosSessionWaitResult>;
 }
 
+export interface HecatosToolModelScope {
+  activeTools: ReadonlySet<string>;
+  subagent?: { mode: "readonly" | "act"; allowedNodes?: readonly string[] };
+  recovering: boolean;
+}
+
 export interface HecatosToolDefinition<TParams extends TSchema = TSchema> {
   name: string;
   label: string;
@@ -44,6 +52,7 @@ export interface HecatosToolDefinition<TParams extends TSchema = TSchema> {
   promptSnippet?: string;
   promptGuidelines?: string[];
   parameters: TParams;
+  modelView?(scope: HecatosToolModelScope): Pick<Tool, "description" | "parameters">;
   /** Optional slimmed schema advertised via MCP tools/list while parameters validates legacy runtime aliases. */
   mcpInputSchema?: unknown;
   execute(
@@ -57,6 +66,7 @@ export interface HecatosToolDefinition<TParams extends TSchema = TSchema> {
 
 export function createHecatosToolContext(input: {
   sessionId: string;
+  activeTools?: readonly string[];
   cwd?: string;
   model?: any;
   thinkingLevel?: string;
@@ -73,6 +83,7 @@ export function createHecatosToolContext(input: {
   const getBranch = input.getBranch ?? (() => []);
   return {
     sessionId: input.sessionId,
+    activeTools: input.activeTools,
     cwd: input.cwd,
     model: input.model,
     thinkingLevel: input.thinkingLevel,
@@ -85,11 +96,12 @@ export function createHecatosToolContext(input: {
   };
 }
 
-export function toPiAiTool(tool: HecatosToolDefinition): Tool {
+export function toPiAiTool(tool: HecatosToolDefinition, scope?: HecatosToolModelScope): Tool {
+  const view = scope && tool.modelView ? tool.modelView(scope) : tool;
   return {
     name: tool.name,
-    description: tool.description,
-    parameters: tool.parameters,
+    description: view.description,
+    parameters: view.parameters,
   };
 }
 
@@ -116,14 +128,15 @@ export class HecatosToolRegistry {
   list(filterNames?: readonly string[]): HecatosToolDefinition[] {
     if (!filterNames) return [...this.tools.values()];
     const selected: HecatosToolDefinition[] = [];
-    for (const name of filterNames) {
+    for (const name of new Set(filterNames)) {
       const t = this.tools.get(name);
       if (t) selected.push(t);
     }
     return selected;
   }
 
-  toPiAiTools(filterNames?: readonly string[]): Tool[] {
-    return this.list(filterNames).map(toPiAiTool);
+  toPiAiTools(filterNames?: readonly string[], scope?: Omit<HecatosToolModelScope, "activeTools">): Tool[] {
+    const modelScope = scope && { ...scope, activeTools: new Set(filterNames ?? this.names()) };
+    return this.list(filterNames).map((tool) => toPiAiTool(tool, modelScope));
   }
 }

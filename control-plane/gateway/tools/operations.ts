@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
+import { existsSync, realpathSync } from "node:fs";
 import * as fsp from "node:fs/promises";
-import { isAbsolute, relative } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Type } from "typebox";
 import type { HecatosToolDefinition } from "../../runtime/tool-contract.ts";
 import type { CommandLanes } from "../command-lanes.ts";
@@ -9,7 +11,13 @@ import { healthBlock } from "../health.ts";
 import { sha256File } from "../local-files.ts";
 import { callAgentStatus, invalidateNodeHealthCache, nodeFailureKind } from "../node-client.ts";
 import { getNode, loadConfig, nodeNames } from "../nodes-config.ts";
-import { bootstrapAgentDir } from "../onboarding/config.ts";
+import {
+  BUNDLED_NODE_AGENT_DIR,
+  configFilePath,
+  isExistingDirectory,
+  resolveBootstrapAgentDir,
+  type ResolvedBootstrapAgentDir,
+} from "../onboarding/config.ts";
 import { toolErrorResult, toolResult } from "../tool-result.ts";
 import { observeOperation } from "../recovery.ts";
 import { commitToolStage, currentToolStageContext } from "../../brain/managed-runtime.ts";
@@ -17,54 +25,172 @@ import type { createWatchers } from "../watchers/index.ts";
 import { bgRetentionHoldId } from "../watchers/bg-format.ts";
 import { isDeterministicPreUpdateFailure, isValidUpdateTargetVersion, nodeAgentBinaryPath, nodeAgentUpdatePath, reconcileStaleUpload, requestAndObserveUpdate, resolveNodeUpdateSignature, uploadNodeAgent } from "../update.ts";
 
+function isStrictlyInsideDir(candidatePath: string, rootDir: string): boolean {
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  const a = fold ? rootDir.toLowerCase() : rootDir;
+  const b = fold ? candidatePath.toLowerCase() : candidatePath;
+  const rel = relative(a, b);
+  return Boolean(rel) && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+async function resolveParentCanonicalTarget(filePath: string): Promise<string | null> {
+  const abs = resolve(filePath);
+  const missing: string[] = [basename(abs)];
+  let probe = dirname(abs);
+  while (true) {
+    try {
+      const canonical = await fsp.realpath(probe);
+      return join(canonical, ...missing.reverse());
+    } catch (err: any) {
+      if (err?.code !== "ENOENT") return null;
+      const parent = dirname(probe);
+      if (parent === probe) return null;
+      missing.push(basename(probe));
+      probe = parent;
+    }
+  }
+}
+
+function describeAgentDirSource(resolved: ResolvedBootstrapAgentDir): string {
+  switch (resolved.source) {
+    case "hecatos_env":
+      return "HECATOS_NODE_AGENT_DIR environment variable";
+    case "config":
+      return `bootstrap.agentDir in ${configFilePath()}`;
+    case "pi_env":
+      return "PI_NODE_AGENT_DIR environment variable";
+    case "bundled":
+      return "bundled Hecatos node-agent directory";
+    case "default":
+      return "default ~/node-agent fallback";
+  }
+}
+
+function formatMissingBinaryDiagnostic(
+  localPath: string,
+  osName: string,
+  archName: string,
+  resolvedAgent: ResolvedBootstrapAgentDir,
+): string {
+  const dirExists = isExistingDirectory(resolvedAgent.dir);
+  const sourceDesc = describeAgentDirSource(resolvedAgent);
+  const parts = [
+    `Missing controller node-agent binary for ${osName}/${archName}: ${localPath}.`,
+    `Searched controller agentDir "${resolvedAgent.dir}" (from ${sourceDesc}${dirExists ? "" : "; directory does not exist"}).`,
+  ];
+  const bundledExists = isExistingDirectory(BUNDLED_NODE_AGENT_DIR);
+  const fold = process.platform === "win32" || process.platform === "darwin";
+  let canonicalResolved = resolvedAgent.dir;
+  let canonicalBundled = BUNDLED_NODE_AGENT_DIR;
+  if (dirExists) {
+    try { canonicalResolved = realpathSync(resolvedAgent.dir); } catch { /* keep lexical */ }
+  }
+  if (bundledExists) {
+    try { canonicalBundled = realpathSync(BUNDLED_NODE_AGENT_DIR); } catch { /* keep lexical */ }
+  }
+  const sameAsBundled = fold
+    ? canonicalResolved.toLowerCase() === canonicalBundled.toLowerCase()
+    : canonicalResolved === canonicalBundled;
+  if (resolvedAgent.source === "config" && bundledExists && !sameAsBundled) {
+    parts.push(
+      `Note: bootstrap.agentDir in ${configFilePath()} points to "${resolvedAgent.dir}" rather than this Hecatos checkout's "${BUNDLED_NODE_AGENT_DIR}". Remove or update bootstrap.agentDir if it points to an old checkout.`,
+    );
+  }
+  const resolvedBuildScript = join(resolvedAgent.dir, "build-all.sh");
+  const bundledBuildScript = join(BUNDLED_NODE_AGENT_DIR, "build-all.sh");
+  if (existsSync(resolvedBuildScript)) {
+    parts.push(`Build platform binaries on the controller with: bash "${resolvedBuildScript}"`);
+  } else if (existsSync(bundledBuildScript)) {
+    parts.push(
+      sameAsBundled
+        ? `Build platform binaries on the controller with: bash "${bundledBuildScript}"`
+        : `Build platform binaries on the controller with: bash "${bundledBuildScript}" (then copy the built binary to "${resolvedAgent.dir}" or point agentDir to "${BUNDLED_NODE_AGENT_DIR}")`,
+    );
+  } else {
+    parts.push(`Build platform binaries on the controller with: bash "${resolvedBuildScript}"`);
+  }
+  return parts.join(" ");
+}
+
 export function createOperationsTools(commands: CommandLanes, watchers?: ReturnType<typeof createWatchers>) {
   const { enqueueNode, enqueueNodeCommand } = commands;
   return {
     node_update: {
       name: "node_update",
       label: "Node Agent Update",
-      description: "Upgrade a node-agent from the trusted local build; works with legacy nodes before command-journal-v1.",
+      description:
+        "Upgrade a remote node-agent from the controller's trusted local build directory (HECATOS_NODE_AGENT_DIR, nodes.json bootstrap.agentDir, or bundled node-agent/); works with legacy nodes before command-journal-v1 and persistent-results-v1.",
       promptSnippet: "Upgrade the node-agent safely from the trusted local build",
       promptGuidelines: [
         "Use node_update only for the node-agent itself, not arbitrary files.",
-        "The source binary is selected from the configured node-agent build directory and verified by SHA-256 before /update.",
-        "This bootstrap operation intentionally does not require command-journal-v1 so legacy agents can recover.",
+        "The source binary (node-agent-<os>-<arch>[.exe]) is loaded on the Hecatos controller from HECATOS_NODE_AGENT_DIR, nodes.json bootstrap.agentDir, or the bundled node-agent/ directory, uploaded to a temporary staging path on the target node, and verified by SHA-256 before /update.",
+        "This bootstrap operation works on legacy node-agents lacking command-journal-v1, persistent-results-v1, or journal-epoch-v1.",
       ],
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
-        binaryPath: Type.Optional(Type.String({ description: "Optional trusted local node-agent binary path; normally selected automatically by target OS/arch" })),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
+        binaryPath: Type.Optional(Type.String({ description: "Optional absolute path to a trusted local node-agent binary inside the controller's configured agentDir; omit to auto-select node-agent-<os>-<arch>[.exe]" })),
         queueWaitMs: Type.Optional(Type.Number({ minimum: 0, maximum: 25_000, description: "Max ms to wait in the node-side mutation queue before failing fast with 409 node_mutation_busy (default 5000, max 25000, 0 = fail immediately if busy)" })),
         signature: Type.Optional(Type.String({ description: "Optional Ed25519 signature (base64 or hex) over 'hecatos-node-agent-update-v3\\n<sha256>\\n<os>/<arch>\\n<targetVersion>\\n<targetBuildSeq>' when the node enforces --update-pubkey" })),
         targetVersion: Type.Optional(Type.String({ description: "Optional target agent semver (X.Y.Z[-prerelease][+build]) bound into v3 update signatures and anti-downgrade verification (defaults to the offline .sig sidecar version)" })),
         targetBuildSeq: Type.Optional(Type.Integer({ minimum: 1, description: "Optional positive integer build sequence bound into v3 update signatures and monotonic anti-downgrade watermarks" })),
       }),
       async execute(_toolCallId, params: any, _signal, onUpdate, ctx) {
-        const cfg = getNode(params.node);
+        const cfgSnapshot = loadConfig();
+        const cfg = cfgSnapshot.nodes.find((n) => n.name === params.node) ?? getNode(params.node);
         if (!cfg) return toolResult(`Unknown node "${params.node}". Configured nodes: ${nodeNames()}`, {}, true);
+        const resolvedAgent = resolveBootstrapAgentDir(cfgSnapshot);
         let updateAttempted = false;
         let uploadMeta: NodeCommandMeta | undefined;
         try {
           const requestedQueueWaitMs = normalizeQueueWaitMs(params.queueWaitMs);
           const health = await callAgentStatus(cfg);
-          const hasMutationQueue = Array.isArray(health.capabilities) && health.capabilities.includes("mutation-queue-v1");
-          if (Array.isArray(health.capabilities) && health.capabilities.includes("command-journal-v1")) {
-            await reconcileStaleUpload(cfg);
-          }
+          const caps = Array.isArray(health.capabilities) ? health.capabilities : [];
+          const hasMutationQueue = caps.includes("mutation-queue-v1");
+          const hasCommandJournal = caps.includes("command-journal-v1");
+          const hasManagedEpoch =
+            hasCommandJournal &&
+            caps.includes("persistent-results-v1") &&
+            caps.includes("journal-epoch-v1") &&
+            typeof health.journalEpoch === "string" &&
+            health.journalEpoch.length > 0;
           if (!["linux", "darwin", "windows"].includes(health.os) || !["amd64", "arm64"].includes(health.arch)) {
             return toolResult(`Unsupported target platform: ${health.os}/${health.arch}`, {}, true);
           }
-          const localPath = params.binaryPath || nodeAgentBinaryPath(health);
-          const st = await fsp.lstat(localPath);
-          if (st.isSymbolicLink() || !st.isFile()) return toolResult(`Update source is not a regular non-symlink file: ${localPath}`, { updateStatus: "not_attempted" }, true);
+          let localPath: string;
+          let trustedAgentDir: string | null = null;
           if (params.binaryPath !== undefined) {
-            const trustedAgentDir = await fsp.realpath(bootstrapAgentDir(loadConfig())).catch(() => null);
+            if (typeof params.binaryPath !== "string" || !params.binaryPath.trim() || params.binaryPath.includes("\0") || !isAbsolute(params.binaryPath.trim())) {
+              return toolResult(`Invalid node_update binaryPath: expected non-empty absolute path inside configured agentDir`, { updateStatus: "not_attempted" }, true);
+            }
+            localPath = resolve(params.binaryPath.trim());
+            trustedAgentDir = await fsp.realpath(resolvedAgent.dir).catch(() => null);
+            const preCheckTarget = trustedAgentDir ? await resolveParentCanonicalTarget(localPath) : null;
+            if (!trustedAgentDir || !preCheckTarget || !isStrictlyInsideDir(preCheckTarget, trustedAgentDir)) {
+              return toolResult(`Refusing node_update binaryPath outside configured agentDir: ${params.binaryPath}`, { updateStatus: "not_attempted" }, true);
+            }
+          } else {
+            localPath = nodeAgentBinaryPath(health, resolvedAgent.dir);
+          }
+          let st: Awaited<ReturnType<typeof fsp.lstat>>;
+          try {
+            st = await fsp.lstat(localPath);
+          } catch (statErr: any) {
+            if (statErr?.code === "ENOENT" || statErr?.code === "ENOTDIR") {
+              return toolResult(
+                formatMissingBinaryDiagnostic(localPath, health.os, health.arch, resolvedAgent),
+                { updateStatus: "not_attempted", agentDir: resolvedAgent.dir, agentDirSource: resolvedAgent.source },
+                true,
+              );
+            }
+            throw statErr;
+          }
+          if (st.isSymbolicLink() || !st.isFile()) {
+            return toolResult(`Update source is not a regular non-symlink file: ${localPath}`, { updateStatus: "not_attempted" }, true);
+          }
+          if (params.binaryPath !== undefined) {
             const canonicalSource = await fsp.realpath(localPath);
-            const fold = process.platform === "win32" || process.platform === "darwin";
-            const rel = trustedAgentDir
-              ? relative(fold ? trustedAgentDir.toLowerCase() : trustedAgentDir, fold ? canonicalSource.toLowerCase() : canonicalSource)
-              : "..";
-            if (!trustedAgentDir || !rel || rel.startsWith("..") || isAbsolute(rel)) {
-              return toolResult(`Refusing node_update binaryPath outside configured agentDir: ${localPath}`, { updateStatus: "not_attempted" }, true);
+            if (!trustedAgentDir || !isStrictlyInsideDir(canonicalSource, trustedAgentDir)) {
+              return toolResult(`Refusing node_update binaryPath outside configured agentDir: ${params.binaryPath}`, { updateStatus: "not_attempted" }, true);
             }
           }
           const explicitTargetVersion = params.targetVersion !== undefined ? String(params.targetVersion).trim() : undefined;
@@ -74,6 +200,9 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           const explicitTargetBuildSeq = params.targetBuildSeq !== undefined ? Number(params.targetBuildSeq) : undefined;
           if (explicitTargetBuildSeq !== undefined && (!Number.isSafeInteger(explicitTargetBuildSeq) || explicitTargetBuildSeq < 1)) {
             return toolResult(`Invalid targetBuildSeq "${params.targetBuildSeq}": expected integer >= 1`, { updateStatus: "not_attempted" }, true);
+          }
+          if (hasCommandJournal) {
+            await reconcileStaleUpload(cfg, ctx?.sessionId);
           }
           const sha256 = await sha256File(localPath);
           const resolvedSignature = await resolveNodeUpdateSignature(
@@ -95,24 +224,66 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           const forwardTargetBuildSeq = resolvedSignature?.targetBuildSeq;
           const remotePath = nodeAgentUpdatePath(health);
           const uploadQueueWaitMs = hasMutationQueue ? (requestedQueueWaitMs ?? 25_000) : undefined;
-          const result = await enqueueNodeCommand(cfg, ctx, _toolCallId, (meta) =>
-            uploadNodeAgent(
+          const uploadOptions = {
+            ...(uploadQueueWaitMs !== undefined ? { queueWaitMs: uploadQueueWaitMs } : {}),
+            ...(!hasManagedEpoch ? { bootstrapStaging: true } : {}),
+          };
+          let uploadQueuedMs = 0;
+          if (hasCommandJournal) {
+            const uploadCommandId = !hasManagedEpoch
+              ? `${_toolCallId}:stage:${randomBytes(4).toString("hex")}`
+              : _toolCallId;
+            const result = await enqueueNodeCommand(
               cfg,
-              localPath,
-              remotePath,
-              st.size,
-              sha256,
-              onUpdate,
-              meta,
-              uploadQueueWaitMs !== undefined ? { queueWaitMs: uploadQueueWaitMs } : undefined,
-            ));
-          uploadMeta = result.meta;
+              ctx,
+              uploadCommandId,
+              (meta) =>
+                uploadNodeAgent(
+                  cfg,
+                  localPath,
+                  remotePath,
+                  st.size,
+                  sha256,
+                  onUpdate,
+                  meta,
+                  Object.keys(uploadOptions).length > 0 ? uploadOptions : undefined,
+                ),
+              _signal,
+              { exclusive: true },
+            );
+            uploadMeta = result.meta;
+            uploadQueuedMs = result.value?.queuedMs ?? 0;
+          } else {
+            const uploadVal = await enqueueNode(
+              cfg,
+              () =>
+                uploadNodeAgent(
+                  cfg,
+                  localPath,
+                  remotePath,
+                  st.size,
+                  sha256,
+                  onUpdate,
+                  undefined,
+                  uploadOptions,
+                ),
+              _signal,
+            );
+            uploadQueuedMs = uploadVal?.queuedMs ?? 0;
+          }
           const after = await enqueueNode(cfg, async () => {
-            if (currentToolStageContext() && typeof health.instanceId === "string" && health.instanceId.length > 0) {
-              await commitToolStage("context_change", {
-                action: "update_target",
-                previousInstanceId: health.instanceId,
-              });
+            if (currentToolStageContext()) {
+              const previousInstanceId = typeof health.instanceId === "string" && health.instanceId.length > 0 ? health.instanceId : undefined;
+              const previousVersion = typeof health.version === "string" && health.version.length > 0 ? health.version : undefined;
+              const previousBinarySha256 = typeof health.binarySha256 === "string" && health.binarySha256.length > 0 ? health.binarySha256 : undefined;
+              if (previousInstanceId || previousVersion || previousBinarySha256) {
+                await commitToolStage("context_change", {
+                  action: "update_target",
+                  ...(previousInstanceId ? { previousInstanceId } : {}),
+                  ...(previousVersion ? { previousVersion } : {}),
+                  ...(previousBinarySha256 ? { previousBinarySha256 } : {}),
+                });
+              }
             }
             updateAttempted = true;
             try {
@@ -127,6 +298,7 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
                   ...(forwardSignature !== undefined ? { signature: forwardSignature } : {}),
                   ...(forwardTargetVersion !== undefined ? { targetVersion: forwardTargetVersion } : {}),
                   ...(forwardTargetBuildSeq !== undefined ? { targetBuildSeq: forwardTargetBuildSeq } : {}),
+                  ...(!hasManagedEpoch ? { allowLegacyBootstrapUpdate: true } : {}),
                   ...(_signal ? { signal: _signal } : {}),
                 },
               );
@@ -136,8 +308,8 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
               }
               throw err;
             }
-          });
-          const totalQueuedMs = (result.value?.queuedMs ?? 0) + (typeof after?.queuedMs === "number" ? after.queuedMs : 0);
+          }, _signal);
+          const totalQueuedMs = uploadQueuedMs + (typeof after?.queuedMs === "number" ? after.queuedMs : 0);
           const details = {
             node: cfg.name,
             source: localPath,
@@ -152,6 +324,9 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
             { ...details, updateStatus: "verified", instanceId: after.instanceId, ...(uploadMeta ? { uploadCommand: commandDetails(uploadMeta, {}) } : {}) },
           );
         } catch (e) {
+          if (["STAGE_COMMIT_UNAVAILABLE", "STAGE_COMMIT_CONFLICT", "NODE_OUTCOME_UNKNOWN"].includes((e as any)?.code)) {
+            throw e;
+          }
           return toolErrorResult(e, { updateStatus: updateAttempted ? "unknown" : "not_attempted", ...(uploadMeta ? { uploadCommand: commandDetails(uploadMeta, {}) } : {}) });
         } finally {
           if (updateAttempted) {
@@ -265,7 +440,7 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           details[probe.name] = probe.detail;
           if (probe.ok) ok++;
         }
-        return toolResult(`${ok}/${targetNodes.length} nodes online\n\n` + lines.join("\n"), { nodes: details }, ok < targetNodes.length);
+        return toolResult(`${ok}/${targetNodes.length} nodes online\n\n` + lines.join("\n"), { nodes: details }, false);
       },
     } satisfies HecatosToolDefinition,
   };

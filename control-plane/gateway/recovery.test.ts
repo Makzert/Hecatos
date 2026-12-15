@@ -941,4 +941,154 @@ test("composite node_update and canceled node_transfer recovery exit recovering 
       );
     });
   });
+
+  await t.test("legacy node_update without op.journalEpoch and historical /command/reconcile stages recover and exit recovering cleanly", async (sub) => {
+    let overrideHealth: Record<string, unknown> | undefined;
+    const h = await setup(sub, {
+      status: "canceled",
+      epoch: "newly-minted-post-upgrade-epoch",
+      healthOverride: () => overrideHealth ?? {},
+    });
+
+    // Case 1: Legacy /update committed without journalEpoch (pre-instanceId node), node restarted with new binarySha256 & newly minted journalEpoch
+    const sidLegacyOk = "upd-legacy-no-epoch-ok";
+    h.store.setOwner(sidLegacyOk, "leader");
+    const unreg1 = registerSessionExecution(sidLegacyOk, { assertReady() {}, recovering: true });
+    setOriginalRecoveryCalls(sidLegacyOk, ["tc-upd-leg-1"]);
+    sub.after(() => { clearOriginalRecoveryCalls(sidLegacyOk); unreg1(); });
+
+    await h.coordinator.commit(sidLegacyOk, "main", "tool_call", { toolCallId: "upd-leg-1", toolName: "node_update" }, undefined, "tc-upd-leg-1");
+    await h.coordinator.commit(sidLegacyOk, "main", "context_change", {
+      toolCallId: "upd-leg-1",
+      callInstanceId: "tc-upd-leg-1",
+      action: "update_target",
+      previousVersion: "0.2.0",
+      previousBinarySha256: "sha-old-v0",
+    }, undefined, "upd-leg-1-target");
+    await h.coordinator.commit(sidLegacyOk, "main", "node_request", {
+      toolCallId: "upd-leg-1",
+      callInstanceId: "tc-upd-leg-1",
+      node: "test",
+      targetUrl: h.node.url,
+      pathname: "/update",
+      method: "POST",
+      serializedBody: JSON.stringify({ path: "/tmp/hecatos-node-agent-1", sha256: "sha-upgraded-v2" }),
+    }, undefined, "upd-leg-1-apply");
+
+    await withToolStageContext(sidLegacyOk, "rec-upd-leg-1", async () => {
+      const obs = await observeOperation("upd-leg-1-apply");
+      assert.equal(obs.details.status, "succeeded");
+      const res = await executeRecovery("node_update", { recovery: { operationRef: "upd-leg-1-apply", action: "adopt" } });
+      assert.equal(res.isError, false);
+    });
+    assert.equal(sessionIsRecovering(sidLegacyOk), false);
+
+    // Case 1b: Legacy /update without journalEpoch or previousInstanceId where /update FAILED before replacing binary (node still lacks instanceId & has old binarySha256)
+    overrideHealth = {
+      ok: true,
+      version: "0.2.0",
+      uptime: 950,
+      instanceId: undefined,
+      binarySha256: "sha-old-v0",
+      journalEpoch: undefined,
+      capabilities: [],
+    };
+    const sidLegacyFail = "upd-legacy-no-epoch-fail";
+    h.store.setOwner(sidLegacyFail, "leader");
+    const unregFail = registerSessionExecution(sidLegacyFail, { assertReady() {}, recovering: true });
+    setOriginalRecoveryCalls(sidLegacyFail, ["tc-upd-leg-fail"]);
+    sub.after(() => { clearOriginalRecoveryCalls(sidLegacyFail); unregFail(); });
+
+    await h.coordinator.commit(sidLegacyFail, "main", "tool_call", { toolCallId: "upd-leg-fail", toolName: "node_update" }, undefined, "tc-upd-leg-fail");
+    await h.coordinator.commit(sidLegacyFail, "main", "context_change", {
+      toolCallId: "upd-leg-fail",
+      callInstanceId: "tc-upd-leg-fail",
+      action: "update_target",
+      previousVersion: "0.2.0",
+      previousBinarySha256: "sha-old-v0",
+    }, undefined, "upd-leg-fail-target");
+    await h.coordinator.commit(sidLegacyFail, "main", "node_request", {
+      toolCallId: "upd-leg-fail",
+      callInstanceId: "tc-upd-leg-fail",
+      node: "test",
+      targetUrl: h.node.url,
+      pathname: "/update",
+      method: "POST",
+      serializedBody: JSON.stringify({ path: "/tmp/hecatos-node-agent-fail", sha256: "sha-upgraded-v2" }),
+    }, undefined, "upd-leg-fail-apply");
+
+    await withToolStageContext(sidLegacyFail, "rec-upd-leg-fail", async () => {
+      const obs = await observeOperation("upd-leg-fail-apply");
+      assert.equal(obs.details.status, "failed");
+      const res = await executeRecovery("node_update", { recovery: { operationRef: "upd-leg-fail-apply", action: "adopt" } });
+      assert.equal(res.isError, true);
+    });
+    assert.equal(sessionIsRecovering(sidLegacyFail), false);
+    overrideHealth = undefined;
+
+    // Case 2: Historical log containing /command/reconcile followed by succeeded /update adopts /update cleanly
+    const sidHistAfter = "upd-hist-reconcile-then-update";
+    h.store.setOwner(sidHistAfter, "leader");
+    const unreg2 = registerSessionExecution(sidHistAfter, { assertReady() {}, recovering: true });
+    setOriginalRecoveryCalls(sidHistAfter, ["tc-upd-hist-1"]);
+    sub.after(() => { clearOriginalRecoveryCalls(sidHistAfter); unreg2(); });
+
+    await h.coordinator.commit(sidHistAfter, "main", "tool_call", { toolCallId: "upd-hist-1", toolName: "node_update" }, undefined, "tc-upd-hist-1");
+    await h.coordinator.commit(sidHistAfter, "main", "node_request", {
+      toolCallId: "upd-hist-1",
+      callInstanceId: "tc-upd-hist-1",
+      node: "test",
+      targetUrl: h.node.url,
+      pathname: "/command/reconcile",
+      method: "POST",
+      serializedBody: JSON.stringify({ commandId: "stale-cmd", reconcileStatus: "canceled" }),
+      journalEpoch: "newly-minted-post-upgrade-epoch",
+    }, undefined, "upd-hist-1-reconcile");
+    await h.coordinator.commit(sidHistAfter, "main", "node_request", {
+      toolCallId: "upd-hist-1",
+      callInstanceId: "tc-upd-hist-1",
+      node: "test",
+      targetUrl: h.node.url,
+      pathname: "/update",
+      method: "POST",
+      serializedBody: JSON.stringify({ path: "/tmp/hecatos-node-agent-2", sha256: "sha-upgraded-v2" }),
+      journalEpoch: "newly-minted-post-upgrade-epoch",
+    }, undefined, "upd-hist-1-apply");
+
+    await withToolStageContext(sidHistAfter, "rec-upd-hist-1", async () => {
+      const obs = await observeOperation("upd-hist-1-apply");
+      assert.equal(obs.details.status, "succeeded");
+      const res = await executeRecovery("node_update", { recovery: { operationRef: "upd-hist-1-apply", action: "adopt" } });
+      assert.equal(res.isError, false);
+    });
+    assert.equal(sessionIsRecovering(sidHistAfter), false);
+
+    // Case 3: Historical log interrupted immediately after /command/reconcile (before upload or /update) adopts with isError:true and exits recovering
+    const sidHistOnly = "upd-hist-reconcile-only";
+    h.store.setOwner(sidHistOnly, "leader");
+    const unreg3 = registerSessionExecution(sidHistOnly, { assertReady() {}, recovering: true });
+    setOriginalRecoveryCalls(sidHistOnly, ["tc-upd-hist-2"]);
+    sub.after(() => { clearOriginalRecoveryCalls(sidHistOnly); unreg3(); });
+
+    await h.coordinator.commit(sidHistOnly, "main", "tool_call", { toolCallId: "upd-hist-2", toolName: "node_update" }, undefined, "tc-upd-hist-2");
+    await h.coordinator.commit(sidHistOnly, "main", "node_request", {
+      toolCallId: "upd-hist-2",
+      callInstanceId: "tc-upd-hist-2",
+      node: "test",
+      targetUrl: h.node.url,
+      pathname: "/command/reconcile",
+      method: "POST",
+      serializedBody: JSON.stringify({ commandId: "stale-cmd-2", reconcileStatus: "canceled" }),
+      journalEpoch: "newly-minted-post-upgrade-epoch",
+    }, undefined, "upd-hist-2-reconcile");
+
+    await withToolStageContext(sidHistOnly, "rec-upd-hist-2", async () => {
+      const obs = await observeOperation("upd-hist-2-reconcile");
+      assert.equal(obs.details.status, "canceled");
+      const res = await executeRecovery("node_update", { recovery: { operationRef: "upd-hist-2-reconcile", action: "adopt" } });
+      assert.equal(res.isError, true);
+      assert.match(res.content[0].text, /never dispatched/);
+    });
+    assert.equal(sessionIsRecovering(sidHistOnly), false);
+  });
 });

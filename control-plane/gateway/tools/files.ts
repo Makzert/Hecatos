@@ -14,7 +14,104 @@ import { fitUnreferencedToolText, MODEL_RESULT_BYTES, modelResultBytes, resultMe
 const DEFAULT_RESULT_REF_PAGE_BYTES = 24_576;
 const DEFAULT_PAGED_TEXT_READ_BYTES = 24_576;
 
+const readModelFields = [
+  "path", "section", "offset", "nextOffset", "eof", "bytes", "totalBytes", "fileBytes", "textBytes", "encoding",
+  "sourceEncoding", "bom", "startLine", "endLine", "totalLines", "nextLine", "hasMore", "lineNumbered",
+  "tailWindowOffset", "sha256", "truncated", "truncationReason", "completeness", "resultState", "captureComplete", "matches", "filesScanned",
+] as const;
+
+function readMetadata(response: Record<string, unknown>): Record<string, unknown> {
+  const metadata: Record<string, unknown> = {};
+  for (const key of readModelFields) {
+    const value = response[key];
+    if (typeof value === "string" || typeof value === "boolean" || (typeof value === "number" && Number.isFinite(value))) {
+      metadata[key] = value;
+    }
+  }
+  if (Array.isArray(response.partialReasons)) {
+    metadata.partialReasons = response.partialReasons.filter((reason) => typeof reason === "string" && reason.length <= 128).slice(0, 20);
+  }
+  return metadata;
+}
+
+function readPageResult(text: string, metadata: Record<string, unknown>, details: Record<string, unknown>) {
+  const result = toolResult(text, { ...details, ...metadata, previewIncludesRef: true });
+  const footer = { type: "text" as const, text: `[node_read metadata] ${JSON.stringify(metadata)}` };
+  const content = [...result.content, footer];
+  if (!result.isError && result.content[0]?.text === text && modelResultBytes(content) <= MODEL_RESULT_BYTES) {
+    return { ...result, content };
+  }
+  const hasPagination = ["nextOffset", "nextLine", "hasMore", "startLine"].some((key) => key in metadata);
+  if (!hasPagination && metadata.encoding !== "base64") {
+    const newline = text.indexOf("\n");
+    const header = newline < 0 ? text : text.slice(0, newline);
+    const body = newline < 0 ? "" : text.slice(newline + 1);
+    const trimmed = fitUnreferencedToolText(header, body, "... [unreferenced read output trimmed to fit the 32 KiB model budget]");
+    const partialMetadata: Record<string, unknown> = { ...metadata, truncated: true, truncationReason: "model_result_budget" };
+    if (partialMetadata.completeness !== undefined) partialMetadata.completeness = "partial";
+    const bounded = toolResult(trimmed, { ...details, ...partialMetadata });
+    const metadataBlock = { type: "text" as const, text: `[node_read metadata] ${JSON.stringify(partialMetadata)}` };
+    const boundedContent = [...bounded.content, metadataBlock];
+    if (!bounded.isError && modelResultBytes(boundedContent) <= MODEL_RESULT_BYTES) {
+      return { ...bounded, content: boundedContent };
+    }
+  }
+  return undefined;
+}
+
+// Reissue the same requested page with a smaller output budget. Only the
+// server's cursor for the returned body may be exposed.
+async function fitReadPage(
+  getPage: (budget: number, initial: boolean) => Promise<ReturnType<typeof readPageResult>>,
+  initialBudget = DEFAULT_PAGED_TEXT_READ_BYTES,
+) {
+  for (let budget = initialBudget; ; budget = Math.max(1, Math.floor(budget / 2))) {
+    const page = await getPage(budget, budget === initialBudget);
+    if (page) return page;
+    if (budget <= 1) return toolResult("Read response exceeds the 32 KiB page budget; request a narrower range or path.", {}, true);
+  }
+}
+
+const grepParameters = {
+  grep: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: "Search for a literal string or regular expression" })),
+  isRegex: Type.Optional(Type.Boolean({ description: "Treat grep as a regular expression (default false)" })),
+  caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive grep matching (default true)" })),
+  contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Context lines around each grep match (0..10)" })),
+};
+
+function grepArgumentError(args: Record<string, any>): string | undefined {
+  if (args.grep === undefined) {
+    if (args.isRegex !== undefined || args.caseSensitive !== undefined || args.contextLines !== undefined) {
+      return "isRegex, caseSensitive, and contextLines require grep";
+    }
+    return undefined;
+  }
+  if (typeof args.grep !== "string" || args.grep.length === 0 || Buffer.byteLength(args.grep, "utf8") > 4096) {
+    return "grep must be a non-empty string up to 4096 bytes";
+  }
+  if (args.offset !== undefined || args.limit !== undefined || args.startLine !== undefined ||
+      args.endLine !== undefined || args.tailLines !== undefined || args.hash !== undefined || args.text !== undefined) {
+    return "grep cannot be combined with offset, limit, startLine, endLine, tailLines, hash, or text";
+  }
+  if (args.contextLines !== undefined && (!Number.isInteger(args.contextLines) || args.contextLines < 0 || args.contextLines > 10)) {
+    return "contextLines must be an integer between 0 and 10";
+  }
+  return undefined;
+}
+
+function grepOptions(args: Record<string, any>) {
+  return { grep: args.grep, isRegex: args.isRegex, caseSensitive: args.caseSensitive, contextLines: args.contextLines };
+}
+
+function searchMetadata(value: any, supportsCompleteness: boolean) {
+  const completeness = value.truncated === true || (supportsCompleteness && value.complete === false) ? "partial"
+    : supportsCompleteness && value.complete === true ? "complete" : "unknown";
+  return readMetadata({ ...value, completeness });
+}
+
 export function validateNodeReadArguments(args: Record<string, any>): string | undefined {
+  const grepError = grepArgumentError(args);
+  if (grepError) return grepError;
   if (args.resultRef !== undefined) {
     if (
       args.node !== undefined ||
@@ -24,11 +121,7 @@ export function validateNodeReadArguments(args: Record<string, any>): string | u
       args.sourceEncoding !== undefined ||
       args.startLine !== undefined ||
       args.endLine !== undefined ||
-      args.tailLines !== undefined ||
-      args.grep !== undefined ||
-      args.isRegex !== undefined ||
-      args.caseSensitive !== undefined ||
-      args.contextLines !== undefined
+      args.tailLines !== undefined
     ) {
       return "resultRef and file path parameters are mutually exclusive";
     }
@@ -46,28 +139,6 @@ export function validateNodeReadArguments(args: Record<string, any>): string | u
   }
   if (args.text === false && args.sourceEncoding !== undefined) {
     return "sourceEncoding cannot be combined with text:false";
-  }
-  if ((args.isRegex !== undefined || args.caseSensitive !== undefined || args.contextLines !== undefined) && args.grep === undefined) {
-    return "isRegex, caseSensitive, and contextLines require grep";
-  }
-  if (args.grep !== undefined) {
-    if (typeof args.grep !== "string" || args.grep.length === 0 || Buffer.byteLength(args.grep, "utf8") > 4096) {
-      return "grep must be a non-empty string up to 4096 bytes";
-    }
-    if (
-      args.offset !== undefined ||
-      args.limit !== undefined ||
-      args.startLine !== undefined ||
-      args.endLine !== undefined ||
-      args.tailLines !== undefined ||
-      args.hash !== undefined ||
-      args.text !== undefined
-    ) {
-      return "grep cannot be combined with offset, limit, startLine, endLine, tailLines, hash, or text";
-    }
-    if (args.contextLines !== undefined && (!Number.isInteger(args.contextLines) || args.contextLines < 0 || args.contextLines > 10)) {
-      return "contextLines must be an integer between 0 and 10";
-    }
   }
   if (args.tailLines !== undefined) {
     if (!Number.isInteger(args.tailLines) || args.tailLines < 1 || args.tailLines > 2000) {
@@ -113,18 +184,15 @@ export function createFileTools(commands: CommandLanes) {
     node_read: {
       name: "node_read",
       label: "Node Read",
-      description: "Read or search files on a remote node (supports line ranges, tailLines, file/directory grep, UTF-8 byte ranges, resultRef paging, and image attachments).",
+      description: "Read or search remote files and persisted command results. For byte or line pagination, continue with nextOffset or nextLine from the separate metadata block.",
       promptSnippet: "Read lines, tail logs, grep files/directories, or load images on a remote node",
       parameters: Type.Union([Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute file path (or directory path when using grep)" }),
         startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line for streaming line reads" })),
         endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based inclusive end line (max 2000 lines / 24 KiB per page)" })),
         tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Read last N lines of a file or log (1..2000)" })),
-        grep: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: "Search text or regex in a single file or directory tree" })),
-        isRegex: Type.Optional(Type.Boolean({ description: "Treat grep as a regular expression (default false)" })),
-        caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive grep matching (default true)" })),
-        contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Context lines around each grep match (0..10)" })),
+        ...grepParameters,
         offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset (UTF-8 rune-aligned when text=true)" })),
         limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max bytes to read (default 24576 for text/resultRef, 65536 for raw bytes)" })),
         hash: Type.Optional(Type.Boolean({ description: "Also return complete file SHA-256" })),
@@ -133,6 +201,7 @@ export function createFileTools(commands: CommandLanes) {
       }, { additionalProperties: false }), Type.Object({
         resultRef: Type.Object({ node: Type.String(), id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
         section: Type.Optional(Type.Union([Type.Literal("payload"), Type.Literal("stdout"), Type.Literal("stderr")])),
+        ...grepParameters,
         offset: Type.Optional(Type.Integer({ minimum: 0 })),
         limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MODEL_RESULT_BYTES })),
       }, { additionalProperties: false })]),
@@ -143,16 +212,28 @@ export function createFileTools(commands: CommandLanes) {
           const cfg = getNode(params.resultRef.node);
           if (!cfg) return toolResult(`Unknown node "${params.resultRef.node}"`, {}, true);
           try {
-            await requireNodeCapability(cfg, "persistent-results-v1");
-            let limit = params.limit ?? DEFAULT_RESULT_REF_PAGE_BYTES;
-            for (;;) {
-              const r = await callNode(cfg, "/result/read", { resultId: params.resultRef.id, section: params.section ?? "payload", offset: params.offset ?? 0, limit });
-              const details = { resultRef: params.resultRef, section: r.section, offset: r.offset, nextOffset: r.nextOffset, eof: r.eof, bytes: r.totalBytes, encoding: r.encoding, resultState: r.state, captureComplete: r.captureComplete };
-              const text = typeof r.data === "string" ? r.data : JSON.stringify(r);
-              if (modelResultBytes({ content: [{ type: "text", text }], details, isError: false }) <= MODEL_RESULT_BYTES) return toolResult(text, details);
-              if (limit <= 1) return toolResult("Result reference metadata exceeds the page budget", {}, true);
-              limit = Math.max(1, Math.floor(limit / 2));
+            const health = await requireNodeCapability(cfg, "persistent-results-v1");
+            const section = params.section ?? "payload";
+            const resultRef = { node: params.resultRef.node, id: params.resultRef.id };
+            if (params.grep !== undefined) {
+              if (!health.capabilities.includes("result-grep-v1")) {
+                return toolResult(`Node "${cfg.name}" does not support resultRef grep. Page through section "${section}" using node_read with the same resultRef and nextOffset, or update the node-agent with node_update({ node: ${JSON.stringify(cfg.name)} }).`, { resultRef, section }, true);
+              }
+              return await fitReadPage(async (maxBytes) => {
+                _signal?.throwIfAborted();
+                const r = await callNode(cfg, "/result/read", { resultId: resultRef.id, section, ...grepOptions(params), maxBytes });
+                const metadata = searchMetadata({ ...r, resultState: r.state }, true);
+                const text = `[${cfg.name}] result grep in ${section} (${r.matches} matches) — ${metadata.completeness}
+${r.content || "(no matches returned)"}`;
+                return readPageResult(text, metadata, { resultRef, matches: r.matches, complete: r.complete });
+              });
             }
+            return await fitReadPage(async (limit) => {
+              _signal?.throwIfAborted();
+              const r = await callNode(cfg, "/result/read", { resultId: resultRef.id, section, offset: params.offset ?? 0, limit });
+              const metadata = readMetadata({ ...r, bytes: r.totalBytes, resultState: r.state });
+              return readPageResult(typeof r.data === "string" ? r.data : "", metadata, { resultRef });
+            }, params.limit ?? DEFAULT_RESULT_REF_PAGE_BYTES);
           } catch (error) { return toolErrorResult(error); }
         }
         const cfg = getNode(params.node);
@@ -162,7 +243,8 @@ export function createFileTools(commands: CommandLanes) {
           if (params.hash) health = await requireNodeCapability(cfg, "read-hash-v1", health);
           if (isWholeFileImageRead(params)) {
             const image = await loadRemoteImage(cfg, params.path, health);
-            const header = `[${cfg.name}] ${params.path} (${image.bytes} bytes, ${image.mimeType})`;
+            const header = `[${cfg.name}] ${params.path} (${image.bytes} bytes, ${image.mimeType})${image.sha256 ? `
+[node_read metadata] ${JSON.stringify({ sha256: image.sha256 })}` : ""}`;
             return imageToolResult(header, image, { node: cfg.name, path: params.path, bytes: image.bytes, encoding: "image", mimeType: image.mimeType, ...(image.sha256 ? { sha256: image.sha256 } : {}) });
           }
 
@@ -173,183 +255,109 @@ export function createFileTools(commands: CommandLanes) {
             (params.text === true || (params.text === undefined && params.sourceEncoding !== undefined)) &&
             (params.offset !== undefined || params.limit !== undefined);
 
-          if (wantsGrep) {
+          if (wantsGrep || wantsLineRange || wantsTail || wantsTextByteRange) {
             health = await requireNodeCapability(cfg, "read-lines-grep-v1", health);
-            if (params.sourceEncoding !== undefined) health = await requireNodeCapability(cfg, "text-encoding-v1", health);
-            const r = await callNode(cfg, "/read", {
-              path: params.path,
-              grep: params.grep,
-              ...(params.isRegex !== undefined ? { isRegex: params.isRegex } : {}),
-              ...(params.caseSensitive !== undefined ? { caseSensitive: params.caseSensitive } : {}),
-              ...(params.contextLines !== undefined ? { contextLines: params.contextLines } : {}),
-              ...(params.sourceEncoding !== undefined ? { sourceEncoding: params.sourceEncoding } : {}),
+          }
+          if (params.sourceEncoding !== undefined || params.text === true) {
+            health = await requireNodeCapability(cfg, "text-encoding-v1", health);
+          }
+          const hasReadCompleteness = Boolean(health?.capabilities?.includes("read-completeness-v1"));
+
+          if (wantsGrep) {
+            return await fitReadPage(async (maxBytes) => {
+              _signal?.throwIfAborted();
+              const r = await callNode(cfg, "/read", { path: params.path, ...grepOptions(params), sourceEncoding: params.sourceEncoding, maxBytes });
+              const metadata = searchMetadata(r, hasReadCompleteness);
+              const header = `[${cfg.name}] grep ${JSON.stringify(params.grep)} in ${r.path} (${r.matches} match${r.matches === 1 ? "" : "es"}, ${r.filesScanned} file${r.filesScanned === 1 ? "" : "s"} scanned) — ${metadata.completeness}`;
+              return readPageResult(`${header}
+${r.content || "(no matches returned)"}`, metadata, {
+                node: cfg.name, path: r.path, grep: params.grep, matches: r.matches, filesScanned: r.filesScanned,
+                ...(hasReadCompleteness ? { complete: r.complete } : {}),
+              });
             });
-            const truncInfo = r.truncated ? ` — truncated${r.truncationReason ? ` (${r.truncationReason})` : ""}` : "";
-            const header = `[${cfg.name}] grep ${JSON.stringify(params.grep)} in ${r.path} (${r.matches} match${r.matches === 1 ? "" : "es"}, ${r.filesScanned} file${r.filesScanned === 1 ? "" : "s"} scanned)${truncInfo}`;
-            const body = r.content ? String(r.content) : "(no matches)";
-            return toolResult(
-              fitUnreferencedToolText(header, body, "... [grep output trimmed to fit 32 KiB model budget; narrow pattern or path]"),
-              {
-                node: cfg.name,
-                path: r.path,
-                grep: params.grep,
-                matches: r.matches,
-                filesScanned: r.filesScanned,
-                truncated: Boolean(r.truncated),
-                ...(r.truncationReason ? { truncationReason: r.truncationReason } : {}),
-              },
-            );
           }
 
           if (wantsLineRange || wantsTail) {
-            health = await requireNodeCapability(cfg, "read-lines-grep-v1", health);
-            if (params.sourceEncoding !== undefined) health = await requireNodeCapability(cfg, "text-encoding-v1", health);
-            const r = await callNode(cfg, "/read", {
-              path: params.path,
-              ...(params.startLine !== undefined ? { startLine: params.startLine } : {}),
-              ...(params.endLine !== undefined ? { endLine: params.endLine } : {}),
-              ...(params.tailLines !== undefined ? { tailLines: params.tailLines } : {}),
-              ...(params.hash !== undefined ? { hash: params.hash } : {}),
-              ...(params.sourceEncoding !== undefined ? { sourceEncoding: params.sourceEncoding } : {}),
-            });
-            let header: string;
-            if (wantsTail && r.lineNumbered === false) {
-              header = `[${cfg.name}] ${r.path} (tail ${params.tailLines} lines from byte offset ${r.tailWindowOffset ?? 0} of ${r.bytes} bytes)`;
-            } else {
-              const rangePart =
-                typeof r.startLine === "number" && typeof r.endLine === "number"
+            return await fitReadPage(async (maxBytes) => {
+              _signal?.throwIfAborted();
+              const r = await callNode(cfg, "/read", {
+                path: params.path, startLine: params.startLine, endLine: params.endLine, tailLines: params.tailLines,
+                hash: params.hash, sourceEncoding: params.sourceEncoding, maxBytes,
+              });
+              let header: string;
+              if (wantsTail && r.lineNumbered === false) {
+                header = `[${cfg.name}] ${r.path} (tail ${params.tailLines} lines from byte offset ${r.tailWindowOffset ?? 0} of ${r.bytes} bytes)`;
+              } else {
+                const rangePart = typeof r.startLine === "number" && typeof r.endLine === "number"
                   ? (r.endLine >= r.startLine ? `lines ${r.startLine}-${r.endLine}` : "0 lines")
                   : "lines";
-              const totalPart = typeof r.totalLines === "number" ? ` of ${r.totalLines}` : "";
-              const moreHint =
-                r.hasMore && typeof r.nextLine === "number"
-                  ? ` — more available (next: startLine: ${r.nextLine})`
-                  : r.truncated
-                    ? " — truncated"
-                    : "";
-              header = `[${cfg.name}] ${r.path} (${rangePart}${totalPart}, ${r.bytes} bytes)${moreHint}`;
-            }
-            return toolResult(
-              fitUnreferencedToolText(header, String(r.content ?? ""), "... [output trimmed to fit 32 KiB model budget]"),
-              {
-                node: cfg.name,
-                path: r.path,
-                bytes: r.bytes,
-                encoding: r.encoding,
-                lineNumbered: Boolean(r.lineNumbered),
-                truncated: Boolean(r.truncated),
-                ...(typeof r.startLine === "number" ? { startLine: r.startLine } : {}),
-                ...(typeof r.endLine === "number" ? { endLine: r.endLine } : {}),
-                ...(typeof r.totalLines === "number" ? { totalLines: r.totalLines } : {}),
-                ...(typeof r.nextLine === "number" ? { nextLine: r.nextLine } : {}),
-                ...(typeof r.tailWindowOffset === "number" ? { tailWindowOffset: r.tailWindowOffset } : {}),
-                ...(r.sourceEncoding ? { sourceEncoding: r.sourceEncoding, bom: r.bom } : {}),
-                ...(r.sha256 ? { sha256: r.sha256 } : {}),
-              },
-            );
+                const totalPart = typeof r.totalLines === "number" ? ` of ${r.totalLines}` : "";
+                const moreHint = r.hasMore && typeof r.nextLine === "number" ? ` — more available (next: startLine: ${r.nextLine})`
+                  : r.truncated ? " — truncated" : "";
+                header = `[${cfg.name}] ${r.path} (${rangePart}${totalPart}, ${r.bytes} bytes)${moreHint}`;
+              }
+              return readPageResult(`${header}
+${r.content ?? ""}`, readMetadata(r), { node: cfg.name, path: r.path });
+            });
           }
 
           if (wantsTextByteRange) {
-            health = await requireNodeCapability(cfg, "read-lines-grep-v1", health);
-            health = await requireNodeCapability(cfg, "text-encoding-v1", health);
-            const r = await callNode(cfg, "/read", {
-              path: params.path,
-              text: true,
-              ...(params.offset !== undefined ? { offset: params.offset } : {}),
-              ...(params.limit !== undefined ? { limit: params.limit } : {}),
-              ...(params.hash !== undefined ? { hash: params.hash } : {}),
-              ...(params.sourceEncoding !== undefined ? { sourceEncoding: params.sourceEncoding } : {}),
+            return await fitReadPage(async (maxBytes, initial) => {
+              _signal?.throwIfAborted();
+              const r = await callNode(cfg, "/read", {
+                path: params.path, text: true, offset: params.offset,
+                limit: initial || hasReadCompleteness ? params.limit : Math.min(params.limit ?? maxBytes, maxBytes),
+                hash: params.hash, sourceEncoding: params.sourceEncoding,
+                ...(hasReadCompleteness ? { maxBytes } : {}),
+              });
+              const totalBytes = r.fileBytes ?? r.textBytes ?? r.bytes;
+              const moreHint = r.eof === false && typeof r.nextOffset === "number" ? ` — more available (next: offset: ${r.nextOffset}, text: true)` : "";
+              const header = `[${cfg.name}] ${r.path} (${r.bytes} bytes at offset ${r.offset} of ${totalBytes})${moreHint}`;
+              return readPageResult(`${header}
+${r.content ?? ""}`, readMetadata(r), { node: cfg.name, path: r.path });
             });
-            const totalBytes = r.fileBytes ?? r.textBytes ?? r.bytes;
-            const moreHint = !r.eof && typeof r.nextOffset === "number" ? ` — more available (next: offset: ${r.nextOffset}, text: true)` : "";
-            const header = `[${cfg.name}] ${r.path} (${r.bytes} bytes at offset ${r.offset} of ${totalBytes})${moreHint}`;
-            return toolResult(
-              fitUnreferencedToolText(header, String(r.content ?? ""), "... [slice trimmed to fit 32 KiB model budget]"),
-              {
-                node: cfg.name,
-                path: r.path,
-                offset: r.offset,
-                bytes: r.bytes,
-                nextOffset: r.nextOffset,
-                eof: Boolean(r.eof),
-                truncated: Boolean(r.truncated),
-                encoding: r.encoding,
-                ...(r.sourceEncoding ? { sourceEncoding: r.sourceEncoding, bom: r.bom } : {}),
-                ...(r.sha256 ? { sha256: r.sha256 } : {}),
-              },
-            );
           }
 
           let text = params.text;
-          if (text === true || params.sourceEncoding !== undefined) health = await requireNodeCapability(cfg, "text-encoding-v1", health);
           if (text === undefined && params.offset === undefined && params.limit === undefined) {
             health = await getNodeHealth(cfg, health);
             text = Array.isArray(health.capabilities) && health.capabilities.includes("text-encoding-v1");
-          } else if (text === true && !health) {
-            health = await getNodeHealth(cfg);
           }
+          const supportsStreamingHead = text === true && params.offset === undefined && params.limit === undefined &&
+            Boolean(health?.capabilities?.includes("read-lines-grep-v1"));
 
-          const supportsStreamingHead =
-            text === true &&
-            params.offset === undefined &&
-            params.limit === undefined &&
-            Array.isArray(health?.capabilities) &&
-            health.capabilities.includes("read-lines-grep-v1");
+          return await fitReadPage(async (budget, initial) => {
+            _signal?.throwIfAborted();
+            const r = supportsStreamingHead
+              ? await callNode(cfg, "/read", {
+                  path: params.path, maxBytes: budget, hash: params.hash, sourceEncoding: params.sourceEncoding,
+                })
+              : await callNode(cfg, "/read", {
+                  path: params.path, offset: params.offset,
+                  limit: initial ? params.limit : Math.min(params.limit ?? budget, budget),
+                  hash: params.hash, text, sourceEncoding: params.sourceEncoding,
+                });
 
-          const r = supportsStreamingHead
-            ? await callNode(cfg, "/read", {
-                path: params.path,
-                maxBytes: DEFAULT_PAGED_TEXT_READ_BYTES,
-                ...(params.hash !== undefined ? { hash: params.hash } : {}),
-                ...(params.sourceEncoding !== undefined ? { sourceEncoding: params.sourceEncoding } : {}),
-              })
-            : await callNode(cfg, "/read", {
-                path: params.path,
-                offset: params.offset,
-                limit: params.limit,
-                hash: params.hash,
-                ...(text === undefined ? {} : { text }),
-                ...(params.sourceEncoding === undefined ? {} : { sourceEncoding: params.sourceEncoding }),
-              });
-
-          if (r.content === undefined && r.resultRef) {
-            const refObj = { node: cfg.name, id: r.resultRef.id };
-            return toolResult(
-              `File text is stored in the result; continue with node_read({ resultRef: ${JSON.stringify(refObj)}, section: "payload", offset: 0 }).`,
-              { ...resultMetadata(r, cfg.name), node: cfg.name, path: params.path },
-            );
-          }
-          const body = r.encoding === "base64"
-            ? `(binary — base64, ${r.bytes} bytes)\n${r.content}`
-            : String(r.content ?? "");
-          const lineHint =
-            supportsStreamingHead && r.truncated && typeof r.startLine === "number" && typeof r.endLine === "number"
+            if (r.content === undefined && r.resultRef?.id) {
+              const refObj = { node: cfg.name, id: r.resultRef.id };
+              return readPageResult(
+                `File content is stored in the result; continue with node_read({ resultRef: ${JSON.stringify(refObj)}, section: "payload", offset: 0 }).`,
+                readMetadata(r), { ...resultMetadata(r, cfg.name), node: cfg.name, path: params.path },
+              );
+            }
+            const body = r.encoding === "base64" ? `(binary — base64, ${r.bytes} bytes)
+${r.content}` : String(r.content ?? "");
+            const lineHint = supportsStreamingHead && r.truncated && typeof r.startLine === "number" && typeof r.endLine === "number"
               ? `, lines ${r.startLine}-${r.endLine}${typeof r.totalLines === "number" ? ` of ${r.totalLines}` : ""}`
               : "";
-          const truncSuffix = r.truncated
-            ? (supportsStreamingHead && typeof r.nextLine === "number"
-                ? ` — truncated (continue with startLine: ${r.nextLine} or search with grep)`
-                : " — truncated")
-            : "";
-          const offsetLabel = typeof r.offset === "number" ? `, offset ${r.offset}` : "";
-          const header = `[${cfg.name}] ${r.path} (${r.bytes} bytes${offsetLabel}${lineHint})${truncSuffix}`;
-          const finalText = r.resultRef?.id
-            ? `${header}\n${body}`
-            : fitUnreferencedToolText(header, body, "... [output trimmed to fit 32 KiB model budget]");
-          return toolResult(finalText, {
-            ...resultMetadata(r, cfg.name),
-            node: cfg.name,
-            path: r.path,
-            bytes: r.bytes,
-            encoding: r.encoding,
-            ...(typeof r.startLine === "number" ? { startLine: r.startLine } : {}),
-            ...(typeof r.endLine === "number" ? { endLine: r.endLine } : {}),
-            ...(typeof r.totalLines === "number" ? { totalLines: r.totalLines } : {}),
-            ...(typeof r.nextLine === "number" ? { nextLine: r.nextLine } : {}),
-            ...(r.resultRef?.id ? { previewIncludesRef: true } : {}),
-            ...(r.sourceEncoding ? { sourceEncoding: r.sourceEncoding, bom: r.bom } : {}),
-            ...(r.sha256 ? { sha256: r.sha256 } : {}),
-          });
+            const truncSuffix = r.truncated
+              ? (supportsStreamingHead && typeof r.nextLine === "number" ? ` — truncated (continue with startLine: ${r.nextLine} or search with grep)` : " — truncated")
+              : "";
+            const offsetLabel = typeof r.offset === "number" ? `, offset ${r.offset}` : "";
+            const header = `[${cfg.name}] ${r.path} (${r.bytes} bytes${offsetLabel}${lineHint})${truncSuffix}`;
+            return readPageResult(`${header}
+${body}`, readMetadata(r), { ...resultMetadata(r, cfg.name), node: cfg.name, path: r.path });
+          }, supportsStreamingHead || text === true ? DEFAULT_PAGED_TEXT_READ_BYTES : Math.min(params.limit ?? 65_536, 65_536));
         } catch (e) {
           return toolErrorResult(e);
         }
@@ -361,7 +369,7 @@ export function createFileTools(commands: CommandLanes) {
       description: "Write a file on a remote node machine (creates parent directories, atomic replace; optional expectedSha256 conflict check).",
       promptSnippet: "Write a file on a remote node machine",
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute path on the node" }),
         content: Type.String({ description: "File content" }),
         encoding: Type.Optional(Type.String({ description: '"utf8" (default) or "base64"' })),
@@ -413,7 +421,7 @@ export function createFileTools(commands: CommandLanes) {
       promptSnippet: "Apply exact text replacements to a file on a remote node machine",
       promptGuidelines: ["Use node_edit for surgical text replacement in remote files instead of rewriting the whole file with node_write."],
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.String({ description: "Absolute path on the node" }),
         edits: Type.Array(
           Type.Object({
@@ -472,7 +480,7 @@ export function createFileTools(commands: CommandLanes) {
       ],
       parameters: Type.Object({
         action: StringEnum(["stat", "rm", "mv", "cp"] as const),
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.Optional(Type.String({ description: "Path (required for stat/rm)" })),
         src: Type.Optional(Type.String({ description: "Source path (required for mv/cp)" })),
         dst: Type.Optional(Type.String({ description: "Destination path (required for mv/cp)" })),
@@ -582,10 +590,10 @@ export function createFileTools(commands: CommandLanes) {
     node_list: {
       name: "node_list",
       label: "Node List",
-      description: "List a directory on a remote node machine.",
+      description: "List files and subdirectories in a directory on a remote node (to list configured nodes, call node_status).",
       promptSnippet: "List a directory on a remote node machine",
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.Optional(Type.String({ description: "Absolute path on the node (default: home dir)" })),
       }),
       async execute(_toolCallId, params: any) {

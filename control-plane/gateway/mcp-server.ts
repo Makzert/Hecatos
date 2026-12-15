@@ -397,7 +397,7 @@ export function createMcpGatewayHandler(
         const mcpWaitMs = isNodeExec
           ? (typeof rawWait === "number" && Number.isFinite(rawWait)
             ? Math.min(Math.max(0, Math.floor(rawWait)), MCP_NODE_EXEC_WAIT_MAX_MS)
-            : MCP_NODE_EXEC_WAIT_DEFAULT_MS)
+            : (rawArgs.detached === true ? 0 : MCP_NODE_EXEC_WAIT_DEFAULT_MS))
           : 0;
         const runWrappedWithLockBudget = async (
           lockWaitMs: number,
@@ -487,6 +487,7 @@ export function createMcpGatewayHandler(
               const commandDisplay = typeof details.command === "string" ? details.command : "";
               const queuedMs = typeof details.queuedMs === "number" && details.queuedMs > 0 ? details.queuedMs : undefined;
               const nodeSessionId = typeof details.nodeSessionId === "string" ? details.nodeSessionId : undefined;
+              const unlimitedTimeout = details.unlimitedTimeout === true;
               const startSnapshot = {
                 bgId: details.bgId,
                 osPid: details.osPid,
@@ -517,13 +518,14 @@ export function createMcpGatewayHandler(
                           true,
                           queuedMs,
                           nodeSessionId,
+                          unlimitedTimeout,
                         );
                       }, !UNBUDGETED_RESULT_TOOL_NAMES.has(tool.name)),
                     ),
                 );
               }
               return cfg
-                ? formatNodeExecBackgroundedResult(cfg, meta, startSnapshot, commandDisplay, mcpWaitMs, true, queuedMs, nodeSessionId)
+                ? formatNodeExecBackgroundedResult(cfg, meta, startSnapshot, commandDisplay, mcpWaitMs, true, queuedMs, nodeSessionId, unlimitedTimeout)
                 : launchResult;
             }
             return launchResult;

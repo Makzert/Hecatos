@@ -465,7 +465,7 @@ test("node_read streaming head, lines, tailLines, grep, UTF-8 byte range, 24 KiB
     { node: cfg.name, path: "/a", tailLines: 10, startLine: 1 },
     { node: cfg.name, path: "/a", startLine: 10, endLine: 5 },
     { node: cfg.name, path: "/a", offset: 1.5 },
-    { resultRef: { node: cfg.name, id: "obs:1" }, grep: "foo" },
+    { resultRef: { node: cfg.name, id: "obs:1" }, grep: "foo", text: true },
   ]) {
     const err = validateToolArguments(nodeRead, invalidArgs);
     assert.ok(typeof err === "string" && err.length > 0, `expected validation failure for ${JSON.stringify(invalidArgs)}`);

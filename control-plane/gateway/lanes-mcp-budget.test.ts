@@ -1613,3 +1613,73 @@ test("mutating tools: queueWaitMs/queuedMs passthrough on write/edit/upload/tran
   assert.match(drainLines.join("\n"), /mutationLane: draining \(node-agent updating\) · queued: 0 · runningBg: 0/);
 });
 
+test("MCP node_wait: performs a final /bg/status poll inside the reserve window when left <= backoff delay", async (t) => {
+  let polls = 0;
+  const startedAt = Date.now();
+  const cfg = await startMockNode(t, (req, res, body) => {
+    if (req.url === "/bg/status") {
+      polls++;
+      // Poll #1 at t~0 returns running; job completes at t=450ms.
+      // With timeoutMs=900ms, poll #1 sees left<1000ms (= backoff delay after poll #1),
+      // so without FINAL_POLL_RESERVE_MS it would sleep(left) and break without observing done!
+      const elapsed = Date.now() - startedAt;
+      if (polls === 1 || elapsed < 450) {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ bgId: body?.bgId ?? "b-final", status: "running", runningMs: elapsed, stdout: "", stderr: "" }));
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ bgId: body?.bgId ?? "b-final", status: "done", exitCode: 0, runningMs: elapsed, stdout: "finished-before-deadline\n", stderr: "" }));
+      return;
+    }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  setNodesConfigProvider(() => ({ nodes: [cfg] }));
+  t.after(() => setNodesConfigProvider(undefined));
+
+  const services = createGatewayServices();
+  const mcp = createMcpGatewayHandler(services, {
+    enabled: true,
+    allowLocalResources: false,
+    isEnabled: () => true,
+    setEnabled: () => {},
+    bindRuntimeHooks: () => {},
+    getStatus: () => ({ enabled: true, allowLocalResources: false }),
+  } as any);
+  const server = http.createServer((req, res) => { void mcp.handleRequest(req, res, {}); });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(async () => {
+    mcp.closeAllSessions();
+    server.close();
+    server.closeAllConnections?.();
+    await once(server, "close").catch(() => {});
+  });
+  const addr = server.address();
+  assert(addr && typeof addr !== "string");
+  const baseUrl = `http://127.0.0.1:${addr.port}/mcp`;
+
+  const rpc = async (payload: any, sessionId?: string) => {
+    const resp = await fetch(baseUrl, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        accept: "application/json, text/event-stream",
+        ...(sessionId ? { "mcp-session-id": sessionId } : {}),
+      },
+      body: JSON.stringify(payload),
+    });
+    return { status: resp.status, sid: resp.headers.get("mcp-session-id"), json: await resp.json() as any };
+  };
+  const init = await rpc({ jsonrpc: "2.0", id: 1, method: "initialize", params: { protocolVersion: "2025-03-26", capabilities: {}, clientInfo: { name: "t", version: "1" } } });
+  const sid = init.sid!;
+
+  const res = await rpc({ jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "node_wait", arguments: { node: "rel-node", bgId: "b-final", timeoutMs: 900 } } }, sid);
+  assert.ok(polls >= 2, `expected final /bg/status poll before deadline, got ${polls}`);
+  assert.equal(res.json.result.isError, false);
+  const text = String(res.json.result.content[0].text);
+  assert.match(text, /finished-before-deadline/);
+  assert.doesNotMatch(text, /is still RUNNING/);
+});
+

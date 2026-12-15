@@ -344,6 +344,12 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
           if (input.sessionId !== undefined) {
             return { block: true, reason: "node_exec with sessionId is forbidden in subagents." };
           }
+          if (input.detached === true) {
+            return { block: true, reason: "node_exec detached:true (persistent background process) is forbidden in subagents." };
+          }
+          if (input.detached !== undefined && typeof input.detached !== "boolean") {
+            return { block: true, reason: "node_exec detached must be a boolean." };
+          }
           if (input.keepStdin === true) {
             return { block: true, reason: "node_exec keepStdin:true (background stdin pipe) is forbidden in subagents." };
           }

@@ -2,7 +2,6 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import type { HecatosToolDefinition } from "../../runtime/tool-contract.ts";
 import type { createExecution } from "../execution.ts";
-import { nodeNames } from "../nodes-config.ts";
 import { MODEL_RESULT_BYTES } from "../result-envelope.ts";
 
 export function createExecutionTools(execution: ReturnType<typeof createExecution>) {
@@ -17,11 +16,11 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
         "Commands and file operations on the same node run concurrently by default (shared RW mutation lane with per-file write locks). Set exclusive: true when a command needs a node-wide exclusive lock.",
         "On Windows nodes or multi-line diagnostic scripts, prefer argv mode ({ program, args, stdin }) to bypass shell quoting without writing temporary script files.",
         "node_exec starts the command once and waits synchronously up to waitTimeout (default 30s; MCP default 25s, max 55s). If the budget expires, it returns 【NODE_EXEC_ACCEPTED_BACKGROUND】 with backgrounded:true (success, do NOT retry).",
-        "waitTimeout is the sync wait budget (0 = background immediately). timeout is the command lifetime in ms (default 120000, max 600000).",
+        "waitTimeout is the sync wait budget (0 = background immediately). timeout is the command lifetime in ms (default 120000, max 600000; 0 = unlimited / no auto-kill). Set detached: true for long-lived jobs/servers (implies timeout=0, defaults waitTimeout=0).",
         "Terminal outputs up to 24 KiB are returned inline; larger outputs return a head+tail preview with resultRef for node_read paging.",
       ],
       parameters: Type.Object({
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         command: Type.Optional(Type.String({ description: "Shell command to run (mutually exclusive with program)" })),
         program: Type.Optional(Type.String({ description: "Executable for direct argv mode without shell quoting (mutually exclusive with command)" })),
         args: Type.Optional(Type.Array(Type.String(), { description: "Arguments for program in argv mode" })),
@@ -32,7 +31,8 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
         sessionId: Type.Optional(Type.String({ minLength: 1, description: "Session id from node_session to inherit persistent cwd/env" })),
         sourceEncoding: Type.Optional(Type.String({ description: "Process output/input source encoding; default auto/BOM then UTF-8" })),
         shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell for command mode" })),
-        timeout: Type.Optional(Type.Number({ description: "Command lifetime in ms (default 120000, max 600000)" })),
+        timeout: Type.Optional(Type.Number({ description: "Command lifetime in ms (default 120000, max 600000; 0 = unlimited / no auto-kill timeout)" })),
+        detached: Type.Optional(Type.Boolean({ description: "Launch a long-lived background process with no auto-kill timeout (implies timeout=0 and defaults waitTimeout=0; cannot combine with sessionId or exclusive)" })),
         waitTimeout: Type.Optional(Type.Number({ description: "Sync wait budget in ms before auto-backgrounding (default 30000, max 120000; 0 = background immediately)" })),
         waitTimeoutMs: Type.Optional(Type.Number({ description: "Legacy alias of waitTimeout" })),
         exclusive: Type.Optional(Type.Boolean({ description: "Acquire node-wide exclusive mutation lock (default false = shared concurrent)" })),
@@ -53,7 +53,7 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
       ],
       parameters: Type.Object({
         action: StringEnum(["start", "write", "read", "status", "kill", "cancel", "list"] as const),
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         bgId: Type.Optional(Type.String({ description: "Background job id (required for status/read/write/kill/cancel)" })),
         command: Type.Optional(Type.String({ description: "Shell command for start; mutually exclusive with program" })),
         program: Type.Optional(Type.String({ description: "Executable for argv mode; mutually exclusive with command" })),
@@ -83,7 +83,7 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
       ],
       parameters: Type.Object({
         action: StringEnum(["start", "state", "close", "list"] as const),
-        node: Type.String({ description: `Node name from nodes.json. Available: ${nodeNames()}` }),
+        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         sessionId: Type.Optional(Type.String({ description: "Session id (required for state/close)" })),
         cwd: Type.Optional(Type.String({ description: "Initial working directory for start" })),
         env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Persistent environment variables for start" })),

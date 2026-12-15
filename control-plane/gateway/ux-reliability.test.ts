@@ -210,6 +210,37 @@ test("node_status supports single-node filter, concurrent probing, capabilities 
   assert.ok(text.indexOf("slow-node") < text.indexOf("fast-node"), "output must preserve nodes.json ordering");
   assert.match(text, /missing capabilities: bg-io-v1, text-encoding-v1, persistent-results-v1/);
 
+  // 2b. Offline/unreachable nodes are valid status observations (isError stays false for both partial and 0/N online)
+  await writeFile(
+    process.env.PI_NODES_CONFIG!,
+    JSON.stringify({
+      nodes: [
+        { name: "offline-node", url: "http://127.0.0.1:1", token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+        { name: "fast-node", url: `http://127.0.0.1:${fastPort}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+      ],
+    }),
+  );
+  const partialOffline = await ops.node_status.execute("c2b", {});
+  assert.equal(partialOffline.isError, false, "partial offline probe must still succeed as a status report");
+  assert.match(partialOffline.content[0].text, /^1\/2 nodes online/);
+  assert.equal((partialOffline.details as any).nodes["offline-node"].ok, false);
+  assert.equal((partialOffline.details as any).nodes["fast-node"].ok, true);
+
+  const allOffline = await ops.node_status.execute("c2c", { node: "offline-node" });
+  assert.equal(allOffline.isError, false, "0/N online probe is still a successful status observation");
+  assert.match(allOffline.content[0].text, /^0\/1 nodes online/);
+  assert.equal((allOffline.details as any).nodes["offline-node"].ok, false);
+
+  await writeFile(
+    process.env.PI_NODES_CONFIG!,
+    JSON.stringify({
+      nodes: [
+        { name: "slow-node", url: `http://127.0.0.1:${slowPort}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+        { name: "fast-node", url: `http://127.0.0.1:${fastPort}`, token: "t", allowInsecureHttp: true, transport: "legacy-http" },
+      ],
+    }),
+  );
+
   // 3. Subagent gate enforces allowedNodes on node_status({ node })
   const gateHandler = createSubagentGateHandler({
     sessionId: "subagent-0123456789abcdef0123456789abcdef",
@@ -355,7 +386,7 @@ test("remoteJoin, nodeAgentUpdatePath, and 10MiB downloadTransferToLocal backpre
   assert.equal(remoteJoin("C:\\Users\\Admin", "sub/file.txt"), "C:\\Users\\Admin\\sub\\file.txt");
   assert.equal(remoteJoin("/srv/data/", "a/b.txt"), "/srv/data/a/b.txt");
   const winUpdate = nodeAgentUpdatePath({ os: "windows" });
-  assert.ok(winUpdate.startsWith("C:\\Windows\\Temp\\pi-node-agent-"));
+  assert.ok(winUpdate.startsWith("C:\\Windows\\Temp\\hecatos-node-agent-"));
   assert.ok(!winUpdate.includes("\\\\"), `unexpected doubled backslash in ${winUpdate}`);
 
   // 10 MiB payload = 5 chunks (5 * 2MiB > 8MiB maxWindowBytes) to exercise REAL waitForWindow + wakeWaiters()!
