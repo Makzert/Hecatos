@@ -1,0 +1,222 @@
+import {
+  WebInputNotAdmittedError,
+  type BrainInput,
+  type BrainInputImage,
+  type BrainInputLane,
+  type WebBrainClient,
+} from "./brain-api.ts";
+
+export const INPUT_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
+const MAX_INPUT_IMAGE_BYTES = 256 * 1024;
+
+interface DraftImage extends BrainInputImage {
+  name: string;
+}
+
+interface InputDraft {
+  text: string;
+  lane: BrainInputLane;
+  images: readonly DraftImage[];
+}
+
+export interface PendingInput {
+  operationId: string;
+  draft: InputDraft;
+  status: "sending" | "rejected" | "unknown" | "checking";
+  error?: string;
+}
+
+interface SessionInputState {
+  draft: InputDraft;
+  pending: readonly PendingInput[];
+  readingImages: boolean;
+  clearing: boolean;
+  feedback?: string;
+}
+
+const EMPTY_DRAFT: InputDraft = { text: "", lane: "steer", images: [] };
+const INITIAL_STATE: SessionInputState = {
+  draft: EMPTY_DRAFT,
+  pending: [],
+  readingImages: false,
+  clearing: false,
+};
+
+function wireInput(draft: InputDraft): BrainInput {
+  return {
+    text: draft.text.trim(),
+    lane: draft.lane,
+    images: draft.images.map(({ type, mimeType, data }) => ({ type, mimeType, data })),
+  };
+}
+
+function sameInput(left: InputDraft, right: InputDraft): boolean {
+  return left.text.trim() === right.text.trim() && left.lane === right.lane && left.images.length === right.images.length
+    && left.images.every(({ mimeType, data }, index) => right.images[index]?.mimeType === mimeType && right.images[index]?.data === data);
+}
+
+function makeOperationId(): string {
+  return globalThis.crypto.randomUUID?.()
+    ?? `op-${Array.from(globalThis.crypto.getRandomValues(new Uint32Array(4)), (part) => part.toString(16).padStart(8, "0")).join("")}`;
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+function readImage(file: File): Promise<DraftImage> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result !== "string" || !reader.result.includes(",")) {
+        reject(new Error("无法读取附件"));
+        return;
+      }
+      resolve({ type: "image", name: file.name, mimeType: file.type, data: reader.result.split(",", 2)[1] });
+    };
+    reader.onerror = () => reject(reader.error ?? new Error("无法读取附件"));
+    reader.readAsDataURL(file);
+  });
+}
+
+/** One in-memory input state per session for the lifetime of a connection. */
+export class SessionInputs {
+  private readonly sessions = new Map<string, SessionInputState>();
+  private readonly listeners = new Set<() => void>();
+
+  constructor(private readonly client: Pick<WebBrainClient, "sendInput" | "hasInputReceipt" | "clearQueue">) {}
+
+  get(sessionId: string): SessionInputState {
+    return this.sessions.get(sessionId) ?? INITIAL_STATE;
+  }
+
+  subscribe = (listener: () => void) => {
+    this.listeners.add(listener);
+    return () => { this.listeners.delete(listener); };
+  };
+
+  private update(sessionId: string, transform: (state: SessionInputState) => SessionInputState) {
+    const previous = this.get(sessionId);
+    const state = transform(previous);
+    if (state === previous) return;
+    this.sessions.set(sessionId, state);
+    for (const listener of this.listeners) listener();
+  }
+
+  setDraft(sessionId: string, patch: Partial<InputDraft>) {
+    this.update(sessionId, (state) => ({ ...state, draft: { ...state.draft, ...patch } }));
+  }
+
+  async attach(sessionId: string, files: readonly File[]) {
+    const state = this.get(sessionId);
+    if (!files.length || state.readingImages) return;
+    const limit = MAX_INPUT_IMAGE_BYTES * 4 / 3;
+    const total = files.reduce((sum, file) => sum + Math.ceil(file.size / 3) * 4, 0)
+      + state.draft.images.reduce((sum, image) => sum + image.data.length, 0);
+    if (files.some((file) => !INPUT_IMAGE_TYPES.some((type) => type === file.type) || !file.size) || total > limit) {
+      this.update(sessionId, (previous) => ({ ...previous, feedback: "附件需为 PNG、JPEG、GIF 或 WebP，总大小不超过 256 KiB。" }));
+      return;
+    }
+    this.update(sessionId, (previous) => ({ ...previous, readingImages: true }));
+    try {
+      const images = await Promise.all(files.map(readImage));
+      this.update(sessionId, (previous) => ({ ...previous, readingImages: false,
+        draft: { ...previous.draft, images: [...previous.draft.images, ...images] },
+      }));
+    } catch (error) {
+      this.update(sessionId, (previous) => ({ ...previous, readingImages: false, feedback: errorMessage(error) }));
+    }
+  }
+
+  hasMatchingInput(sessionId: string, draft = this.get(sessionId).draft): boolean {
+    return this.get(sessionId).pending.some((pending) => sameInput(pending.draft, draft));
+  }
+
+  submit(sessionId: string, options: { asNew?: boolean; starter?: string } = {}) {
+    const state = this.get(sessionId);
+    const draft: InputDraft = options.starter === undefined ? state.draft : { ...EMPTY_DRAFT, text: options.starter };
+    if ((!draft.text.trim() && !draft.images.length) || state.readingImages) return;
+    if (this.hasMatchingInput(sessionId, draft) && !options.asNew) {
+      this.update(sessionId, (previous) => ({ ...previous, feedback: "相同内容有一条待核实的原消息。" }));
+      return;
+    }
+    const pending: PendingInput = { operationId: makeOperationId(), draft, status: "sending" };
+    this.update(sessionId, (previous) => ({ ...previous,
+      draft: options.starter === undefined ? EMPTY_DRAFT : previous.draft,
+      pending: [...previous.pending, pending],
+      feedback: undefined,
+    }));
+    return this.send(sessionId, pending);
+  }
+
+  private replace(sessionId: string, expected: PendingInput, next?: PendingInput, feedback?: string) {
+    this.update(sessionId, (state) => {
+      if (!state.pending.includes(expected)) return state;
+      return {
+        ...state,
+        pending: state.pending.flatMap((pending) => pending === expected ? next ?? [] : pending),
+        ...(feedback ? { feedback } : {}),
+      };
+    });
+  }
+
+  private async send(sessionId: string, pending: PendingInput) {
+    try {
+      await this.client.sendInput(sessionId, wireInput(pending.draft), pending.operationId);
+      this.replace(sessionId, pending);
+    } catch (error) {
+      const status = error instanceof WebInputNotAdmittedError ? "rejected" : "unknown";
+      this.replace(sessionId, pending, { ...pending, status, error: errorMessage(error) });
+    }
+  }
+
+  retry(sessionId: string, operationId: string) {
+    const previous = this.get(sessionId).pending.find((pending) => pending.operationId === operationId);
+    if (previous?.status !== "rejected") return;
+    const sending: PendingInput = { ...previous, status: "sending", error: undefined };
+    this.replace(sessionId, previous, sending);
+    return this.send(sessionId, sending);
+  }
+
+  async verify(sessionId: string, operationId: string) {
+    const previous = this.get(sessionId).pending.find((pending) => pending.operationId === operationId);
+    if (previous?.status !== "unknown") return;
+    const checking: PendingInput = { ...previous, status: "checking", error: undefined };
+    this.replace(sessionId, previous, checking);
+    try {
+      const found = await this.client.hasInputReceipt(sessionId, operationId, wireInput(previous.draft));
+      if (found) {
+        this.replace(sessionId, checking, undefined, "已核实原消息收件。");
+      } else {
+        this.replace(sessionId, checking, { ...previous, error: "在可读取的记录中没有找到原消息回执。" });
+      }
+    } catch (error) {
+      this.replace(sessionId, checking, { ...previous, error: errorMessage(error) });
+    }
+  }
+
+  confirmPending(sessionId: string, operationId: string) {
+    const pending = this.get(sessionId).pending.find((input) => input.operationId === operationId);
+    if (pending) this.replace(sessionId, pending, undefined, "已确认原消息收件。");
+  }
+
+  dismiss(sessionId: string, operationId: string) {
+    const pending = this.get(sessionId).pending.find((input) => input.operationId === operationId);
+    if (!pending || (pending.status !== "unknown" && pending.status !== "rejected")) return;
+    this.replace(sessionId, pending);
+  }
+
+  async clearQueue(sessionId: string) {
+    if (this.get(sessionId).clearing) return;
+    this.update(sessionId, (state) => ({ ...state, clearing: true }));
+    let feedback: string;
+    try {
+      const cleared = await this.client.clearQueue(sessionId, makeOperationId());
+      const count = cleared.steering.length + cleared.followUp.length;
+      feedback = count ? `已清除 ${count} 条待处理消息。` : "没有待清除的消息。";
+    } catch (error) {
+      feedback = `清空队列结果未确认。 ${errorMessage(error)}`;
+    }
+    this.update(sessionId, (state) => ({ ...state, clearing: false, feedback }));
+  }
+}

@@ -2,10 +2,7 @@ import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "r
 import {
   Menu,
   MessageSquarePlus,
-  Moon,
   Server,
-  Settings,
-  Sun,
   X,
 } from "lucide-react";
 import {
@@ -22,12 +19,47 @@ import {
 import { NodesDrawer } from "./components/NodesDrawer.tsx";
 import { HecatosLogo } from "./components/HecatosLogo.tsx";
 import { HecatosThread } from "./components/HecatosThread.tsx";
+import { SessionList } from "./components/SessionList.tsx";
+import { SettingsMenu } from "./components/SettingsMenu.tsx";
+import { ProviderSettingsDialog } from "./components/ProviderSettingsDialog.tsx";
+import { SessionInputs } from "./session-inputs.ts";
 import {
   getClusterPillLabel,
   initialConnectionState,
   reduceConnectionState,
   shouldShowOpenSettingsButton,
 } from "./conn-status.ts";
+import {
+  assignSessionToGroup,
+  createSessionGroup,
+  deleteSessionGroup,
+  generateSessionGroupId,
+  getBrowserStorage,
+  loadSessionGroupStore,
+  renameSessionGroup,
+  saveSessionGroupStore,
+  toggleSessionGroupCollapsed,
+  type SessionGroupStore,
+} from "./session-groups.ts";
+import {
+  applyUpdatedProviderStatus,
+  closeSettingsMenu,
+  filterCatalogByProviders,
+  formatProviderAuthError,
+  getSessionConfigLockReason,
+  initialSettingsMenuState,
+  loadDisabledProviders,
+  navigateSettingsMenu,
+  normalizeConnectionDraft,
+  openSettingsMenu,
+  saveDisabledProviders,
+  setProviderEnabled,
+  toggleSettingsMenu,
+  type ConnectionDraft,
+  type SettingsMenuPage,
+  type SettingsMenuState,
+} from "./settings-menu.ts";
+import type { BrainProviders } from "./brain-api.ts";
 
 const STORAGE_URL_KEY = "hecatos.brain.baseUrl";
 const STORAGE_TOKEN_KEY = "hecatos.brain.token";
@@ -57,21 +89,44 @@ export function App() {
   );
   const [connectEpoch, setConnectEpoch] = useState(0);
   const connectEpochRef = useRef(0);
-  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsMenu, setSettingsMenu] = useState<SettingsMenuState>(initialSettingsMenuState);
+  const settingsMenuRef = useRef<SettingsMenuState>(initialSettingsMenuState);
+  settingsMenuRef.current = settingsMenu;
   const [sidebarOpen, setSidebarOpen] = useState(false);
-  const [draftUrl, setDraftUrl] = useState(baseUrl);
-  const [draftToken, setDraftToken] = useState(token);
-  const [draftAllowedPeers, setDraftAllowedPeers] = useState(allowedPeersText);
+  const [connDraft, setConnDraft] = useState<ConnectionDraft>(() => ({
+    url: baseUrl,
+    token,
+    allowedPeers: allowedPeersText,
+  }));
+  const [isUpdatingConfig, setIsUpdatingConfig] = useState(false);
+  const isUpdatingConfigRef = useRef(false);
+  const configUpdateSeqRef = useRef(0);
+  const [groupStore, setGroupStore] = useState<SessionGroupStore>(() =>
+    loadSessionGroupStore(getBrowserStorage()),
+  );
+  const [disabledProviders, setDisabledProviders] = useState<string[]>(() =>
+    loadDisabledProviders(getBrowserStorage()),
+  );
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
     localStorage.setItem(STORAGE_THEME_KEY, theme);
   }, [theme]);
 
+  useEffect(() => {
+    saveSessionGroupStore(getBrowserStorage(), groupStore);
+  }, [groupStore]);
+
+  useEffect(() => {
+    saveDisabledProviders(getBrowserStorage(), disabledProviders);
+  }, [disabledProviders]);
+
   const client = useMemo(
     () => new WebBrainClient({ baseUrl, token, allowedPeerOrigins: parsePeerOrigins(allowedPeersText) }),
     [baseUrl, token, allowedPeersText, connectEpoch],
   );
+
+  const sessionInputs = useMemo(() => new SessionInputs(client), [client]);
 
   const [conn, dispatchConn] = useReducer(reduceConnectionState, initialConnectionState);
   const [sessions, setSessions] = useState<BrainSessionSummary[]>([]);
@@ -81,6 +136,14 @@ export function App() {
   const creatingSessionEpochRef = useRef<number | null>(null);
   const [sessionState, setSessionState] = useState<SessionUiState | null>(null);
   const [catalog, setCatalog] = useState<BrainCatalog | null>(null);
+  const [providers, setProviders] = useState<BrainProviders | null>(null);
+  const [allSettingsOpen, setAllSettingsOpen] = useState(false);
+  const [allSettingsOpener, setAllSettingsOpener] = useState<HTMLButtonElement | null>(null);
+  const [providersLoading, setProvidersLoading] = useState(false);
+  const [providersError, setProvidersError] = useState<string | null>(null);
+  const [modelsRefreshError, setModelsRefreshError] = useState<string | null>(null);
+  const providerRequestSequenceRef = useRef(0);
+  const modelRefreshSequenceRef = useRef(0);
   const [nodesOpen, setNodesOpen] = useState(false);
 
   const handleThreadError = useCallback(
@@ -110,6 +173,111 @@ export function App() {
       return [];
     }
   }, [client, connectEpoch]);
+
+  const loadProviders = useCallback(async (signal: AbortSignal, options?: { silent?: boolean }) => {
+    const epoch = connectEpoch;
+    const sequence = ++providerRequestSequenceRef.current;
+    if (!options?.silent) {
+      setProvidersLoading(true);
+      setProvidersError(null);
+    }
+    try {
+      const result = await client.fetchProviders(signal);
+      if (signal.aborted || connectEpochRef.current !== epoch || providerRequestSequenceRef.current !== sequence) return;
+      setProviders(result);
+      setProvidersError(null);
+    } catch (err) {
+      if (signal.aborted || connectEpochRef.current !== epoch || providerRequestSequenceRef.current !== sequence) return;
+      if (err instanceof WebBrainAuthError) {
+        dispatchConn({ type: "auth_failure", error: err });
+        setProvidersError(formatProviderAuthError(err));
+      } else if (!options?.silent) {
+        setProvidersError("Could not load provider status. Check the Brain connection and retry.");
+      }
+    } finally {
+      if (!options?.silent && !signal.aborted && connectEpochRef.current === epoch && providerRequestSequenceRef.current === sequence) {
+        setProvidersLoading(false);
+      }
+    }
+  }, [client, connectEpoch]);
+
+  const refreshCatalogAfterProviderChange = useCallback(async (signal?: AbortSignal) => {
+    const epoch = connectEpoch;
+    const sequence = ++modelRefreshSequenceRef.current;
+    setModelsRefreshError(null);
+    try {
+      const nextCatalog = await client.fetchModels(signal);
+      if (signal?.aborted || connectEpochRef.current !== epoch || modelRefreshSequenceRef.current !== sequence) return;
+      setCatalog(nextCatalog);
+    } catch (err) {
+      if (!signal?.aborted && connectEpochRef.current === epoch && modelRefreshSequenceRef.current === sequence) {
+        if (err instanceof WebBrainAuthError) {
+          dispatchConn({ type: "auth_failure", error: err });
+        }
+        setModelsRefreshError("Models could not be refreshed. Retry the model directory request.");
+      }
+    }
+  }, [client, connectEpoch]);
+
+  const saveProviderApiKey = useCallback(async (providerId: string, apiKey: string, signal: AbortSignal) => {
+    const epoch = connectEpoch;
+    providerRequestSequenceRef.current += 1;
+    let updated;
+    try {
+      updated = await client.setProviderApiKey(providerId, apiKey, signal);
+    } catch (err) {
+      if (!signal.aborted && connectEpochRef.current === epoch && err instanceof WebBrainAuthError) {
+        dispatchConn({ type: "auth_failure", error: err });
+      }
+      throw err;
+    }
+    if (connectEpochRef.current !== epoch) return;
+    setDisabledProviders((prev) => setProviderEnabled(prev, providerId, true));
+    setProviders((prev) => applyUpdatedProviderStatus(prev, updated));
+    setProvidersError(null);
+    // Keep app-wide model catalog in sync even if the dialog closes right after commit.
+    const catalogRefresh = refreshCatalogAfterProviderChange();
+    if (!signal.aborted) {
+      await loadProviders(signal, { silent: true });
+    }
+    await catalogRefresh;
+  }, [client, connectEpoch, loadProviders, refreshCatalogAfterProviderChange]);
+
+  const deleteProvider = useCallback(async (providerId: string, signal: AbortSignal) => {
+    const epoch = connectEpoch;
+    providerRequestSequenceRef.current += 1;
+    let updated;
+    try {
+      updated = await client.deleteProviderCredential(providerId, true, signal);
+    } catch (err) {
+      if (!signal.aborted && connectEpochRef.current === epoch && err instanceof WebBrainAuthError) {
+        dispatchConn({ type: "auth_failure", error: err });
+      }
+      throw err;
+    }
+    if (connectEpochRef.current !== epoch) return;
+    setProviders((prev) => applyUpdatedProviderStatus(prev, updated));
+    setProvidersError(null);
+    // Keep app-wide model catalog in sync even if the dialog closes right after commit.
+    const catalogRefresh = refreshCatalogAfterProviderChange();
+    if (!signal.aborted) {
+      await loadProviders(signal, { silent: true });
+    }
+    await catalogRefresh;
+  }, [client, connectEpoch, loadProviders, refreshCatalogAfterProviderChange]);
+
+  const handleToggleProviderEnabled = useCallback((providerId: string, enabled: boolean) => {
+    setDisabledProviders((prev) => setProviderEnabled(prev, providerId, enabled));
+  }, []);
+
+  const visibleCatalog = useMemo(
+    () => filterCatalogByProviders(catalog, providers, disabledProviders),
+    [catalog, providers, disabledProviders],
+  );
+
+  const retryModelsRefresh = useCallback(async (signal: AbortSignal) => {
+    await refreshCatalogAfterProviderChange(signal);
+  }, [refreshCatalogAfterProviderChange]);
 
   useEffect(() => {
     const epoch = connectEpoch;
@@ -159,6 +327,13 @@ export function App() {
 
     return () => {
       cancelled = true;
+      // Invalidate previous-epoch provider/model requests BEFORE the next commit's child effects run.
+      providerRequestSequenceRef.current += 1;
+      modelRefreshSequenceRef.current += 1;
+      setProviders(null);
+      setProvidersLoading(false);
+      setProvidersError(null);
+      setModelsRefreshError(null);
     };
   }, [client, connectEpoch]);
 
@@ -185,7 +360,11 @@ export function App() {
       },
       onEvent: (ev) => {
         if (isStale()) return;
-        setSessionState((prev) => applyAgUiEvent(prev ?? createInitialSessionState(activeSessionId), ev));
+        if (typeof ev?.sessionId === "string" && ev.sessionId !== activeSessionId) return;
+        setSessionState((prev) => applyAgUiEvent(prev?.sessionId === activeSessionId ? prev : createInitialSessionState(activeSessionId), ev));
+        if (ev?.type === "CUSTOM" && ev.name === "message_committed" && ev.value?.message?.role === "user" && typeof ev.value.itemId === "string") {
+          sessionInputs.confirmPending(activeSessionId, ev.value.itemId);
+        }
         if (ev?.type === "RUN_FINISHED" || ev?.type === "STATE_SNAPSHOT") {
           void refreshSessions();
         }
@@ -195,7 +374,108 @@ export function App() {
       unsubscribed = true;
       unsubscribe();
     };
-  }, [client, activeSessionId, connectEpoch, refreshSessions]);
+  }, [client, activeSessionId, connectEpoch, refreshSessions, sessionInputs]);
+
+  const closeSidebar = useCallback(() => {
+    setSidebarOpen(false);
+    const closed = closeSettingsMenu();
+    settingsMenuRef.current = closed;
+    setSettingsMenu(closed);
+  }, []);
+
+  const syncConnectionDraft = useCallback(() => {
+    setConnDraft({ url: baseUrl, token, allowedPeers: allowedPeersText });
+  }, [baseUrl, token, allowedPeersText]);
+
+  const openAllSettings = useCallback((trigger: HTMLButtonElement) => {
+    syncConnectionDraft();
+    setAllSettingsOpener(trigger);
+    setAllSettingsOpen(true);
+    closeSidebar();
+  }, [closeSidebar, syncConnectionDraft]);
+
+  const closeAllSettings = useCallback(() => {
+    setAllSettingsOpen(false);
+    setModelsRefreshError(null);
+  }, []);
+
+  const handleOpenSettingsTo = useCallback(
+    (page: SettingsMenuPage) => {
+      const { next, shouldSyncConnectionDraft } = openSettingsMenu(settingsMenuRef.current, page);
+      settingsMenuRef.current = next;
+      setSettingsMenu(next);
+      if (shouldSyncConnectionDraft) {
+        syncConnectionDraft();
+      }
+    },
+    [syncConnectionDraft],
+  );
+
+  const handleToggleSettingsMenu = useCallback(() => {
+    const { next } = toggleSettingsMenu(settingsMenuRef.current);
+    settingsMenuRef.current = next;
+    setSettingsMenu(next);
+  }, []);
+
+  const handleNavigateSettingsMenu = useCallback(
+    (page: SettingsMenuPage) => {
+      const { next, shouldSyncConnectionDraft } = navigateSettingsMenu(settingsMenuRef.current, page);
+      settingsMenuRef.current = next;
+      setSettingsMenu(next);
+      if (shouldSyncConnectionDraft) {
+        syncConnectionDraft();
+      }
+    },
+    [syncConnectionDraft],
+  );
+
+  const handleCloseSettingsMenu = useCallback(() => {
+    const closed = closeSettingsMenu();
+    settingsMenuRef.current = closed;
+    setSettingsMenu(closed);
+  }, []);
+
+  const handleDraftChange = useCallback((patch: Partial<ConnectionDraft>) => {
+    setConnDraft((prev) => ({ ...prev, ...patch }));
+  }, []);
+
+  const handleSelectSession = useCallback(
+    (sessionId: string) => {
+      if (sessionId !== activeSessionIdRef.current) {
+        dispatchConn({ type: "clear_banner" });
+      }
+      setActiveSessionId(sessionId);
+      closeSidebar();
+    },
+    [closeSidebar],
+  );
+
+  const handleCreateGroup = useCallback((name: string) => {
+    const id = generateSessionGroupId();
+    setGroupStore((prev) => createSessionGroup(prev, name, id));
+  }, []);
+
+  const handleRenameGroup = useCallback((groupId: string, name: string) => {
+    setGroupStore((prev) => renameSessionGroup(prev, groupId, name));
+  }, []);
+
+  const handleDeleteGroup = useCallback((groupId: string) => {
+    setGroupStore((prev) => deleteSessionGroup(prev, groupId));
+  }, []);
+
+  const handleToggleGroupCollapsed = useCallback((groupId: string) => {
+    setGroupStore((prev) => toggleSessionGroupCollapsed(prev, groupId));
+  }, []);
+
+  const handleAssignSession = useCallback((sessionId: string, groupId: string | null) => {
+    setGroupStore((prev) => assignSessionToGroup(prev, sessionId, groupId));
+  }, []);
+
+  useEffect(() => {
+    configUpdateSeqRef.current += 1;
+    isUpdatingConfigRef.current = false;
+    setIsUpdatingConfig(false);
+  }, [activeSessionId, connectEpoch]);
 
   const handleNewSession = async () => {
     const epoch = connectEpoch;
@@ -208,7 +488,7 @@ export function App() {
       if (connectEpochRef.current !== epoch) return;
       if (activeSessionIdRef.current === originSessionId) {
         setActiveSessionId(id);
-        setSidebarOpen(false);
+        closeSidebar();
       }
       await refreshSessions();
     } catch (err) {
@@ -222,19 +502,40 @@ export function App() {
     }
   };
 
+  const currentModelKey = sessionState?.model ? `${sessionState.model.provider}:${sessionState.model.id}` : "";
+  const supportedThinking = (catalog?.thinkingLevels?.[currentModelKey] ?? ["off"]) as string[];
+  const configLockReason = getSessionConfigLockReason({
+    activeSessionId,
+    hasSessionState: sessionState !== null,
+    isRunning: Boolean(sessionState?.isRunning),
+    recovering: Boolean(sessionState?.recovering),
+    isUpdatingConfig,
+  });
+
   const handleModelChange = async (value: string) => {
     const targetId = activeSessionId;
-    if (!targetId || !value) return;
+    if (!targetId || !value || value === currentModelKey || configLockReason !== null || isUpdatingConfigRef.current) {
+      return;
+    }
     const sep = value.indexOf(":");
-    if (sep <= 0) return;
+    if (sep <= 0 || sep === value.length - 1) return;
     const provider = value.slice(0, sep);
     const id = value.slice(sep + 1);
     const epoch = connectEpoch;
     if (connectEpochRef.current !== epoch) return;
+    const seq = ++configUpdateSeqRef.current;
+    isUpdatingConfigRef.current = true;
+    setIsUpdatingConfig(true);
     dispatchConn({ type: "clear_banner" });
     try {
       const updated = await client.configureSession(targetId, { modelRef: { provider, id } });
-      if (connectEpochRef.current !== epoch || activeSessionIdRef.current !== targetId) return;
+      if (
+        connectEpochRef.current !== epoch ||
+        activeSessionIdRef.current !== targetId ||
+        configUpdateSeqRef.current !== seq
+      ) {
+        return;
+      }
       setSessionState((prev) =>
         prev && prev.sessionId === targetId
           ? {
@@ -248,21 +549,47 @@ export function App() {
           : prev,
       );
     } catch (err) {
-      if (connectEpochRef.current === epoch && activeSessionIdRef.current === targetId) {
+      if (
+        connectEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetId &&
+        configUpdateSeqRef.current === seq
+      ) {
         dispatchConn({ type: "client_error", error: err });
+      }
+    } finally {
+      if (configUpdateSeqRef.current === seq) {
+        isUpdatingConfigRef.current = false;
+        setIsUpdatingConfig(false);
       }
     }
   };
 
   const handleThinkingChange = async (thinkingLevel: string) => {
     const targetId = activeSessionId;
-    if (!targetId) return;
+    if (
+      !targetId ||
+      !thinkingLevel ||
+      thinkingLevel === sessionState?.thinkingLevel ||
+      configLockReason !== null ||
+      isUpdatingConfigRef.current
+    ) {
+      return;
+    }
     const epoch = connectEpoch;
     if (connectEpochRef.current !== epoch) return;
+    const seq = ++configUpdateSeqRef.current;
+    isUpdatingConfigRef.current = true;
+    setIsUpdatingConfig(true);
     dispatchConn({ type: "clear_banner" });
     try {
       const updated = await client.configureSession(targetId, { thinkingLevel });
-      if (connectEpochRef.current !== epoch || activeSessionIdRef.current !== targetId) return;
+      if (
+        connectEpochRef.current !== epoch ||
+        activeSessionIdRef.current !== targetId ||
+        configUpdateSeqRef.current !== seq
+      ) {
+        return;
+      }
       setSessionState((prev) =>
         prev && prev.sessionId === targetId
           ? {
@@ -272,56 +599,51 @@ export function App() {
           : prev,
       );
     } catch (err) {
-      if (connectEpochRef.current === epoch && activeSessionIdRef.current === targetId) {
+      if (
+        connectEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetId &&
+        configUpdateSeqRef.current === seq
+      ) {
         dispatchConn({ type: "client_error", error: err });
       }
-    }
-  };
-
-  const handleClearQueue = async () => {
-    const targetId = activeSessionId;
-    if (!targetId) return;
-    const epoch = connectEpoch;
-    if (connectEpochRef.current !== epoch) return;
-    const opId = typeof crypto?.randomUUID === "function" ? crypto.randomUUID() : `clear-${Date.now()}`;
-    try {
-      await client.clearQueue(targetId, opId);
-    } catch (err) {
-      if (connectEpochRef.current === epoch && activeSessionIdRef.current === targetId) {
-        dispatchConn({ type: "client_error", error: err });
+    } finally {
+      if (configUpdateSeqRef.current === seq) {
+        isUpdatingConfigRef.current = false;
+        setIsUpdatingConfig(false);
       }
     }
   };
 
   const handleSaveSettings = () => {
-    const nextUrl = draftUrl.trim() || "/api";
-    const nextToken = draftToken.trim();
-    const nextPeers = draftAllowedPeers.trim();
-    sessionStorage.setItem(STORAGE_URL_KEY, nextUrl);
-    if (nextToken) sessionStorage.setItem(STORAGE_TOKEN_KEY, nextToken);
+    const normalized = normalizeConnectionDraft(connDraft);
+    sessionStorage.setItem(STORAGE_URL_KEY, normalized.url);
+    if (normalized.token) sessionStorage.setItem(STORAGE_TOKEN_KEY, normalized.token);
     else sessionStorage.removeItem(STORAGE_TOKEN_KEY);
-    sessionStorage.setItem(STORAGE_PEERS_KEY, nextPeers);
+    sessionStorage.setItem(STORAGE_PEERS_KEY, normalized.allowedPeers);
     const nextEpoch = connectEpochRef.current + 1;
     connectEpochRef.current = nextEpoch;
+    configUpdateSeqRef.current += 1;
+    isUpdatingConfigRef.current = false;
+    setIsUpdatingConfig(false);
+    setConnDraft(normalized);
     setActiveSessionId(null);
     setSessionState(null);
     setSessions([]);
     setCatalog(null);
+    setProviders(null);
+    setProvidersError(null);
+    setModelsRefreshError(null);
     dispatchConn({ type: "reset" });
-    setBaseUrl(nextUrl);
-    setToken(nextToken);
-    setAllowedPeersText(nextPeers);
+    setBaseUrl(normalized.url);
+    setToken(normalized.token);
+    setAllowedPeersText(normalized.allowedPeers);
     setConnectEpoch(nextEpoch);
-    setSettingsOpen(false);
-    setSidebarOpen(false);
+    closeSidebar();
   };
-
-  const currentModelKey = sessionState?.model ? `${sessionState.model.provider}:${sessionState.model.id}` : "";
-  const supportedThinking = (catalog?.thinkingLevels?.[currentModelKey] ?? ["off"]) as string[];
 
   return (
     <div className="app-layout">
-      {sidebarOpen && <div className="mobile-backdrop" onClick={() => setSidebarOpen(false)} />}
+      {sidebarOpen && <div className="mobile-backdrop" onClick={closeSidebar} />}
 
       <aside className={`sidebar ${sidebarOpen ? "sidebar-open" : ""}`}>
         <div className="sidebar-brand">
@@ -334,24 +656,8 @@ export function App() {
           <div className="brand-actions">
             <button
               type="button"
-              className="icon-btn"
-              onClick={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
-              title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
-            >
-              {theme === "dark" ? <Sun size={15} /> : <Moon size={15} />}
-            </button>
-            <button
-              type="button"
-              className="icon-btn"
-              onClick={() => setSettingsOpen((v) => !v)}
-              title="Brain Host connection"
-            >
-              <Settings size={15} />
-            </button>
-            <button
-              type="button"
               className="icon-btn mobile-only"
-              onClick={() => setSidebarOpen(false)}
+              onClick={closeSidebar}
               title="Close sidebar"
             >
               <X size={15} />
@@ -370,77 +676,68 @@ export function App() {
           </span>
         </div>
 
-        {settingsOpen && (
-          <div className="settings-card">
-            <label className="field-label">
-              Brain Host URL
-              <input
-                type="text"
-                value={draftUrl}
-                onChange={(e) => setDraftUrl(e.target.value)}
-                placeholder="/api or http://127.0.0.1:9080"
-              />
-            </label>
-            <label className="field-label">
-              Bearer Token (optional)
-              <input
-                type="password"
-                value={draftToken}
-                onChange={(e) => setDraftToken(e.target.value)}
-                placeholder="BRAIN_HOST_TOKEN"
-              />
-            </label>
-            <label className="field-label">
-              Trusted Peer Origins (optional)
-              <input
-                type="text"
-                value={draftAllowedPeers}
-                onChange={(e) => setDraftAllowedPeers(e.target.value)}
-                placeholder="https://brain-2:9080, https://brain-3:9080"
-              />
-            </label>
-            <button type="button" className="btn-primary-sm" onClick={handleSaveSettings}>
-              Connect
-            </button>
-          </div>
-        )}
-
         <button type="button" className="btn-new-session" onClick={() => void handleNewSession()}>
           <MessageSquarePlus size={15} />
           <span>New Session</span>
         </button>
 
-        <div className="sidebar-section-label">Sessions</div>
-        <div className="session-list">
-          {sessions.map((item) => {
-            const active = item.sessionId === activeSessionId;
-            return (
-              <button
-                key={item.sessionId}
-                type="button"
-                className={`session-item ${active ? "session-item-active" : ""}`}
-                onClick={() => {
-                  if (item.sessionId !== activeSessionId) {
-                    dispatchConn({ type: "clear_banner" });
-                  }
-                  setActiveSessionId(item.sessionId);
-                  setSidebarOpen(false);
-                }}
-              >
-                <div className="session-item-title">
-                  {item.summary?.firstMessage || `Session ${item.sessionId.slice(0, 8)}`}
-                </div>
-                <div className="session-item-meta">
-                  <span>{item.summary?.messageCount ?? 0} msgs</span>
-                  {item.runtime?.isStreaming && <span className="pill-live">live</span>}
-                </div>
-              </button>
-            );
-          })}
-        </div>
+        <SessionList
+          sessions={sessions}
+          activeSessionId={activeSessionId}
+          sidebarOpen={sidebarOpen}
+          groupStore={groupStore}
+          onSelectSession={handleSelectSession}
+          onCreateGroup={handleCreateGroup}
+          onRenameGroup={handleRenameGroup}
+          onDeleteGroup={handleDeleteGroup}
+          onToggleGroupCollapsed={handleToggleGroupCollapsed}
+          onAssignSession={handleAssignSession}
+        />
+
+        <SettingsMenu
+          menu={settingsMenu}
+          onToggle={handleToggleSettingsMenu}
+          onNavigate={handleNavigateSettingsMenu}
+          onClose={handleCloseSettingsMenu}
+          theme={theme}
+          onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+          conn={conn}
+          baseUrl={baseUrl}
+          draft={connDraft}
+          onDraftChange={handleDraftChange}
+          onSaveConnection={handleSaveSettings}
+          onOpenAllSettings={openAllSettings}
+        />
       </aside>
 
-      <main className="main-pane">
+      <ProviderSettingsDialog
+        open={allSettingsOpen}
+        opener={allSettingsOpener}
+        onClose={closeAllSettings}
+        theme={theme}
+        onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
+        conn={conn}
+        baseUrl={baseUrl}
+        draft={connDraft}
+        onDraftChange={handleDraftChange}
+        onEnterConnection={syncConnectionDraft}
+        onSaveConnection={handleSaveSettings}
+        providers={providers}
+        disabledProviders={disabledProviders}
+        providersLoading={providersLoading}
+        providersError={providersError}
+        modelsRefreshError={modelsRefreshError}
+        connectionEpoch={connectEpoch}
+        catalog={visibleCatalog}
+        currentModel={sessionState?.model}
+        onLoadProviders={loadProviders}
+        onToggleProviderEnabled={handleToggleProviderEnabled}
+        onSaveProviderApiKey={saveProviderApiKey}
+        onDeleteProvider={deleteProvider}
+        onRetryModelsRefresh={retryModelsRefresh}
+      />
+
+      <main className="main-pane" tabIndex={-1}>
         <header className="topbar">
           <div className="topbar-left">
             <button
@@ -458,42 +755,6 @@ export function App() {
           </div>
 
           <div className="topbar-controls">
-            {catalog && catalog.modelList.length > 0 && (
-              <select
-                className="select-ctrl"
-                value={currentModelKey}
-                onChange={(e) => void handleModelChange(e.target.value)}
-                disabled={sessionState?.isRunning}
-                aria-label="Model"
-              >
-                {!currentModelKey && <option value="">Select model…</option>}
-                {catalog.modelList.map((m) => {
-                  const key = `${m.provider}:${m.id}`;
-                  return (
-                    <option key={key} value={key}>
-                      {m.provider} / {m.id}
-                    </option>
-                  );
-                })}
-              </select>
-            )}
-
-            {supportedThinking.length > 1 && (
-              <select
-                className="select-ctrl select-ctrl-sm"
-                value={sessionState?.thinkingLevel ?? "off"}
-                onChange={(e) => void handleThinkingChange(e.target.value)}
-                disabled={sessionState?.isRunning}
-                aria-label="Thinking level"
-              >
-                {supportedThinking.map((lvl) => (
-                  <option key={lvl} value={lvl}>
-                    thinking: {lvl}
-                  </option>
-                ))}
-              </select>
-            )}
-
             <button
               type="button"
               className={`btn-nodes ${nodesOpen ? "btn-nodes-active" : ""}`}
@@ -513,9 +774,10 @@ export function App() {
                 <button
                   type="button"
                   className="btn-primary-sm"
+                  data-settings-menu-trigger="true"
                   onClick={() => {
-                    setSettingsOpen(true);
                     setSidebarOpen(true);
+                    handleOpenSettingsTo("connection");
                   }}
                 >
                   Open Settings
@@ -542,9 +804,15 @@ export function App() {
               key={activeSessionId}
               client={client}
               sessionId={activeSessionId}
-              state={sessionState}
-              onClearQueue={() => void handleClearQueue()}
+              state={sessionState.sessionId === activeSessionId ? sessionState : createInitialSessionState(activeSessionId)}
+              inputs={sessionInputs}
               onError={handleThreadError}
+              catalog={visibleCatalog}
+              thinkingLevel={sessionState?.thinkingLevel ?? "off"}
+              supportedThinking={supportedThinking}
+              configLockReason={configLockReason}
+              onSelectModel={(key) => void handleModelChange(key)}
+              onSelectThinking={(lvl) => void handleThinkingChange(lvl)}
             />
           ) : (
             <div className="thread-empty">

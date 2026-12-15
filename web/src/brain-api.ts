@@ -35,9 +35,48 @@ export interface BrainModelInfo {
   name: string;
 }
 
+export type BrainInputLane = "steer" | "followUp";
+
+export interface BrainInputImage {
+  type: "image";
+  mimeType: string;
+  data: string;
+}
+
+export interface BrainInput {
+  text: string;
+  lane: BrainInputLane;
+  images: readonly BrainInputImage[];
+}
+
+export class WebInputNotAdmittedError extends Error {
+  constructor(error: unknown) {
+    super(error instanceof Error ? error.message : String(error), { cause: error });
+  }
+}
+
 export interface BrainCatalog {
+  models?: Record<string, string>;
   modelList: BrainModelInfo[];
   thinkingLevels: Record<string, string[]>;
+  defaultModel?: BrainModelInfo | null;
+}
+
+export type ProviderCredentialType = "api_key" | "oauth";
+export type ProviderCredentialMode = "raft" | "readonly-cluster" | "local-file" | "custom";
+
+export interface BrainProviderStatus {
+  providerId: string;
+  credentialType: ProviderCredentialType | null;
+  configured: boolean;
+  writable: boolean;
+  modelCount: number;
+}
+
+export interface BrainProviders {
+  credentialMode: ProviderCredentialMode | null;
+  writable: boolean;
+  providers: BrainProviderStatus[];
 }
 
 export interface BrainNodeInfo {
@@ -252,7 +291,7 @@ export class WebBrainClient {
     };
   }
 
-  async locate(): Promise<BrainHealth> {
+  async locate(signal?: AbortSignal): Promise<BrainHealth> {
     const visited = new Set<string>();
     const pending: string[] = [];
     const queued = new Set<string>();
@@ -272,6 +311,7 @@ export class WebBrainClient {
 
     let sawCrossOriginNetworkError = false;
     while (pending.length > 0 && visited.size < MAX_LOCATE_PEERS) {
+      signal?.throwIfAborted();
       const target = pending.shift()!;
       if (visited.has(target)) continue;
       visited.add(target);
@@ -279,7 +319,7 @@ export class WebBrainClient {
         const res = await fetch(`${target}/health`, {
           headers: this.headers(),
           redirect: "error",
-          signal: AbortSignal.timeout(3000),
+          signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(3000)]) : AbortSignal.timeout(3000),
         });
         if (!res.ok) {
           if (isAuthStatus(res.status) && !authError) {
@@ -311,6 +351,7 @@ export class WebBrainClient {
           return health;
         }
       } catch (err) {
+        signal?.throwIfAborted();
         if (err instanceof TypeError && isCrossOriginTarget(target)) {
           sawCrossOriginNetworkError = true;
         }
@@ -326,8 +367,14 @@ export class WebBrainClient {
     throw new WebBrainConnectError(UNAVAILABLE_CONNECT_ERROR_MESSAGE, false);
   }
 
-  private async jsonRequest<T>(path: string, body?: unknown): Promise<T> {
-    await this.locate();
+  private async jsonRequest<T>(path: string, body?: unknown, inputAdmission = false, signal?: AbortSignal): Promise<T> {
+    try {
+      await this.locate(signal);
+    } catch (error) {
+      if (inputAdmission) throw new WebInputNotAdmittedError(error);
+      throw error;
+    }
+    signal?.throwIfAborted();
     const url = `${this.baseUrl}${path}`;
     let res: Response;
     try {
@@ -336,13 +383,15 @@ export class WebBrainClient {
         headers: this.headers(body === undefined ? {} : { "Content-Type": "application/json" }),
         redirect: "error",
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: AbortSignal.timeout(15000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
       });
     } catch (err) {
-      wrapFetchTypeError(err, url);
+      wrapFetchTypeError(err, url, signal);
     }
     if (isAuthStatus(res.status)) {
-      throw await parseAuthErrorFromResponse(res);
+      const error = await parseAuthErrorFromResponse(res);
+      if (inputAdmission) throw new WebInputNotAdmittedError(error);
+      throw error;
     }
     const parsed = await res.json().catch(() => ({}));
     if (!res.ok) {
@@ -350,7 +399,9 @@ export class WebBrainClient {
         (typeof (parsed as any)?.message === "string" && (parsed as any).message.trim()) ||
         (typeof (parsed as any)?.error === "string" && (parsed as any).error.trim()) ||
         undefined;
-      throw new Error(serverMsg || `HTTP ${res.status}`);
+      const error = new Error(serverMsg || `HTTP ${res.status}`);
+      if (inputAdmission && parsed?.admission === "rejected") throw new WebInputNotAdmittedError(error);
+      throw error;
     }
     return parsed as T;
   }
@@ -367,14 +418,41 @@ export class WebBrainClient {
 
   async sendInput(
     sessionId: string,
-    text: string,
+    input: BrainInput,
     operationId: string,
-    lane?: "steer" | "followUp",
   ): Promise<void> {
-    await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/input`, {
-      text,
-      operationId,
-      ...(lane ? { lane } : {}),
+    const acknowledgment = await this.jsonRequest<{ accepted?: boolean; operationId?: string }>(
+      `/sessions/${encodeURIComponent(sessionId)}/input`,
+      { ...input, operationId },
+      true,
+    );
+    if (acknowledgment?.accepted !== true || acknowledgment.operationId !== operationId) {
+      throw new Error("Input acknowledgment is missing");
+    }
+  }
+
+  async hasInputReceipt(sessionId: string, operationId: string, input: BrainInput): Promise<boolean> {
+    const view = await this.jsonRequest<{ sessionId?: string; branchId?: string; stages?: unknown[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}`,
+    );
+    if (view?.sessionId !== sessionId || view.branchId !== "main" || !Array.isArray(view.stages)) return false;
+    const matches = (message: any) => message?.role === "user" && Array.isArray(message.content)
+      && message.content.length === input.images.length + 1
+      && message.content[0]?.type === "text" && message.content[0].text === input.text
+      && input.images.every(({ data, mimeType }, index) => {
+        const actual = message.content[index + 1];
+        return actual?.type === "image" && actual.data === data && actual.mimeType === mimeType;
+      });
+    return view.stages.some((item: any) => {
+      const stage = item?.stage;
+      const receipt = item?.receipt;
+      if (stage?.sessionId !== sessionId || stage.branchId !== view.branchId
+        || typeof stage.stageId !== "string" || receipt?.stageId !== stage.stageId || !Number.isSafeInteger(receipt?.index)) return false;
+      if (stage.kind === "queued_input" && stage.stageId === operationId) {
+        return stage.payload?.lane === input.lane && matches(stage.payload?.message);
+      }
+      return stage.kind === "queue_take" && stage.payload?.lane === input.lane && receipt.queueEffect?.kind === "take"
+        && Array.isArray(receipt.queueEffect.items) && receipt.queueEffect.items.some((entry: any) => entry?.itemId === operationId && matches(entry.message));
     });
   }
 
@@ -382,16 +460,51 @@ export class WebBrainClient {
     await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/abort`, {});
   }
 
-  async clearQueue(sessionId: string, operationId: string): Promise<void> {
-    await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/clear-queue`, { operationId });
+  async clearQueue(sessionId: string, operationId: string): Promise<{ steering: string[]; followUp: string[] }> {
+    const result = await this.jsonRequest<{ steering?: string[]; followUp?: string[] }>(
+      `/sessions/${encodeURIComponent(sessionId)}/clear-queue`,
+      { operationId },
+    );
+    if (!Array.isArray(result?.steering) || !Array.isArray(result.followUp)) throw new Error("Queue clearing acknowledgment is missing");
+    return { steering: result.steering, followUp: result.followUp };
   }
 
   async configureSession(sessionId: string, changes: Record<string, unknown>): Promise<Record<string, any>> {
     return this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/config`, changes);
   }
 
-  async fetchModels(): Promise<BrainCatalog> {
-    return this.jsonRequest<BrainCatalog>("/models");
+  async fetchModels(signal?: AbortSignal): Promise<BrainCatalog> {
+    return this.jsonRequest<BrainCatalog>("/models", undefined, false, signal);
+  }
+
+  async fetchProviders(signal?: AbortSignal): Promise<BrainProviders> {
+    return this.jsonRequest<BrainProviders>("/providers", undefined, false, signal);
+  }
+
+  async setProviderApiKey(providerId: string, apiKey: string, signal?: AbortSignal): Promise<BrainProviderStatus> {
+    const result = await this.jsonRequest<{ provider: BrainProviderStatus }>(
+      "/providers/set",
+      { providerId, apiKey },
+      false,
+      signal,
+    );
+    if (!result?.provider || result.provider.providerId !== providerId) {
+      throw new Error("Provider update acknowledgment is missing");
+    }
+    return result.provider;
+  }
+
+  async deleteProviderCredential(providerId: string, confirmed: true, signal?: AbortSignal): Promise<BrainProviderStatus> {
+    const result = await this.jsonRequest<{ provider: BrainProviderStatus }>(
+      "/providers/delete",
+      { providerId, confirmed },
+      false,
+      signal,
+    );
+    if (!result?.provider || result.provider.providerId !== providerId) {
+      throw new Error("Provider deletion acknowledgment is missing");
+    }
+    return result.provider;
   }
 
   async fetchNodes(probe = true): Promise<BrainNodeInfo[]> {

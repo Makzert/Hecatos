@@ -65,6 +65,8 @@ function InlineMediaPreview({
   const [blobUrl, setBlobUrl] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [revealed, setRevealed] = useState(media.mediaType === "image");
+  const [attempt, setAttempt] = useState(0);
+  const [elementError, setElementError] = useState(false);
 
   useEffect(() => {
     if (!revealed) return;
@@ -73,6 +75,7 @@ function InlineMediaPreview({
     let created: string | null = null;
     setBlobUrl(null);
     setError(null);
+    setElementError(false);
     client
       .fetchMediaBlobUrl(sessionId, media.node, media.path, abort.signal)
       .then((url) => {
@@ -93,7 +96,7 @@ function InlineMediaPreview({
       abort.abort();
       if (created) URL.revokeObjectURL(created);
     };
-  }, [client, sessionId, media.node, media.path, revealed]);
+  }, [client, sessionId, media.node, media.path, revealed, attempt]);
 
   if (!revealed) {
     return (
@@ -106,7 +109,12 @@ function InlineMediaPreview({
     );
   }
   if (error) {
-    return <div className="tool-error-inline">Media preview unavailable: {error}</div>;
+    return (
+      <div className="tool-error-inline">
+        Media preview unavailable: {error}{" "}
+        <button type="button" onClick={() => setAttempt((value) => value + 1)}>Retry</button>
+      </div>
+    );
   }
   if (!blobUrl) {
     return (
@@ -118,13 +126,15 @@ function InlineMediaPreview({
   if (media.mediaType === "image") {
     return (
       <div className="media-preview-box">
-        <img src={blobUrl} alt={media.path} className="media-img" />
+        <img src={blobUrl} alt={media.path} className="media-img" onError={() => setElementError(true)} />
+        {elementError && <div className="tool-error-inline">Image could not be displayed. <button type="button" onClick={() => setAttempt((value) => value + 1)}>Retry</button></div>}
       </div>
     );
   }
   return (
     <div className="media-preview-box">
-      <video src={blobUrl} controls className="media-video" />
+      <video src={blobUrl} controls className="media-video" onError={() => setElementError(true)} />
+      {elementError && <div className="tool-error-inline">Video could not be played. <button type="button" onClick={() => setAttempt((value) => value + 1)}>Retry</button></div>}
     </div>
   );
 }
@@ -156,6 +166,18 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
       typeof (artifact as any)?.partialText === "string" ? ((artifact as any).partialText as string) : undefined;
     const resultText = extractResultText(result);
     const media = extractMediaDetails(result);
+    const resultRecord = result as Record<string, any> | undefined;
+    const details = resultRecord?.details && typeof resultRecord.details === "object" ? resultRecord.details as Record<string, unknown> : {};
+    const backgroundStatus = isExec && (details.backgrounded === true || typeof details.bgId === "string")
+      ? typeof details.status === "string" ? details.status : "running"
+      : undefined;
+    const transferDirection = toolName === "node_transfer" && typeof details.sourceNode === "string" && typeof details.targetNode === "string"
+      ? `${details.sourceNode} → ${details.targetNode}`
+      : toolName === "node_upload" && typeof details.targetNode === "string"
+        ? `本机 → ${details.targetNode}`
+        : toolName === "node_download" && typeof details.sourceNode === "string"
+          ? `${details.sourceNode} → 本机`
+          : undefined;
 
     const Icon = isExec
       ? Terminal
@@ -186,6 +208,7 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
             <span className="tool-name">{toolName}</span>
             {nodeLabel && <span className="tool-badge">{nodeLabel}</span>}
             {cmdLabel && <span className="tool-summary">{isExec ? `$ ${cmdLabel}` : cmdLabel}</span>}
+            {transferDirection && <span className="tool-summary">{transferDirection}</span>}
           </span>
           <span className="tool-card-status">
             {isRunning ? (
@@ -198,7 +221,7 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
               </span>
             ) : (
               <span className="tool-state-pill pill-state-ok">
-                <CheckCircle2 size={12} /> Done
+                <CheckCircle2 size={12} /> {backgroundStatus === "running" ? "Running in background" : "Done"}
               </span>
             )}
           </span>

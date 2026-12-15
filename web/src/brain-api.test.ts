@@ -1156,3 +1156,75 @@ test("WebBrainClient.locate distinguishes cross-origin CORS TypeError from same-
     else (globalThis as any).window = originalWindow;
   }
 });
+
+test("WebBrainClient exposes Provider routes with caller cancellation and acknowledgments", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; body?: any; signal?: AbortSignal }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = init?.method ?? "GET";
+    const body = typeof init?.body === "string" ? JSON.parse(init.body) : undefined;
+    requests.push({ url, method, body, signal: init?.signal ?? undefined });
+    if (url.endsWith("/health")) {
+      return new Response(JSON.stringify({ executable: true, activationId: "test-activation" }), { status: 200 });
+    }
+    if (url.endsWith("/providers")) {
+      return new Response(JSON.stringify({ credentialMode: "local-file", writable: true, providers: [] }), { status: 200 });
+    }
+    if (url.endsWith("/providers/set") || url.endsWith("/providers/delete")) {
+      return new Response(JSON.stringify({
+        provider: {
+          providerId: body.providerId,
+          credentialType: body.confirmed ? null : "api_key",
+          configured: !body.confirmed,
+          writable: true,
+          modelCount: 1,
+        },
+      }), { status: 200 });
+    }
+    throw new Error(`unexpected request: ${method} ${url}`);
+  }) as typeof fetch;
+
+  try {
+    const client = new WebBrainClient({ baseUrl: "http://brain.local:9080", token: "fake-token" });
+    const controller = new AbortController();
+    const listing = await client.fetchProviders(controller.signal);
+    assert.equal(listing.credentialMode, "local-file");
+    assert.deepEqual(listing.providers, []);
+
+    const saved = await client.setProviderApiKey("openai", "fake-api-key", controller.signal);
+    assert.equal(saved.configured, true);
+    const deleted = await client.deleteProviderCredential("openai", true, controller.signal);
+    assert.equal(deleted.configured, false);
+
+    assert.deepEqual(requests.filter((request) => request.url.includes("/providers/")).map(({ url, method, body }) => ({
+      path: new URL(url).pathname,
+      method,
+      body,
+    })), [
+      { path: "/providers/set", method: "POST", body: { providerId: "openai", apiKey: "fake-api-key" } },
+      { path: "/providers/delete", method: "POST", body: { providerId: "openai", confirmed: true } },
+    ]);
+    assert.ok(requests.some((request) => request.url.endsWith("/providers") && request.signal !== undefined));
+
+    const aborted = new AbortController();
+    aborted.abort();
+    const beforeAbortedRequest = requests.length;
+    await assert.rejects(() => client.fetchProviders(aborted.signal), { name: "AbortError" });
+    assert.equal(requests.length, beforeAbortedRequest);
+
+    // Aborting while /health is in-flight must propagate AbortError instead of WebBrainConnectError
+    const inFlightAbort = new AbortController();
+    globalThis.fetch = ((_input: string | URL | Request, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(init.signal?.reason ?? new DOMException("Aborted", "AbortError"));
+        }, { once: true });
+      })) as typeof fetch;
+    const pending = client.fetchProviders(inFlightAbort.signal);
+    inFlightAbort.abort();
+    await assert.rejects(() => pending, { name: "AbortError" });
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
