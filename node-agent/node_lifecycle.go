@@ -455,13 +455,13 @@ func handleHealth(cfg *config, started time.Time) map[string]any {
 		"transfer-resume-v1", "transfer-expiry-v1", "media-ticket-v1", "media-stream-v1",
 		"idempotency-class-v1",
 		"exec-argv-v1", "job-cancel-v1", "update-observation-v1",
-		"text-encoding-v1", "bg-io-v1", "exec-session-stdin-v1", "read-lines-grep-v1", "mutation-queue-v1", "fencing-token-v1",
+		"text-encoding-v1", "bg-io-v1", "exec-session-stdin-v1", "read-lines-grep-v1", "read-completeness-v1", "mutation-queue-v1", "fencing-token-v1",
 	}
 	if detectPwshStandardSupport() {
 		capabilities = append(capabilities, "pwsh-v1")
 	}
 	if cfg.journal != nil {
-		capabilities = append(capabilities, "command-journal-v1", "persistent-results-v1", "journal-epoch-v1")
+		capabilities = append(capabilities, "command-journal-v1", "persistent-results-v1", "result-grep-v1", "journal-epoch-v1")
 	}
 	if xattrsSupported() {
 		capabilities = append(capabilities, xattrCapability())

@@ -224,6 +224,13 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 	if b.Text != nil && !*b.Text {
 		return map[string]any{"error": "conflicting text:false", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 	}
+	maxOut := maxPagedReadBytes
+	if b.MaxBytes != nil {
+		if *b.MaxBytes < 1 || *b.MaxBytes > maxPagedReadBytes {
+			return map[string]any{"error": fmt.Sprintf("maxBytes must be between 1 and %d", maxPagedReadBytes), "errorCode": "invalid_read_params"}, http.StatusBadRequest
+		}
+		maxOut = *b.MaxBytes
+	}
 	var reqOffset int64
 	if b.Offset != nil {
 		if *b.Offset < 0 {
@@ -301,7 +308,7 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		for end > aligned && end < textLen && !utf8.RuneStart(text[end]) {
 			end--
 		}
-		sliced, _ := trimUTF8ToJsonBudget(text[aligned:end], maxPagedReadBytes)
+		sliced, _ := trimUTF8ToJsonBudget(text[aligned:end], maxOut)
 		if len(sliced) == 0 && aligned < textLen {
 			return map[string]any{"error": "limit is smaller than the UTF-8 character at offset", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 		}
@@ -392,7 +399,7 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		return map[string]any{"error": "file slice is not valid UTF-8; specify sourceEncoding (e.g. gbk) or text:false", "errorCode": "text_decode_failed", "path": p}, http.StatusUnsupportedMediaType
 	}
 
-	slicedStr, _ := trimUTF8ToJsonBudget(string(rawSlice), maxPagedReadBytes)
+	slicedStr, _ := trimUTF8ToJsonBudget(string(rawSlice), maxOut)
 	if len(slicedStr) == 0 && alignedOffset < fileSize {
 		return map[string]any{"error": "limit is smaller than the UTF-8 character at offset", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 	}
@@ -435,10 +442,12 @@ func countLogicalLines(s string) int {
 }
 
 type decodedLineEmitter struct {
-	lineBuf      bytes.Buffer
-	lineTrunc    bool
-	lineNo       int
-	seenNullByte bool
+	lineBuf              bytes.Buffer
+	lineTrunc            bool
+	lineNo               int
+	seenNullByte         bool
+	omitTruncationSuffix bool
+	lastLineTruncated    bool
 }
 
 func (e *decodedLineEmitter) feedDecoded(chunk []byte, onLine func(lineNo int, text string) bool) bool {
@@ -499,9 +508,10 @@ func (e *decodedLineEmitter) flushLine(onLine func(lineNo int, text string) bool
 		}
 	}
 	text := string(raw)
-	if e.lineTrunc {
+	if e.lineTrunc && !e.omitTruncationSuffix {
 		text += " ... [line truncated]"
 	}
+	e.lastLineTruncated = e.lineTrunc
 	e.lineBuf.Reset()
 	e.lineTrunc = false
 	return onLine(e.lineNo, text)
@@ -1118,9 +1128,9 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 
 type grepState struct {
 	ctx              context.Context
-	cfg              *config
 	sourceEncoding   string
 	findMatchFn      func(string) (int, int, bool)
+	isRegex          bool
 	contextLines     int
 	maxOut           int
 	outBuilder       bytes.Buffer
@@ -1132,16 +1142,23 @@ type grepState struct {
 	truncated        bool
 	stopWalk         bool
 	truncationReason string
+	partialReasons   []string
 }
 
 func (g *grepState) triggerHardStop(reason string) {
-	g.truncated = true
+	g.markSoftTruncated(reason)
 	g.stopWalk = true
 	g.truncationReason = reason
 }
 
 func (g *grepState) markSoftTruncated(reason string) {
 	g.truncated = true
+	for _, seen := range g.partialReasons {
+		if seen == reason {
+			return
+		}
+	}
+	g.partialReasons = append(g.partialReasons, reason)
 	if g.truncationReason == "" {
 		g.truncationReason = reason
 	}
@@ -1201,10 +1218,13 @@ func formatGrepEntryLine(relPrefix string, lineNo int, sep string, text string, 
 	return num + sep + display
 }
 
-func (g *grepState) scanOpenFile(f *os.File, fileSize int64, relDisplay string, isSingleFile bool) (isBinary bool, readErr error) {
+var errGrepBinary = errors.New("binary input contains NUL bytes")
+var errGrepDecode = errors.New("input cannot be decoded losslessly")
+
+func (g *grepState) scan(r io.Reader, relDisplay string, scanLimit int64, completeEOF func() bool) (sourceEncoding string, scanErr error) {
 	decoder, err := newTextStreamDecoder(g.sourceEncoding)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 	savedLen := g.outBuilder.Len()
 	savedJson := g.usedJsonBytes
@@ -1212,6 +1232,19 @@ func (g *grepState) scanOpenFile(f *os.File, fileSize int64, relDisplay string, 
 	savedTrunc := g.truncated
 	savedReason := g.truncationReason
 	savedStop := g.stopWalk
+	savedReasons := len(g.partialReasons)
+	defer func() {
+		if scanErr == nil {
+			return
+		}
+		g.outBuilder.Truncate(savedLen)
+		g.usedJsonBytes = savedJson
+		g.matches = savedMatches
+		g.truncated = savedTrunc
+		g.truncationReason = savedReason
+		g.stopWalk = savedStop
+		g.partialReasons = g.partialReasons[:savedReasons]
+	}()
 
 	type ctxLine struct {
 		lineNo int
@@ -1225,9 +1258,17 @@ func (g *grepState) scanOpenFile(f *os.File, fileSize int64, relDisplay string, 
 	lastEmittedLine := 0
 	fileMatched := false
 
-	emitter := &decodedLineEmitter{}
+	emitter := &decodedLineEmitter{omitTruncationSuffix: true}
 	onLine := func(lineNo int, text string) bool {
-		mStart, _, matched := g.findMatchFn(text)
+		if emitter.lastLineTruncated {
+			g.markSoftTruncated("max_line_bytes")
+		}
+		mStart, matched := -1, false
+		// Regex anchors and end-of-word assertions can match an artificial end
+		// of line. Only literals can safely match a retained prefix.
+		if !emitter.lastLineTruncated || !g.isRegex {
+			mStart, _, matched = g.findMatchFn(text)
+		}
 		if matched {
 			if g.matches >= maxGrepMatches {
 				g.triggerHardStop("max_matches")
@@ -1275,75 +1316,64 @@ func (g *grepState) scanOpenFile(f *os.File, fileSize int64, relDisplay string, 
 		return true
 	}
 
-	maxScanForFile := int64(maxGrepDirFileSize)
-	if isSingleFile {
-		maxScanForFile = maxGrepSingleFileSize
-	}
-	var fileBytesRead int64
+	var bytesRead int64
 	readBuf := make([]byte, 32<<10)
-	keepGoing := true
-
-	for keepGoing {
+	for !g.stopWalk {
 		if err := g.ctx.Err(); err != nil {
-			return false, err
+			return "", err
 		}
-		if g.bytesScanned >= maxGrepTotalScanBytes && !isSingleFile {
-			g.triggerHardStop("max_scan_bytes")
+		remaining := scanLimit - bytesRead
+		// At the exact byte limit, probe for natural EOF without decoding the
+		// extra byte. A cut in a multibyte character must never be flushed.
+		n, err := r.Read(readBuf[:min(int64(len(readBuf)), max(1, remaining))])
+		if err != nil && !errors.Is(err, io.EOF) {
+			return "", err
+		}
+		if remaining == 0 && n > 0 {
+			if relDisplay != "" && g.bytesScanned >= maxGrepTotalScanBytes {
+				g.triggerHardStop("max_scan_bytes")
+			} else {
+				g.markSoftTruncated("max_file_bytes")
+			}
 			break
 		}
-		if fileBytesRead >= maxScanForFile {
-			g.markSoftTruncated("max_file_bytes")
-			break
-		}
-		toRead := int64(len(readBuf))
-		if rem := maxScanForFile - fileBytesRead; rem < toRead {
-			toRead = rem
-		}
-		n, rerr := f.Read(readBuf[:toRead])
 		if n > 0 {
-			fileBytesRead += int64(n)
+			bytesRead += int64(n)
 			g.bytesScanned += int64(n)
 			decoded := decoder.Write(readBuf[:n])
-			if len(decoded) > 0 && !emitter.feedDecoded(decoded, onLine) {
-				keepGoing = false
+			if decoder.Warning() {
+				return decoder.SourceEncoding(), errGrepDecode
+			}
+			if !emitter.feedDecoded(decoded, onLine) {
+				break
 			}
 		}
-		if errors.Is(rerr, io.EOF) {
-			flushed := decoder.Flush()
-			if keepGoing && len(flushed) > 0 {
-				keepGoing = emitter.feedDecoded(flushed, onLine)
-			}
-			if keepGoing {
-				emitter.finish(onLine)
+		if errors.Is(err, io.EOF) {
+			if completeEOF == nil || completeEOF() {
+				flushed := decoder.Flush()
+				if decoder.Warning() {
+					return decoder.SourceEncoding(), errGrepDecode
+				}
+				if emitter.feedDecoded(flushed, onLine) {
+					emitter.finish(onLine)
+				}
 			}
 			break
 		}
-		if rerr != nil {
-			return false, rerr
-		}
 	}
-
 	if emitter.seenNullByte {
-		if !isSingleFile {
-			// Roll back any partial matches emitted from an earlier text preamble chunk
-			// before the NUL byte was encountered so directory grep silently skips binary files.
-			g.outBuilder.Truncate(savedLen)
-			g.usedJsonBytes = savedJson
-			g.matches = savedMatches
-			g.truncated = savedTrunc
-			g.truncationReason = savedReason
-			g.stopWalk = savedStop
-		}
-		return true, nil
+		return "", errGrepBinary
 	}
-	return false, nil
+	return decoder.SourceEncoding(), nil
 }
 
 func shouldSkipGrepSubdir(name string) bool {
 	return name == ".git" || name == "node_modules"
 }
 
-func (g *grepState) walkDirInRoot(root *os.Root, dirRel, dirAbs, displayPrefix string, depth int) error {
+// Both walk modes use a bounded directory read. A rooted walk keeps all
+// lstat/open operations on the original root handle, including descendants.
+func (g *grepState) walkDir(root *os.Root, dir, dirAbs, displayPrefix string, depth int) error {
 	if depth > maxGrepDepth {
 		g.markSoftTruncated("max_depth")
 		return nil
@@ -1351,15 +1381,37 @@ func (g *grepState) walkDirInRoot(root *os.Root, dirRel, dirAbs, displayPrefix s
 	if err := g.ctx.Err(); err != nil {
 		return err
 	}
-	dirFile, err := openRootFileNoSymlink(root, dirRel, dirAbs)
-	if err != nil {
+	if g.stopWalk {
 		return nil
 	}
-	entries, rerr := dirFile.ReadDir(-1)
+	limit := maxGrepEntries - g.entriesVisited
+	if limit == 0 {
+		g.markSoftTruncated("max_entries")
+		return nil
+	}
+	var dirFile *os.File
+	var err error
+	if root != nil {
+		dirFile, err = openRootFileNoSymlink(root, dir, dirAbs)
+	} else {
+		dirFile, err = os.Open(dirAbs)
+	}
+	if err != nil {
+		if !errors.Is(err, errPathForbidden) {
+			g.markSoftTruncated("directory_open_failed")
+		}
+		return nil
+	}
+	entries, readErr := dirFile.ReadDir(limit + 1)
 	_ = dirFile.Close()
-	if rerr != nil {
-		return nil
+	if readErr != nil && !errors.Is(readErr, io.EOF) {
+		g.markSoftTruncated("directory_read_failed")
 	}
+	if len(entries) > limit {
+		g.markSoftTruncated("max_entries")
+		entries = entries[:limit]
+	}
+	g.entriesVisited += len(entries)
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
 
 	for _, e := range entries {
@@ -1369,170 +1421,114 @@ func (g *grepState) walkDirInRoot(root *os.Root, dirRel, dirAbs, displayPrefix s
 		if g.stopWalk {
 			return nil
 		}
-		g.entriesVisited++
-		if g.entriesVisited > maxGrepEntries {
-			g.triggerHardStop("max_entries")
-			return nil
-		}
 		name := e.Name()
-		childRel := name
-		if dirRel != "." {
-			childRel = filepath.Join(dirRel, name)
-		}
+		child := filepath.Join(dir, name)
 		childAbs := filepath.Join(dirAbs, name)
 		childDisplay := name
 		if displayPrefix != "" {
 			childDisplay = displayPrefix + "/" + name
 		}
 
-		st, lerr := root.Lstat(childRel)
-		if lerr != nil {
+		var st os.FileInfo
+		if root != nil {
+			st, err = root.Lstat(child)
+		} else {
+			st, err = os.Lstat(childAbs)
+		}
+		if err != nil {
+			g.markSoftTruncated("entry_stat_failed")
 			continue
 		}
-		if isLink, jerr := isRootLinkOrJunction(root, childRel, st); jerr != nil || isLink {
+		if st.IsDir() && shouldSkipGrepSubdir(name) {
+			continue
+		}
+		var isLink bool
+		if root != nil {
+			isLink, err = isRootLinkOrJunction(root, child, st)
+		} else {
+			isLink, err = isLinkOrJunction(childAbs, st)
+		}
+		if err != nil {
+			g.markSoftTruncated("entry_stat_failed")
+			continue
+		}
+		if isLink {
 			continue
 		}
 		if st.IsDir() {
-			if shouldSkipGrepSubdir(name) {
-				continue
-			}
-			if err := g.walkDirInRoot(root, childRel, childAbs, childDisplay, depth+1); err != nil {
+			if err := g.walkDir(root, child, childAbs, childDisplay, depth+1); err != nil {
 				return err
 			}
 			continue
 		}
-		if !st.Mode().IsRegular() || st.Size() > maxGrepDirFileSize {
-			if st.Mode().IsRegular() && st.Size() > maxGrepDirFileSize {
-				g.markSoftTruncated("skipped_oversized_file")
-			}
+		if !st.Mode().IsRegular() {
+			continue
+		}
+		if st.Size() > maxGrepDirFileSize {
+			g.markSoftTruncated("skipped_oversized_file")
 			continue
 		}
 		if g.filesScanned >= maxGrepFiles {
 			g.triggerHardStop("max_files")
 			return nil
 		}
-		f, oerr := openRootFileNoSymlink(root, childRel, childAbs)
-		if oerr != nil {
+		if g.bytesScanned >= maxGrepTotalScanBytes {
+			g.triggerHardStop("max_scan_bytes")
+			return nil
+		}
+		var f *os.File
+		if root != nil {
+			f, err = openRootFileNoSymlink(root, child, childAbs)
+		} else {
+			f, err = os.Open(childAbs)
+		}
+		if err != nil {
+			if !errors.Is(err, errPathForbidden) {
+				g.markSoftTruncated("file_open_failed")
+			}
 			continue
 		}
-		fst, serr := f.Stat()
-		if serr != nil || !fst.Mode().IsRegular() {
+		fst, statErr := f.Stat()
+		if statErr != nil || !fst.Mode().IsRegular() {
 			_ = f.Close()
+			g.markSoftTruncated("entry_stat_failed")
 			continue
 		}
 		g.filesScanned++
-		_, scanErr := g.scanOpenFile(f, fst.Size(), filepath.ToSlash(childDisplay), false)
+		_, scanErr := g.scan(f, filepath.ToSlash(childDisplay), min(maxGrepDirFileSize, maxGrepTotalScanBytes-g.bytesScanned), nil)
 		_ = f.Close()
-		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
+		switch {
+		case scanErr == nil, errors.Is(scanErr, errGrepBinary):
+		case errors.Is(scanErr, context.Canceled), errors.Is(scanErr, context.DeadlineExceeded):
 			return scanErr
+		case errors.Is(scanErr, errGrepDecode):
+			g.markSoftTruncated("file_decode_failed")
+		default:
+			g.markSoftTruncated("file_read_failed")
 		}
 	}
 	return nil
 }
 
-func (g *grepState) walkDirOpenMode(dirAbs, displayPrefix string, depth int) error {
-	if depth > maxGrepDepth {
-		g.markSoftTruncated("max_depth")
-		return nil
-	}
-	if err := g.ctx.Err(); err != nil {
-		return err
-	}
-	entries, err := os.ReadDir(dirAbs)
-	if err != nil {
-		return nil
-	}
-	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
-
-	for _, e := range entries {
-		if err := g.ctx.Err(); err != nil {
-			return err
-		}
-		if g.stopWalk {
-			return nil
-		}
-		g.entriesVisited++
-		if g.entriesVisited > maxGrepEntries {
-			g.triggerHardStop("max_entries")
-			return nil
-		}
-		name := e.Name()
-		childAbs := filepath.Join(dirAbs, name)
-		childDisplay := name
-		if displayPrefix != "" {
-			childDisplay = displayPrefix + "/" + name
-		}
-
-		st, lerr := os.Lstat(childAbs)
-		if lerr != nil {
-			continue
-		}
-		if isLink, jerr := isLinkOrJunction(childAbs, st); jerr != nil || isLink {
-			continue
-		}
-		if st.IsDir() {
-			if shouldSkipGrepSubdir(name) {
-				continue
-			}
-			if err := g.walkDirOpenMode(childAbs, childDisplay, depth+1); err != nil {
-				return err
-			}
-			continue
-		}
-		if !st.Mode().IsRegular() || st.Size() > maxGrepDirFileSize {
-			if st.Mode().IsRegular() && st.Size() > maxGrepDirFileSize {
-				g.markSoftTruncated("skipped_oversized_file")
-			}
-			continue
-		}
-		if g.filesScanned >= maxGrepFiles {
-			g.triggerHardStop("max_files")
-			return nil
-		}
-		f, oerr := os.Open(childAbs)
-		if oerr != nil {
-			continue
-		}
-		fst, serr := f.Stat()
-		if serr != nil || !fst.Mode().IsRegular() {
-			_ = f.Close()
-			continue
-		}
-		g.filesScanned++
-		_, scanErr := g.scanOpenFile(f, fst.Size(), filepath.ToSlash(childDisplay), false)
-		_ = f.Close()
-		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
-			return scanErr
-		}
-	}
-	return nil
-}
-
-func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[string]any, int) {
-	if b.Offset != nil || b.Limit != nil || b.StartLine != nil || b.EndLine != nil || b.TailLines != nil || b.Hash != nil {
-		return map[string]any{"error": "grep cannot be combined with offset, limit, startLine, endLine, tailLines, or hash", "errorCode": "invalid_read_params"}, http.StatusBadRequest
-	}
-	if b.Text != nil && !*b.Text {
-		return map[string]any{"error": "grep cannot be combined with text:false", "errorCode": "invalid_read_params"}, http.StatusBadRequest
-	}
+func prepareGrep(ctx context.Context, b reqBody) (*grepState, map[string]any, int) {
 	pattern := *b.Grep
 	if len(pattern) == 0 {
-		return map[string]any{"error": "grep pattern must not be empty", "errorCode": "invalid_read_params"}, http.StatusBadRequest
+		return nil, map[string]any{"error": "grep pattern must not be empty", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 	}
 	if len(pattern) > maxGrepPatternBytes {
-		return map[string]any{"error": fmt.Sprintf("grep pattern exceeds %d bytes", maxGrepPatternBytes), "errorCode": "invalid_read_params"}, http.StatusBadRequest
+		return nil, map[string]any{"error": fmt.Sprintf("grep pattern exceeds %d bytes", maxGrepPatternBytes), "errorCode": "invalid_read_params"}, http.StatusBadRequest
 	}
 	contextLines := 0
 	if b.ContextLines != nil {
 		if *b.ContextLines < 0 || *b.ContextLines > maxGrepContextLines {
-			return map[string]any{"error": fmt.Sprintf("contextLines must be between 0 and %d", maxGrepContextLines), "errorCode": "invalid_read_params"}, http.StatusBadRequest
+			return nil, map[string]any{"error": fmt.Sprintf("contextLines must be between 0 and %d", maxGrepContextLines), "errorCode": "invalid_read_params"}, http.StatusBadRequest
 		}
 		contextLines = *b.ContextLines
 	}
 	maxOut := maxPagedReadBytes
 	if b.MaxBytes != nil {
 		if *b.MaxBytes < 1 || *b.MaxBytes > maxPagedReadBytes {
-			return map[string]any{"error": fmt.Sprintf("maxBytes must be between 1 and %d", maxPagedReadBytes), "errorCode": "invalid_read_params"}, http.StatusBadRequest
+			return nil, map[string]any{"error": fmt.Sprintf("maxBytes must be between 1 and %d", maxPagedReadBytes), "errorCode": "invalid_read_params"}, http.StatusBadRequest
 		}
 		maxOut = *b.MaxBytes
 	}
@@ -1542,7 +1538,7 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 	}
 	normalized, err := normalizeSourceEncoding(source)
 	if err != nil {
-		return map[string]any{"error": err.Error(), "errorCode": "invalid_source_encoding"}, http.StatusBadRequest
+		return nil, map[string]any{"error": err.Error(), "errorCode": "invalid_source_encoding"}, http.StatusBadRequest
 	}
 
 	isRegex := b.IsRegex != nil && *b.IsRegex
@@ -1556,7 +1552,7 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 		}
 		re, rerr := regexp.Compile(expr)
 		if rerr != nil {
-			return map[string]any{"error": "invalid grep regex: " + rerr.Error(), "errorCode": "invalid_regex"}, http.StatusBadRequest
+			return nil, map[string]any{"error": "invalid grep regex: " + rerr.Error(), "errorCode": "invalid_regex"}, http.StatusBadRequest
 		}
 		findMatchFn = func(line string) (int, int, bool) {
 			loc := re.FindStringIndex(line)
@@ -1576,7 +1572,7 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 	} else {
 		re, rerr := regexp.Compile("(?i)" + regexp.QuoteMeta(pattern))
 		if rerr != nil {
-			return map[string]any{"error": "invalid grep pattern: " + rerr.Error(), "errorCode": "invalid_regex"}, http.StatusBadRequest
+			return nil, map[string]any{"error": "invalid grep pattern: " + rerr.Error(), "errorCode": "invalid_regex"}, http.StatusBadRequest
 		}
 		findMatchFn = func(line string) (int, int, bool) {
 			loc := re.FindStringIndex(line)
@@ -1585,6 +1581,36 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 			}
 			return loc[0], loc[1], true
 		}
+	}
+
+	return &grepState{
+		ctx: ctx, sourceEncoding: normalized, findMatchFn: findMatchFn,
+		isRegex: isRegex, contextLines: contextLines, maxOut: maxOut,
+	}, nil, 0
+}
+
+func (g *grepState) result() map[string]any {
+	res := map[string]any{
+		"matches": g.matches, "filesScanned": g.filesScanned, "truncated": g.truncated,
+		"complete": !g.truncated, "encoding": "utf8", "content": g.outBuilder.String(),
+	}
+	if g.truncationReason != "" {
+		res["truncationReason"] = g.truncationReason
+		res["partialReasons"] = g.partialReasons
+	}
+	return res
+}
+
+func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[string]any, int) {
+	if b.Offset != nil || b.Limit != nil || b.StartLine != nil || b.EndLine != nil || b.TailLines != nil || b.Hash != nil {
+		return map[string]any{"error": "grep cannot be combined with offset, limit, startLine, endLine, tailLines, or hash", "errorCode": "invalid_read_params"}, http.StatusBadRequest
+	}
+	if b.Text != nil && !*b.Text {
+		return map[string]any{"error": "grep cannot be combined with text:false", "errorCode": "invalid_read_params"}, http.StatusBadRequest
+	}
+	state, errPayload, status := prepareGrep(ctx, b)
+	if status != 0 {
+		return errPayload, status
 	}
 
 	st, errPayload, status := lstatTargetBeforeOpen(cfg, p)
@@ -1601,15 +1627,6 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 	}
 	defer release()
 
-	state := &grepState{
-		ctx:            ctx,
-		cfg:            cfg,
-		sourceEncoding: normalized,
-		findMatchFn:    findMatchFn,
-		contextLines:   contextLines,
-		maxOut:         maxOut,
-	}
-
 	if st.Mode().IsRegular() {
 		f, oerr := openInRootNoSymlink(cfg, p)
 		if oerr != nil {
@@ -1624,15 +1641,18 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 			return map[string]any{"error": fmt.Sprintf("%s is not a regular file", p), "errorCode": "not_regular_file"}, http.StatusBadRequest
 		}
 		state.filesScanned = 1
-		isBinary, scanErr := state.scanOpenFile(f, fst.Size(), "", true)
+		sourceEncoding, scanErr := state.scan(f, "", maxGrepSingleFileSize, nil)
 		if errors.Is(scanErr, context.Canceled) || errors.Is(scanErr, context.DeadlineExceeded) {
 			return map[string]any{"error": "grep canceled: " + scanErr.Error()}, 499
 		}
+		if errors.Is(scanErr, errGrepBinary) {
+			return map[string]any{"error": "binary file contains NUL bytes; cannot grep binary file", "errorCode": "binary_file", "path": p}, http.StatusUnsupportedMediaType
+		}
+		if errors.Is(scanErr, errGrepDecode) {
+			return map[string]any{"error": fmt.Sprintf("file is not valid %s; specify sourceEncoding (e.g. gbk) or use a raw read", sourceEncoding), "errorCode": "text_decode_failed", "path": p}, http.StatusUnsupportedMediaType
+		}
 		if scanErr != nil {
 			return map[string]any{"error": fmt.Sprintf("cannot read %s: %v", p, scanErr)}, http.StatusInternalServerError
-		}
-		if isBinary {
-			return map[string]any{"error": "binary file contains NUL bytes; cannot grep binary file", "errorCode": "binary_file", "path": p}, http.StatusUnsupportedMediaType
 		}
 	} else {
 		var walkErr error
@@ -1641,26 +1661,17 @@ func handleReadGrep(ctx context.Context, cfg *config, p string, b reqBody) (map[
 			if rerr != nil {
 				return map[string]any{"error": rerr.Error(), "errorCode": "path_forbidden"}, http.StatusForbidden
 			}
-			walkErr = state.walkDirInRoot(root, rel, p, "", 0)
+			walkErr = state.walkDir(root, rel, p, "", 0)
 		} else {
-			walkErr = state.walkDirOpenMode(p, "", 0)
+			walkErr = state.walkDir(nil, p, p, "", 0)
 		}
 		if errors.Is(walkErr, context.Canceled) || errors.Is(walkErr, context.DeadlineExceeded) {
 			return map[string]any{"error": "grep canceled: " + walkErr.Error()}, 499
 		}
 	}
 
-	res := map[string]any{
-		"path":         p,
-		"grep":         pattern,
-		"matches":      state.matches,
-		"filesScanned": state.filesScanned,
-		"truncated":    state.truncated,
-		"encoding":     "utf8",
-		"content":      state.outBuilder.String(),
-	}
-	if state.truncationReason != "" {
-		res["truncationReason"] = state.truncationReason
-	}
+	res := state.result()
+	res["path"] = p
+	res["grep"] = *b.Grep
 	return res, http.StatusOK
 }

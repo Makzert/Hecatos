@@ -47,14 +47,21 @@ func registerResultHandlers(mux *http.ServeMux, cfg *config, auth func(http.Resp
 				if body.Section != nil {
 					section = *body.Section
 				}
-				var offset, limit int64
-				if body.Offset != nil {
-					offset = *body.Offset
+				switch {
+				case body.Grep != nil:
+					result, status = cfg.journal.resultSearch(r.Context(), cfg, *body.ResultId, section, body)
+				case body.IsRegex != nil || body.CaseSensitive != nil || body.ContextLines != nil:
+					result, status = map[string]any{"errorCode": "invalid_read_params", "error": "isRegex, caseSensitive, and contextLines require grep"}, http.StatusBadRequest
+				default:
+					var offset, limit int64
+					if body.Offset != nil {
+						offset = *body.Offset
+					}
+					if body.Limit != nil {
+						limit = *body.Limit
+					}
+					result, status = cfg.journal.resultRead(*body.ResultId, section, offset, limit)
 				}
-				if body.Limit != nil {
-					limit = *body.Limit
-				}
-				result, status = cfg.journal.resultRead(*body.ResultId, section, offset, limit)
 			}
 			writeJSON(w, status, result)
 		})

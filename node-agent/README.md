@@ -5,8 +5,8 @@ Hecatos 设备网络的成员端：**大脑（模型、路由、策略）全部�
 源码职责分区见 [架构说明](../ARCHITECTURE.md)，当前版本实际支持的工具、部署前提与限制见 [功能清单](../FEATURES.md)。
 
 ```text
-┌─ pi（控制平面）────────────────┐      ┌─ 成员设备 ────────────────────────┐
-│ Pi Orchestrator + Gateway       │ HTTP │ Node Runtime（单进程 Go 二进制）   │
+┌─ Hecatos（控制平面）────────────┐      ┌─ 成员设备 ────────────────────────┐
+│ Hecatos Orchestrator + Gateway  │ HTTP │ Node Runtime（单进程 Go 二进制）   │
 │   node_exec / node_read         │ token│   exec / read / write / edit      │
 │   node_image / node_video       │──────►   fs / transfer-v2 / media        │
 │   node_session / node_bg (+I/O) │      │   sessions / bg / job / health    │
@@ -17,7 +17,7 @@ Hecatos 设备网络的成员端：**大脑（模型、路由、策略）全部�
 
 ## 新机器一行命令接入（邀请码）
 
-控制端（本机）在 Pi 里：
+控制端（本机）在 Hecatos CLI 里：
 
 ```text
 /onboard start             # 启动局域网 bootstrap server（默认 :9200）；装了 gateway-bootstrap 可跳过
@@ -52,11 +52,11 @@ powershell -ExecutionPolicy Bypass -Command "..."   # 由 /onboard invite 或 ga
 | 文件 | 位置 | 作用 |
 |---|---|---|
 | `main.go` + `http_server.go` + 同包模块 | 每台远端机器 | **Go 版执行端（唯一实现）**；构建为 `node-agent-{linux,darwin,windows}-{amd64,arm64}[.exe]` |
-| `gateway-bootstrap/` | 控制端常驻 | 独立 Go 引导守护进程（默认 `--port 8888`，可配置端口），支持 Pi 离线时接纳新设备 |
+| `gateway-bootstrap/` | 控制端常驻 | 独立 Go 引导守护进程（默认 `--port 8888`，可配置端口），支持控制面离线时接纳新设备 |
 | `build-all.sh` + `scripts/sign-update.mjs` | — | 构建 6 平台二进制（注入 `-X main.buildSeq`）并支持构建期通过 `HECATOS_OFFLINE_SIGNING_KEY_FILE` 离线签发 v3 `.sig` sidecar |
 | `install.sh` / `install.ps1` | — | Unix / Windows 一键接入脚本模板 |
-| `../control-plane/node-gateway.ts` | `../control-plane/` | Pi 扩展入口，注册 17 个 `node_*` 工具、`session_wait`、`/nodes` 与 `/onboard` |
-| `nodes.json` | `~/.pi/agent/nodes.json` | 控制平面节点配置（优先级：`$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json`；仅当显式设置 `HECATOS_ALLOW_CWD_NODES_CONFIG=1` 时才回退读取 `<项目>/.pi/nodes.json`） |
+| `../control-plane/node-gateway.ts` | `../control-plane/` | Hecatos 网关组合入口，注册 `node_*` 工具、`session_wait`、`/nodes` 与 `/onboard` |
+| `nodes.json` | `~/.pi/agent/nodes.json` | 控制平面节点配置（优先级：`$HECATOS_NODES_CONFIG` → `$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json`；仅当显式设置 `HECATOS_ALLOW_CWD_NODES_CONFIG=1` 时才回退读取 `<项目>/.pi/nodes.json`） |
 
 ## 快速开始（手工启动）
 
@@ -172,7 +172,7 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 | `POST /command/list` | `{ streamId, fromSeq?, toSeq? }` | `{ streamId, headSeq, commands: [...] }` |
 | `POST /command/reconcile` | `{ commandId, reconcileStatus: canceled\|failed, expectedStatus?, reason? }` | 人工核对中断命令（禁止伪造 `succeeded`） |
 | `POST /result/status` | `{ resultId }` | `{ resultId, state, totalBytes, contentHash, captureComplete, ... }` |
-| `POST /result/read` | `{ resultId, section?, offset?, limit? }` | `{ resultId, section, offset, data, encoding, nextOffset, eof, totalBytes, state }` |
+| `POST /result/read` | `{ resultId, section?, offset?, limit? }` 或 `{ resultId, section?, grep, isRegex?, caseSensitive?, contextLines?, maxBytes? }` | 分页正文含 `nextOffset`；搜索返回 `matches`、`complete`、`partialReasons` 和有界内容 |
 | `POST /media/ticket` | `{ path }` | 签发 5 分钟短期票证与本机可访问地址 |
 | `GET/HEAD /media?ticket=...` | — | 凭票证流式输出（支持 Range） |
 | `POST /update` | `{ path, sha256, targetVersion?, targetBuildSeq?, signature?, queueWaitMs? }` | 校验已上传新二进制（配置 `--update-pubkey`/`HECATOS_UPDATE_PUBKEY` 时强制要求合法 `targetVersion` 与正整数 `targetBuildSeq >= 1`、校验 `"hecatos-node-agent-update-v3\n<sha256>\n<os>/<arch>\n<targetVersion>\n<targetBuildSeq>"` 的 Ed25519 `signature`，并基于 SQLite `update_watermarks` 单调高水位 `(major, minor, patch, build_seq)` 拒绝任何降级或同序号重放，成功后才推进水位；单文件描述符无跟随防符号链接哈希与暂存）并排空后原子替换重启 |
@@ -228,9 +228,11 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 
 同 `commandId` 若携带不同请求体（`requestHash` 不一致），统一返回 HTTP `409 request_hash_mismatch`，绝不静默复用旧结果。
 
-## 持久结果与按需分页（`persistent-results-v1`）
+## 持久结果与按需搜索、分页（`persistent-results-v1`、`result-grep-v1`）
 
 - 所有命令输出从采集源头同步落盘至 SQLite `result_objects`/`result_chunks`，内存预览采用全局 64 MiB `bgTailBytes` 预算 + 4 KiB 不可变 `headPreview` + 24 KiB 终态内联窗口，并在截断时内联展示 `resultRef` 分页指引。
+- `result-grep-v1` 在既有持久结果分块上按请求 Context 扫描。每批分块有界读取并在匹配前释放 SQLite rows，初始 section 长度固定；collecting、incomplete 和缺失分块均返回 partial 状态，不会把断开的末行当完整结果。Gateway 在 `node_read({ resultRef, grep })` 通过 capability 门控搜索，旧节点提示按游标分页。
+- `read-completeness-v1` 通告目录 grep 解码、文件访问和输出截断的部分结果原因；旧节点的完整性保持 unknown。
 - Gateway 强制 32 KiB 模型上下文预算；超出部分返回 `resultMode: "reference"` 与稳定 `resultRef: { id }`（同时在头尾预览不超预算时内联呈现头尾摘要 + `resultRef` 指引），按需通过 `/result/read` 分页拉取。
 - 按完成顺序保留前台 512 条、BG 256 条、观察 256 条，独立总字节预算 `--result-budget-bytes`（默认 1 GiB），每分钟与发布时自动回收旧终态分块（保留 `expired` 元信息，返回 `410 result_expired`，不删除命令身份）。
 - `journal-epoch-v1` 在 `/health` 与命令查询中通告稳定 `journalEpoch`（同库重启不变，换库变更），恢复请求通过 `x-hecatos-journal-epoch` 请求头防跨库误派。

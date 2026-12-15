@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -187,6 +188,67 @@ func TestResultPagesAreLosslessForEscapesAndBinary(t *testing.T) {
 	}
 	if got := readResultBytes(t, j, c.id, "stdout"); !bytes.Equal(got, data) {
 		t.Fatalf("paging changed output: %d != %d", len(got), len(data))
+	}
+}
+
+func TestPersistentResultGrepReportsCompleteAndCollectingSections(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+
+	capture := j.capture("command", "grep-ready", "foreground")
+	if _, err := capture.writer("stdout").Write([]byte("first\nNEEDLE ready\nlast\n")); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := j.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = j.finalResult(tx, "command", "grep-ready", "foreground", "succeeded", map[string]any{"status": "done"}, true); err != nil {
+		_ = tx.Rollback()
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	pattern := "NEEDLE"
+	request := reqBody{Grep: &pattern}
+	result, status := j.resultSearch(context.Background(), &config{journal: j}, capture.id, "stdout", request)
+	if status != http.StatusOK || result["complete"] != true || result["matches"] != 1 || !strings.Contains(result["content"].(string), "2: NEEDLE ready") {
+		t.Fatalf("ready result search = %d %#v", status, result)
+	}
+
+	partial := j.capture("command", "grep-collecting", "foreground")
+	if _, err := partial.writer("stdout").Write([]byte("NEEDLE unfinished")); err != nil {
+		t.Fatal(err)
+	}
+	result, status = j.resultSearch(context.Background(), &config{journal: j}, partial.id, "stdout", request)
+	if status != http.StatusOK || result["complete"] != false || result["matches"] != 0 || !result["truncated"].(bool) {
+		t.Fatalf("collecting result must not flush an unfinished final line: %d %#v", status, result)
+	}
+}
+
+func TestResultSectionSearchReaderClosesRowsAfterScanFailure(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+	capture := j.capture("command", "grep-bad-offset", "foreground")
+	if _, err = j.db.Exec(`INSERT INTO result_chunks(result_id,section,byte_offset,data) VALUES(?,?,?,?)`, capture.id, "stdout", 0.5, []byte("payload")); err != nil {
+		t.Fatal(err)
+	}
+	reader := &resultSectionSearchReader{ctx: context.Background(), db: j.db, id: capture.id, section: "stdout", end: 100}
+	if _, err = reader.Read(make([]byte, 32)); err == nil {
+		t.Fatal("fractional SQLite offset should fail scanning into int64")
+	} else if errors.Is(err, io.EOF) {
+		t.Fatal("fractional SQLite offset was filtered out before Rows.Scan")
+	}
+	var count int
+	if err = j.db.QueryRow(`SELECT COUNT(*) FROM result_chunks WHERE result_id=?`, capture.id).Scan(&count); err != nil {
+		t.Fatalf("scan failure retained a SQLite row or transaction: %v", err)
 	}
 }
 

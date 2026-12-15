@@ -379,6 +379,54 @@ func TestStreamingGrepSingleFileAndDirectorySandbox(t *testing.T) {
 	}
 }
 
+func TestGrepDecodeFailureAndTruncationAreExplicit(t *testing.T) {
+	dir := t.TempDir()
+	invalid := filepath.Join(dir, "invalid.txt")
+	if err := os.WriteFile(invalid, []byte("MATCH visible\ninvalid \xf0\x9f\x92"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config{token: "tok"}
+	srv := handler(cfg, time.Now())
+	code, payload := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": invalid, "grep": "MATCH", "sourceEncoding": "utf8"})
+	if code != http.StatusUnsupportedMediaType || payload["errorCode"] != "text_decode_failed" {
+		t.Fatalf("single-file grep must fail closed on malformed UTF-8, got %d %#v", code, payload)
+	}
+
+	tree := filepath.Join(dir, "tree")
+	if err := os.Mkdir(tree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "invalid.txt"), []byte("MATCH visible\ninvalid \xf0\x9f\x92"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(tree, "clean.txt"), []byte("MATCH clean\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, payload = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": tree, "grep": "MATCH", "isRegex": true, "sourceEncoding": "utf8"})
+	if code != http.StatusOK || payload["complete"] != false || payload["truncated"] != true {
+		t.Fatalf("directory grep should disclose malformed files, got %d %#v", code, payload)
+	}
+	if payload["matches"] != float64(1) || !strings.Contains(payload["content"].(string), "clean.txt:1: MATCH") || strings.Contains(payload["content"].(string), "invalid.txt") {
+		t.Fatalf("malformed file output should roll back while clean file matches remain: %#v", payload)
+	}
+
+	longTree := filepath.Join(dir, "long-tree")
+	if err := os.Mkdir(longTree, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(longTree, "long.txt"), []byte(strings.Repeat("x", maxStreamingLineBuf)+"MATCH_AFTER_TRUNCATION\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, payload = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": longTree, "grep": "MATCH", "isRegex": true, "sourceEncoding": "utf8"})
+	if code != http.StatusOK || payload["complete"] != false || payload["truncated"] != true {
+		t.Fatalf("directory grep should disclose partial files, got %d %#v", code, payload)
+	}
+	partialReasons, _ := payload["partialReasons"].([]any)
+	if strings.Contains(payload["content"].(string), "MATCH_AFTER_TRUNCATION") || len(partialReasons) == 0 || partialReasons[0] != "max_line_bytes" {
+		t.Fatalf("truncated line suffix must not participate in matching and must be disclosed: %#v", payload)
+	}
+}
+
 func TestSqliteFullWalTruncationFailOpenAndFsRmEscapeHatch(t *testing.T) {
 	j, err := openCommandJournal(t.TempDir())
 	if err != nil {

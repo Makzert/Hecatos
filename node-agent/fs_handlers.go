@@ -163,11 +163,12 @@ func handleReadWithContext(ctx context.Context, cfg *config, b reqBody) (map[str
 		res, st := handleReadGrep(ctx, cfg, p, b)
 		return res, st, true
 	}
-	if b.StartLine != nil || b.EndLine != nil || b.TailLines != nil || b.MaxBytes != nil {
+	textMode := b.Text != nil && *b.Text || b.Text == nil && b.SourceEncoding != nil
+	textBytePage := textMode && (b.Offset != nil || b.Limit != nil)
+	if b.StartLine != nil || b.EndLine != nil || b.TailLines != nil || (b.MaxBytes != nil && !textBytePage) {
 		res, st := handleReadStreamingLines(ctx, cfg, p, b)
 		return res, st, true
 	}
-	textMode := b.Text != nil && *b.Text || b.Text == nil && b.SourceEncoding != nil
 	if textMode {
 		source := "auto"
 		if b.SourceEncoding != nil {
