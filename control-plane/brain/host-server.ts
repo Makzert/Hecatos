@@ -7,6 +7,7 @@ import {
   handleSharedGatewayRoutes,
   isHostAllowedForRequest,
   isOriginAllowed,
+  isWildcardCorsOrigin,
   matchesBearer,
   parseRequestUrl,
   resolveCorsOrigin,
@@ -42,6 +43,7 @@ import {
   reconcileMcpOperationByOperator,
 } from "./mcp-fencing.ts";
 import { StageCommitUnavailableError } from "./stage-store.ts";
+import { dispatchProviderRoute } from "./provider-management.ts";
 
 export interface BrainHostServerHost {
   readonly options: {
@@ -102,6 +104,9 @@ export interface BrainHostServerHost {
   configure(sessionId: string, changes: Record<string, any>): Promise<Record<string, any>>;
   clearQueue(sessionId: string, operationId?: string): Promise<unknown>;
   catalog(): Promise<unknown>;
+  providerStatus?(): Promise<unknown>;
+  setProviderApiKey?(providerId: string, apiKey: string): Promise<void>;
+  deleteProviderCredential?(providerId: string): Promise<"deleted" | "missing" | "wrong_type">;
 }
 
 export {
@@ -241,7 +246,8 @@ export function createBrainHostServer(
   }
 
   const requestListener = async (request: IncomingMessage, response: ServerResponse) => {
-    const corsOrigin = resolveCorsOrigin(request, options.corsOrigin);
+    const hasBearerToken = Boolean(bearerToken);
+    const corsOrigin = resolveCorsOrigin(request, options.corsOrigin, { hasBearerToken });
     const corsHeaders = buildCorsHeaders(corsOrigin);
 
     const send = (status: number, value: unknown, extraHeaders?: Record<string, string>) => {
@@ -250,18 +256,18 @@ export function createBrainHostServer(
       response.end(JSON.stringify(value));
     };
 
-    if (!isOriginAllowed(request, options.corsOrigin)) {
+    if (!isOriginAllowed(request, options.corsOrigin, { hasBearerToken })) {
       send(
         403,
         { error: "forbidden_origin", message: "Origin header is not allowed" },
-        options.corsOrigin !== "*" ? { vary: "Origin" } : undefined,
+        !isWildcardCorsOrigin(options.corsOrigin) ? { vary: "Origin" } : undefined,
       );
       return;
     }
 
     if (
       !isHostAllowedForRequest(request, {
-        hasBearerToken: Boolean(bearerToken),
+        hasBearerToken,
         configuredOrigin: options.corsOrigin,
       })
     ) {
@@ -397,6 +403,23 @@ export function createBrainHostServer(
       });
       if (handledGatewayRoute) return;
 
+      if (request.method === "GET" && url.pathname === "/providers") {
+        const result = await dispatchProviderRoute(request.method, url.pathname, host);
+        if (result) send(result.status, result.body);
+        return;
+      }
+
+      if (request.method === "POST" && (url.pathname === "/providers/set" || url.pathname === "/providers/delete")) {
+        const body = await readJsonObject(request, (status, value) => {
+          const error = value && typeof value === "object" && "error" in value ? (value as any).error : "invalid_request";
+          send(status, { error: typeof error === "string" ? error : "invalid_request" });
+        }, { invalidJsonEnvelope: "simple" });
+        if (!body) return;
+        const result = await dispatchProviderRoute(request.method, url.pathname, host, body);
+        if (result) send(result.status, result.body);
+        return;
+      }
+
       if (request.method === "GET" && url.pathname === "/sessions") {
         const includeSubagents =
           url.searchParams.get("includeSubagents") === "1" || url.searchParams.get("includeSubagents") === "true";
@@ -511,14 +534,15 @@ export function createBrainHostServer(
         }
 
         if (request.method === "POST" && session[2] === "input") {
-          const input = await readJsonObject(request, send, { invalidJsonEnvelope: "detailed" });
+          const rejectInput = (status: number, value: any) => send(status, { ...value, admission: "rejected" });
+          const input = await readJsonObject(request, rejectInput, { invalidJsonEnvelope: "detailed" });
           if (!input) return;
           if (typeof input.text !== "string" || typeof input.operationId !== "string" || !input.operationId) {
-            send(400, { error: "text and stable operationId required" });
+            rejectInput(400, { error: "text and stable operationId required" });
             return;
           }
           if (input.lane !== undefined && !["steer", "followUp"].includes(input.lane)) {
-            send(400, { error: "invalid input lane" });
+            rejectInput(400, { error: "invalid input lane" });
             return;
           }
           await host.admit(id, input.text, input.operationId, input.timestamp, input.lane, input.images);

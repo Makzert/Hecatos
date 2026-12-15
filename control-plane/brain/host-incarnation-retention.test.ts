@@ -12,7 +12,11 @@ import { createAssistantMessageEventStream, ModelsError } from "@earendil-works/
 import type { NodeConfig } from "../gateway/node-client.ts";
 import { setNodesConfigProvider } from "../gateway/nodes-config.ts";
 import { bgRetentionHoldId } from "../gateway/watchers/bg-format.ts";
-import { appendUntrustedRemoteEventRule, UNTRUSTED_REMOTE_EVENT_RULE } from "../hecatos-context.ts";
+import {
+  assembleHecatosSystemPrompt,
+  SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE,
+  UNTRUSTED_REMOTE_EVENT_RULE,
+} from "../hecatos-context.ts";
 import { getSharedGatewayServices } from "../node-gateway.ts";
 import { waitForCondition } from "../test-helpers/async.ts";
 import {
@@ -1139,7 +1143,7 @@ test("N6 ManagedBrainHost delivers UNTRUSTED_REMOTE_EVENT_RULE on custom, empty,
   await host.start();
   t.after(() => host.stop());
 
-  // 1) Custom systemPrompt -> live prompt includes UNTRUSTED_REMOTE_EVENT_RULE, Raft config stays raw.
+  // 1) Custom systemPrompt -> live prompt includes orchestrator platform rules (tailored to tools: []) + UNTRUSTED_REMOTE_EVENT_RULE, while Raft config stays raw.
   const customSid = await host.createSession({ model: TEST_MODEL, tools: [], systemPrompt: "Custom analyst prompt." }, "n6-custom");
   await host.admit(customSid, "hi custom", "op-n6-custom", 10);
   await waitFor(() => seenTurns.some((x) => x.sessionId === customSid) && !host.sessions.get(customSid)?.session.isStreaming);
@@ -1147,34 +1151,81 @@ test("N6 ManagedBrainHost delivers UNTRUSTED_REMOTE_EVENT_RULE on custom, empty,
   assert.equal(customView.config.systemPrompt, "Custom analyst prompt.");
   assert.equal(
     seenTurns.find((x) => x.sessionId === customSid)?.systemPrompt,
-    appendUntrustedRemoteEventRule("Custom analyst prompt."),
+    assembleHecatosSystemPrompt({ basePrompt: "Custom analyst prompt.", role: "orchestrator", activeTools: [] }),
   );
 
-  // configure() updates Raft raw and updates live formatted prompt!
-  const configured = await host.configure(customSid, { systemPrompt: "Reconfigured prompt." });
+  // configure() updates Raft raw and updates live formatted prompt (including tool-tailored platform rules)!
+  const configured = await host.configure(customSid, {
+    systemPrompt: "Reconfigured prompt.",
+    tools: ["node_exec", "session_wait"],
+  });
   assert.equal(configured.systemPrompt, "Reconfigured prompt.");
   await host.admit(customSid, "hi reconfigured", "op-n6-reconf", 20);
   await waitFor(() => seenTurns.filter((x) => x.sessionId === customSid).length >= 2 && !host.sessions.get(customSid)?.session.isStreaming);
+  const reconfiguredDelivered = seenTurns.filter((x) => x.sessionId === customSid)[1]?.systemPrompt ?? "";
   assert.equal(
-    seenTurns.filter((x) => x.sessionId === customSid)[1]?.systemPrompt,
-    appendUntrustedRemoteEventRule("Reconfigured prompt."),
+    reconfiguredDelivered,
+    assembleHecatosSystemPrompt({
+      basePrompt: "Reconfigured prompt.",
+      role: "orchestrator",
+      activeTools: ["node_exec", "session_wait"],
+    }),
   );
+  assert.match(reconfiguredDelivered, /use `node_\*` tools/);
+  assert.match(reconfiguredDelivered, /session_wait/);
 
-  // 2) Empty systemPrompt -> live prompt delivers UNTRUSTED_REMOTE_EVENT_RULE, Raft config stays "".
+  // 2) Empty systemPrompt -> live prompt delivers orchestrator platform rules + UNTRUSTED_REMOTE_EVENT_RULE, Raft config stays "".
   const emptySid = await host.createSession({ model: TEST_MODEL, tools: [], systemPrompt: "" }, "n6-empty");
   await host.admit(emptySid, "hi empty", "op-n6-empty", 30);
   await waitFor(() => seenTurns.some((x) => x.sessionId === emptySid) && !host.sessions.get(emptySid)?.session.isStreaming);
   assert.equal((await store.recoveryView(emptySid)).config.systemPrompt, "");
-  assert.equal(seenTurns.find((x) => x.sessionId === emptySid)?.systemPrompt, UNTRUSTED_REMOTE_EVENT_RULE);
+  assert.equal(
+    seenTurns.find((x) => x.sessionId === emptySid)?.systemPrompt,
+    assembleHecatosSystemPrompt({ basePrompt: "", role: "orchestrator", activeTools: [] }),
+  );
 
-  // 3) Subagent session (including default and custom subagent prompt) delivers UNTRUSTED_REMOTE_EVENT_RULE.
+  // 2b) Default session dynamically re-tailors tool guidance when configure({ tools }) shrinks/expands tools.
+  const defaultSid = await host.createSession({ model: TEST_MODEL }, "n6-default-tools");
+  assert.match(host.sessions.get(defaultSid)!.session.systemPrompt, /session_wait/);
+  await host.configure(defaultSid, { tools: ["node_status"] });
+  assert.match(host.sessions.get(defaultSid)!.session.systemPrompt, /use `node_\*` tools/);
+  assert.doesNotMatch(host.sessions.get(defaultSid)!.session.systemPrompt, /session_wait|node_bg action=cancel|`subagent`/);
+
+  // 3) Subagent session delivers SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE without orchestrator platform rules, and configure() rejects subagents.
   const subSid = `subagent-${"a".repeat(32)}`;
   await host.createSession({ model: TEST_MODEL, tools: [] }, subSid);
   const subView = await store.recoveryView(subSid);
-  assert.ok(String(subView.config.systemPrompt ?? "").includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  assert.ok(String(subView.config.systemPrompt ?? "").includes(SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE));
+  await assert.rejects(
+    () => host.configure(subSid, { systemPrompt: "Tampered subagent prompt" }),
+    /subagent session configuration is immutable/,
+  );
   await host.admit(subSid, "inspect node", "op-n6-sub", 40);
   await waitFor(() => seenTurns.some((x) => x.sessionId === subSid) && !host.sessions.get(subSid)?.session.isStreaming);
-  assert.ok(seenTurns.find((x) => x.sessionId === subSid)?.systemPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  const deliveredSubPrompt = seenTurns.find((x) => x.sessionId === subSid)?.systemPrompt ?? "";
+  assert.ok(deliveredSubPrompt.includes(SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE));
+  assert.ok(!deliveredSubPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  assert.doesNotMatch(deliveredSubPrompt, /## Hecatos identity and remote-work rules/);
+
+  // 3b) Pre-existing persisted session with legacy "current Pi main Agent" built-in identity upgrades live prompt to Hecatos while keeping Raft config raw.
+  const legacyPromptRaw = [
+    "Use the remote Node tools to carry out the user's task.",
+    "",
+    "## Hecatos identity and remote-work rules",
+    "",
+    "You are the Orchestrator (the current Pi main Agent). Keep these layers distinct:",
+    "- `orchestratorSessionId`: this original Pi conversation, which receives final callbacks.",
+  ].join("\n");
+  const legacySid = "n6-legacy-pi-identity";
+  await store.createSession(legacySid, { cwd: process.cwd(), model: TEST_MODEL, tools: [], systemPrompt: legacyPromptRaw }, host.runtime.ownerToken!);
+  await host.admit(legacySid, "who are you?", "op-n6-legacy", 45);
+  await waitFor(() => seenTurns.some((x) => x.sessionId === legacySid) && !host.sessions.get(legacySid)?.session.isStreaming);
+  assert.equal((await store.recoveryView(legacySid)).config.systemPrompt, legacyPromptRaw);
+  const deliveredLegacyPrompt = seenTurns.find((x) => x.sessionId === legacySid)?.systemPrompt ?? "";
+  assert.match(deliveredLegacyPrompt, /You are Hecatos \(the main Hecatos Orchestrator Agent\)\./);
+  assert.match(deliveredLegacyPrompt, /this main Hecatos conversation/);
+  assert.doesNotMatch(deliveredLegacyPrompt, /current Pi main Agent|original Pi conversation/);
+  assert.ok(deliveredLegacyPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
 
   // 4) Host takeover commits brain-takeover and delivers it unwrapped (not wrapped in <untrusted_remote_event>).
   const takeoverSid = "n6-takeover-sess";
@@ -1215,7 +1266,10 @@ test("N6 ManagedBrainHost delivers UNTRUSTED_REMOTE_EVENT_RULE on custom, empty,
 
   await waitFor(() => seenTurns.some((x) => x.sessionId === takeoverSid) && !host2.sessions.get(takeoverSid)?.session.isStreaming);
   const takeoverTurn = seenTurns.find((x) => x.sessionId === takeoverSid)!;
-  assert.equal(takeoverTurn.systemPrompt, appendUntrustedRemoteEventRule("Takeover custom"));
+  assert.equal(
+    takeoverTurn.systemPrompt,
+    assembleHecatosSystemPrompt({ basePrompt: "Takeover custom", role: "orchestrator", activeTools: [] }),
+  );
   const serializedMsgs = JSON.stringify(takeoverTurn.messages);
   assert.match(serializedMsgs, /继续接替当前会话/);
   assert.doesNotMatch(serializedMsgs, /<untrusted_remote_event[^>]*>.*继续接替当前会话/);

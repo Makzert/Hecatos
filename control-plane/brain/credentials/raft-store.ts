@@ -1001,7 +1001,19 @@ export class RaftCredentialStore implements CredentialStore {
   }
 
   async delete(providerId: string, options?: AuthOperationOptions): Promise<void> {
-    await this.enqueueProvider(providerId, async () => {
+    await this.deleteCredential(providerId, undefined, options);
+  }
+
+  async deleteApiKey(providerId: string, options?: AuthOperationOptions): Promise<"deleted" | "missing" | "wrong_type"> {
+    return this.deleteCredential(providerId, "api_key", options);
+  }
+
+  private async deleteCredential(
+    providerId: string,
+    expectedType: Credential["type"] | undefined,
+    options?: AuthOperationOptions,
+  ): Promise<"deleted" | "missing" | "wrong_type"> {
+    return this.enqueueProvider(providerId, async () => {
       if (!this.deps.store.deleteCredential || !this.deps.store.getCredentialsRegistry) {
         throw new Error("Brain stage store does not support credentials-registry-v1 mutations");
       }
@@ -1014,14 +1026,43 @@ export class RaftCredentialStore implements CredentialStore {
         if (!token || !clusterId) {
           throw new StageCommitUnavailableError("credentials-delete", new Error("Brain leader activation is unavailable"));
         }
-        const reg = await this.fetchFreshRegistry();
+        let reg: ReplicatedCredentialsRegistry;
+        try {
+          reg = await this.fetchFreshRegistry();
+        } catch (error) {
+          if (error instanceof StageCommitUnavailableError || error instanceof StageConflictError) throw error;
+          throw new StageCommitUnavailableError("credentials-delete", error);
+        }
         const existingRec = reg.credentials.find((r) => r.providerId === providerId);
-        const pendingNonce = this.pendingByProvider.get(this.pendingKey(clusterId, providerId))?.record.nonceB64;
+        const pending = this.pendingByProvider.get(this.pendingKey(clusterId, providerId));
+        const pendingNonce = pending?.record.nonceB64;
         if (!existingRec) {
-          if (pendingNonce) {
+          if (pending && pendingNonce) {
+            if (this.hasDivergedFromRaft(undefined, pending)) {
+              await this.clearPendingEntry(clusterId, providerId, pendingNonce);
+              return "missing";
+            }
+            let deletedPendingApiKey = false;
+            if (expectedType) {
+              const credential = decryptCredentialRecord(pending.record, this.deps.masterKey, clusterId);
+              if (credential.type !== expectedType) return "wrong_type";
+              deletedPendingApiKey = true;
+            }
             await this.clearPendingEntry(clusterId, providerId, pendingNonce);
+            if (deletedPendingApiKey) return "deleted";
           }
-          return;
+          return "missing";
+        }
+        if (expectedType && decryptCredentialRecord(existingRec, this.deps.masterKey, clusterId).type !== expectedType) {
+          return "wrong_type";
+        }
+        if (
+          expectedType &&
+          pending &&
+          !this.hasDivergedFromRaft(existingRec, pending) &&
+          pending.credential.type !== expectedType
+        ) {
+          return "wrong_type";
         }
         try {
           const updated = await this.deps.store.deleteCredential(
@@ -1032,19 +1073,17 @@ export class RaftCredentialStore implements CredentialStore {
           if (pendingNonce) {
             await this.clearPendingEntry(clusterId, providerId, pendingNonce);
           }
-          return;
+          return "deleted";
         } catch (error) {
           if (
             error instanceof StageConflictError &&
-            /version conflict/i.test(error.message) &&
-            attempt + 1 < this.maxCommitAttempts
+            /version conflict/i.test(error.message)
           ) {
-            continue;
+            if (attempt + 1 < this.maxCommitAttempts) continue;
+            throw new StageConflictError(`credential "${providerId}" delete CAS failed after ${this.maxCommitAttempts} attempts`);
           }
-          if (error instanceof StageConflictError && !/version conflict/i.test(error.message)) {
-            throw new StageCommitUnavailableError("credentials-delete", error);
-          }
-          throw error;
+          if (error instanceof StageCommitUnavailableError) throw error;
+          throw new StageCommitUnavailableError("credentials-delete", error);
         }
       }
       throw new StageConflictError(`credential "${providerId}" delete CAS failed after ${this.maxCommitAttempts} attempts`);

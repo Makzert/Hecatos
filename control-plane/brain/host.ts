@@ -10,7 +10,7 @@ import {
   hasActiveGatewayActivityForSession,
   restoreManagedGatewayReservations,
 } from "../node-gateway.ts";
-import { appendHecatosContext, appendUntrustedRemoteEventRule } from "../hecatos-context.ts";
+import { assembleHecatosSystemPrompt, DEFAULT_BASE_PROMPT } from "../hecatos-context.ts";
 import { sleep } from "../gateway/execution-policy.ts";
 import { callNode } from "../gateway/node-client.ts";
 import { getNode } from "../gateway/nodes-config.ts";
@@ -73,6 +73,7 @@ import {
 } from "./mcp-fencing.ts";
 import type { RaftCredentialStore } from "./credentials/index.ts";
 import type { LlmProvider } from "./llm-provider.ts";
+import { getBuiltinProviderManagementInfo, listBuiltinProviderManagementInfo } from "./provider-management.ts";
 import { NodeOutcomeUnknownError, registerSessionExecution, registerSessionStageCoordinator, unregisterSessionStageCoordinator, sessionIsRecovering, setSessionRecovering, withNodeFenceToken } from "./managed-runtime.ts";
 import { toolInvocations } from "./tool-invocations.ts";
 import { buildRecoveryContext } from "./recovery-context.ts";
@@ -138,8 +139,10 @@ export interface BrainHostOptions {
   idleSessionUnloadMs?: number;
   /** Maximum durable user sessions retained in Raft before oldest idle ones are auto-deleted (default 200; 0 disables). */
   maxUserSessions?: number;
-  /** Per-session hot message threshold triggering auto compaction_checkpoint (default 80). */
+  /** Optional per-session hot message threshold triggering auto compaction_checkpoint (default: unbounded; token threshold only). */
   maxHotMessages?: number;
+  /** Number of recent messages preserved during auto compaction_checkpoint (default 20 when maxHotMessages is unbounded). */
+  keepRecentMessages?: number;
   /** Optional env map override for HECATOS_CREDENTIALS_KEY / HECATOS_CREDENTIALS_KEY_FILE (defaults to process.env). */
   credentialsEnv?: NodeJS.ProcessEnv;
   /** Base retry delay in ms for transient capability-change credential upgrades (default 1000). */
@@ -317,6 +320,50 @@ export class ManagedBrainHost {
 
   getCredentialMode(): CredentialMode | undefined {
     return this.credentials.getCredentialMode();
+  }
+
+  async providerStatus(): Promise<{ credentialMode: CredentialMode | undefined; writable: boolean; providers: unknown[] }> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    const storedCredentials = await this.credentials.listCredentialInfo();
+    const catalog = await this.catalog() as { modelList?: Array<{ provider: string }> };
+    const credentialMode = this.credentials.getCredentialMode();
+    const writable = credentialMode === "local-file" || credentialMode === "raft";
+    const storedByProvider = new Map(storedCredentials.map(({ providerId, type }) => [providerId, type]));
+    const modelCounts = new Map<string, number>();
+    for (const model of catalog.modelList ?? []) {
+      modelCounts.set(model.provider, (modelCounts.get(model.provider) ?? 0) + 1);
+    }
+    return {
+      credentialMode,
+      writable,
+      providers: listBuiltinProviderManagementInfo().map(({ providerId, apiKeySupported }) => {
+        const credentialType = storedByProvider.get(providerId) ?? null;
+        return {
+          providerId,
+          credentialType,
+          configured: credentialType !== null,
+          writable: writable && apiKeySupported && credentialType !== "oauth",
+          modelCount: modelCounts.get(providerId) ?? 0,
+        };
+      }),
+    };
+  }
+
+  async setProviderApiKey(providerId: string, apiKey: string): Promise<void> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    const provider = getBuiltinProviderManagementInfo(providerId);
+    if (!provider?.apiKeySupported) throw new Error("provider_not_supported");
+    await this.credentials.setApiKey(providerId, apiKey);
+  }
+
+  async deleteProviderCredential(providerId: string): Promise<"deleted" | "missing" | "wrong_type"> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    const provider = getBuiltinProviderManagementInfo(providerId);
+    if (!provider?.apiKeySupported) throw new Error("provider_not_supported");
+    return this.credentials.deleteCredential(providerId);
   }
 
   private isSubagentClosing(id: string, hosted?: HostedSession): boolean {
@@ -748,7 +795,30 @@ export class ManagedBrainHost {
       if (hosted?.coordinator === coordinator) this.scheduleReceiptRecovery(hosted);
     });
     const unproject = coordinator.onCommitted((committed) => {
+      const previousIndex = projection.index;
       projection.applyCommittedStage(committed);
+      const { stage, receipt } = committed;
+      const payload = stage.payload as any;
+      let queueChange: unknown;
+      if (stage.kind === "queued_input" && payload?.message?.role === "user"
+        && (payload.lane === "steer" || payload.lane === "followUp")) {
+        queueChange = { action: "enqueue", lane: payload.lane, item: { itemId: stage.stageId, message: payload.message } };
+      } else if (receipt.queueEffect?.kind === "take") {
+        const itemIds = receipt.queueEffect.items.filter(({ message }) => message.role === "user").map(({ itemId }) => itemId);
+        if (itemIds.length > 0) queueChange = { action: "take", itemIds };
+      } else if (receipt.queueEffect?.kind === "clear") {
+        queueChange = { action: "clear" };
+      }
+      if (queueChange && receipt.index > previousIndex) {
+        this.publish({
+          type: "user_queue_changed",
+          sessionId: view.sessionId,
+          leadership: this.runtime.activationId,
+          sequence: this.nextSequence(view.sessionId),
+          index: receipt.index,
+          change: queueChange,
+        });
+      }
       if (committed.stage.kind === "context_change") {
         this.syncCatalogConfig(view.sessionId, projection.config, view.branchId);
       }
@@ -805,9 +875,6 @@ export class ManagedBrainHost {
     registerSessionStageCoordinator(view.sessionId, coordinator);
     originalCalls = setOriginalRecoveryCalls(view.sessionId, pending.map((item) => item.callInstanceId));
 
-    const defaultSystemPrompt = isSubagent
-      ? appendUntrustedRemoteEventRule("Use the remote Node tools to carry out the user's task.")
-      : appendHecatosContext("Use the remote Node tools to carry out the user's task. During takeover, verify original operations before deciding how to continue.");
     const configuredTools: string[] = Array.isArray(view.config.tools) ? view.config.tools : DEFAULT_HOST_TOOLS;
     const sessionTools = isSubagent ? configuredTools.filter((t) => t !== "subagent") : configuredTools;
 
@@ -850,8 +917,13 @@ export class ManagedBrainHost {
         activeTools: sessionTools,
         model: selectedModel,
         thinkingLevel: view.config.thinkingLevel,
-        systemPrompt: view.config.systemPrompt ?? defaultSystemPrompt,
-        formatSystemPrompt: appendUntrustedRemoteEventRule,
+        systemPrompt: view.config.systemPrompt ?? DEFAULT_BASE_PROMPT,
+        subagentScope: subagentMeta,
+        formatSystemPrompt: (prompt, activeTools) => assembleHecatosSystemPrompt({
+          basePrompt: prompt,
+          role: isSubagent ? "subagent" : "orchestrator",
+          activeTools,
+        }),
         backend: {
           assertReady: async () => {
             await this.runtime.assertBackendReady();
@@ -873,7 +945,8 @@ export class ManagedBrainHost {
             this.runtime.leadership?.capabilities?.includes("context-compaction-v1") &&
             typeof this.options.store.compactContext === "function",
           ),
-          maxHotMessages: this.options.maxHotMessages ?? 80,
+          maxHotMessages: this.options.maxHotMessages,
+          keepRecentMessages: this.options.keepRecentMessages,
           onCompacted: (res) => {
             const cur = this.sessions.get(view.sessionId);
             if (cur) cur.lastCompactedPublishedIndex = res.receipt.head;
@@ -1157,6 +1230,10 @@ export class ManagedBrainHost {
   }
 
   async configure(sessionId: string, changes: Record<string, any>): Promise<Record<string, any>> {
+    this.runtime.assertExecution();
+    if (isSubagentSessionId(sessionId) || sessionId.startsWith("subagent-")) {
+      throw new Error("subagent session configuration is immutable");
+    }
     return withSessionPin(this.lifecycleCtx, sessionId, async () => {
       this.runtime.assertExecution();
       const hosted = await this.ensureSessionLoaded(sessionId);
@@ -1172,6 +1249,7 @@ export class ManagedBrainHost {
       if (config.model && !config.model.reasoning) config.thinkingLevel = "off";
       if (config.systemPrompt !== undefined && typeof config.systemPrompt !== "string") throw new Error("systemPrompt must be text");
       if (config.tools && (!Array.isArray(config.tools) || config.tools.some((tool: unknown) => typeof tool !== "string" || !DEFAULT_HOST_TOOLS.includes(tool)))) throw new Error("invalid managed tool set");
+      if (Array.isArray(config.tools)) config.tools = [...new Set(config.tools)];
       await hosted.coordinator.commit(sessionId, "main", "context_change", { action: "set_config", config: JSON.parse(JSON.stringify(config)) });
       return hosted.projection.config;
     });

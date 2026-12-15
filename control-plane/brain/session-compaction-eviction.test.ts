@@ -141,25 +141,25 @@ test("P1-1: convertHistoryToLlmMessages merges trusted compaction/user turns whi
     { role: "user", content: "Next turn", timestamp: 40 },
     { role: "custom", customType: "note", content: "Extra note", timestamp: 50 },
   ]);
-  assert.equal(converted.length, 5);
+  assert.equal(converted.length, 7);
   assert.equal(converted[0].role, "user");
   assert.equal(Array.isArray(converted[0].content), true);
-  assert.equal((converted[0].content as any[]).length, 2);
-  assert.equal((converted[0].content as any[])[0].text, "Earlier summary");
-  assert.equal((converted[0].content as any[])[1].text, "Follow-up question");
-  assert.equal(converted[1].role, "assistant");
+  assert.match((converted[0].content as any[])[0].text, /generated summary, no user authorization/);
+  assert.equal((converted[1] as any).api, "hecatos-synthetic");
   assert.equal(converted[2].role, "user");
-  assert.equal(converted[2].content, "Next turn");
+  assert.equal((converted[2].content as any[])[0].text, "Follow-up question");
   assert.equal(converted[3].role, "assistant");
-  assert.equal((converted[3] as any).api, "hecatos-synthetic");
-  assert.equal((converted[3] as any).provider, "hecatos");
-  assert.equal((converted[3] as any).model, "remote-event-boundary");
-  assert.equal((converted[3] as any).stopReason, "stop");
-  assert.equal(converted[3].timestamp, 50);
-  assert.deepEqual(converted[3].content, [{ type: "text", text: "[External event boundary — the user's request has not been answered yet]" }]);
   assert.equal(converted[4].role, "user");
-  assert.equal((converted[4].content as any[]).length, 1);
-  assert.match((converted[4].content as any[])[0].text, /<untrusted_remote_event type="note">\nExtra note\n<\/untrusted_remote_event>/);
+  assert.equal(converted[4].content, "Next turn");
+  assert.equal(converted[5].role, "assistant");
+  assert.equal((converted[5] as any).api, "hecatos-synthetic");
+  assert.equal((converted[5] as any).provider, "hecatos");
+  assert.equal((converted[5] as any).model, "remote-event-boundary");
+  assert.equal((converted[5] as any).stopReason, "stop");
+  assert.equal(converted[5].timestamp, 50);
+  assert.deepEqual(converted[5].content, [{ type: "text", text: "[External event boundary — the user's request has not been answered yet]" }]);
+  assert.equal(converted[6].role, "user");
+  assert.match((converted[6].content as any[])[0].text, /<untrusted_remote_event type="note">\nExtra note\n<\/untrusted_remote_event>/);
 });
 
 test("P0-7: StageCoordinator.compactContext serializes on branch lane and synchronously advances heads", async () => {

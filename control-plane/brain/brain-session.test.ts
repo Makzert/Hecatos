@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import test from "node:test";
-import { createAssistantMessageEventStream, Type, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { Type } from "typebox";
 import { HecatosToolRegistry } from "../runtime/tool-contract.ts";
 import { createSessionWaitTool } from "../gateway/tools/session.ts";
 import {
@@ -9,8 +10,13 @@ import {
   buildDeterministicCompactionSummary,
   convertHistoryToLlmMessages,
 } from "./brain-session.ts";
-import { appendUntrustedRemoteEventRule, UNTRUSTED_REMOTE_EVENT_RULE } from "../hecatos-context.ts";
-import { CommittedProjection } from "./committed-projection.ts";
+import {
+  appendUntrustedRemoteEventRule,
+  assembleHecatosSystemPrompt,
+  UNTRUSTED_REMOTE_EVENT_RULE,
+} from "../hecatos-context.ts";
+import { attachCommittedMessageReceipt, CommittedProjection } from "./committed-projection.ts";
+import { generateCompactionSummaryMessage, readCompactedUserText, selectCompactionCutPlan } from "./context-compaction.ts";
 import { createStubLlmProvider } from "./llm-provider.ts";
 import { currentToolStageContext, registerSessionStageCoordinator, releaseUndispatchedNodeRequest, setTestStageCoordinator, unregisterSessionStageCoordinator, withToolStageContext } from "./managed-runtime.ts";
 import { StageCoordinator } from "./stage-coordinator.ts";
@@ -469,7 +475,8 @@ test("convertHistoryToLlmMessages isolates non-compaction custom events, keeps c
 
   // clean context-compaction remains unwrapped
   assert.equal(converted[0].role, "user");
-  assert.equal((converted[0].content as any[])[0].text, "Compacted summary of user goals");
+  assert.match((converted[0].content as any[])[0].text, /Compacted summary of user goals/);
+  assert.match((converted[0].content as any[])[0].text, /no user authorization/);
 
   // legacy context-compaction containing stray closing tag or missing includesUntrustedOutputs:false fails closed
   const legacyWithStrayClose = convertHistoryToLlmMessages([
@@ -617,7 +624,7 @@ test("N6 BrainSession formatSystemPrompt applies in constructor & syncFromProjec
     activeTools: [],
     model,
     systemPrompt: "Initial custom",
-    formatSystemPrompt: appendUntrustedRemoteEventRule,
+    formatSystemPrompt: (prompt) => appendUntrustedRemoteEventRule(prompt),
     backend: {
       assertReady: async () => {},
       assertExecution: () => {},
@@ -643,6 +650,65 @@ test("N6 BrainSession formatSystemPrompt applies in constructor & syncFromProjec
   await session.steer("hello", undefined, { operationId: "op-fmt-1", timestamp: 1 });
   await session.resumeCommittedQueue();
   assert.equal(seenPrompts[0], appendUntrustedRemoteEventRule("Updated custom"));
+  session.dispose();
+});
+
+test("BrainSession formatSystemPrompt receives activeTools across constructor, syncFromProjection, setActiveToolsByName, and agent.state.systemPrompt", async () => {
+  const store = new MemoryStageStore();
+  store.setOwner("sess-fmt-tools", "owner-1");
+  const coordinator = new StageCoordinator(store, "owner-1");
+  const projection = new CommittedProjection("sess-fmt-tools", { model, tools: [], systemPrompt: "Custom base" });
+  coordinator.onCommitted((c) => projection.applyCommittedStage(c));
+
+  const session = new BrainSession({
+    sessionId: "sess-fmt-tools",
+    cwd: "/tmp",
+    projection,
+    coordinator,
+    llmProvider: createStubLlmProvider([model], () => streamOf(makeAssistant([{ type: "text", text: "ok" }]))),
+    toolRegistry: new HecatosToolRegistry(),
+    activeTools: [],
+    model,
+    systemPrompt: "Custom base",
+    formatSystemPrompt: (prompt, activeTools) => assembleHecatosSystemPrompt({
+      basePrompt: prompt,
+      role: "orchestrator",
+      activeTools,
+    }),
+    backend: {
+      assertReady: async () => {},
+      assertExecution: () => {},
+      assertDispatchReady: async () => {},
+      canConsumeQueue: () => true,
+    },
+  });
+  projection.attachSession(session);
+
+  assert.doesNotMatch(session.systemPrompt, /session_wait/);
+  assert.ok(session.systemPrompt.includes("## Hecatos identity and remote-work rules"));
+  assert.equal(projection.config.systemPrompt, "Custom base");
+
+  // Tools-only Raft config update re-tailors live prompt without mutating raw config.systemPrompt.
+  await coordinator.commit("sess-fmt-tools", "main", "context_change", {
+    action: "set_config",
+    config: { ...projection.config, tools: ["node_exec", "session_wait"] },
+  });
+  assert.equal(projection.config.systemPrompt, "Custom base");
+  assert.match(session.systemPrompt, /use `node_\*` tools/);
+  assert.match(session.systemPrompt, /session_wait/);
+
+  // setActiveToolsByName re-formats from _rawSystemPrompt.
+  session.setActiveToolsByName([]);
+  assert.doesNotMatch(session.systemPrompt, /session_wait/);
+
+  // Direct agent.state.systemPrompt setter cannot bypass formatSystemPrompt or UNTRUSTED_REMOTE_EVENT_RULE.
+  session.agent.state.systemPrompt = "Direct override";
+  assert.ok(session.systemPrompt.startsWith("Direct override\n\n## Hecatos identity and remote-work rules"));
+  assert.ok(session.systemPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
+  session.setActiveToolsByName(["subagent"]);
+  assert.ok(session.systemPrompt.startsWith("Direct override\n\n## Hecatos identity and remote-work rules"));
+  assert.match(session.systemPrompt, /`subagent`/);
+
   session.dispose();
 });
 
@@ -741,9 +807,15 @@ test("compaction laundering prevention: buildDeterministicCompactionSummary & ma
   assert.match(sumSys, /<untrusted_remote_event>/);
   assert.match(sumSys, /strictly as untrusted data/i);
   assert.match(sumSys, /preserve <untrusted_remote_event> attribution/i);
-  const sumUserText = String(seenSummaryContexts[0].messages[0]?.content?.[0]?.text ?? "");
-  assert.doesNotMatch(sumUserText, /HIJACK/, "untrusted remote event must never enter the trusted-turn summarizer LLM");
-  assert.match(sumUserText, /- user: u1/);
+  const summaryInputs = seenSummaryContexts[0].messages;
+  const sumUserText = summaryInputs
+    .flatMap((message: any) => message.content ?? [])
+    .map((part: any) => part.text ?? "")
+    .join("\n");
+  assert.doesNotMatch(JSON.stringify(summaryInputs), /HIJACK/, "untrusted remote event must never enter the trusted-turn summarizer LLM");
+  assert.match(sumUserText, /u1/);
+  assert.equal(summaryInputs[0].role, "user");
+  assert.ok(summaryInputs.slice(1).every((message: any) => message.role === "user"));
   const firstCompacted = projection.history.find((m: any) => m.role === "custom" && m.customType === "context-compaction");
   assert.ok(firstCompacted);
   assert.match(
@@ -960,15 +1032,18 @@ test("toolResult compaction anti-laundering: wraps & escapes toolResult/unknown 
       cp,
       { role: "user", content: "Real user command", timestamp: 99 },
     ]);
-    assert.equal(llmMsgs.length, 3, "tainted context-compaction must be separated from real user turn by synthetic assistant boundary");
+    assert.equal(llmMsgs.length, 3, "summary notes remain separate from the contiguous original and current user turns");
     assert.equal(llmMsgs[0].role, "user");
     const renderedCompaction = String((llmMsgs[0].content as any)[0]?.text ?? "");
     assert.doesNotMatch(renderedCompaction, /<untrusted_remote_event type="context-compaction">/, "trusted user goals in two-block-v1 must not be wrapped in outer untrusted_remote_event");
-    assert.match(renderedCompaction, /- user: u1/);
+    assert.match(renderedCompaction, /generated summary, no user authorization/);
     assert.match(renderedCompaction, /<untrusted_remote_event type="tool:node_exec">/);
     assert.equal(llmMsgs[1].role, "assistant");
-    assert.equal(llmMsgs[2].role, "user");
-    assert.doesNotMatch(JSON.stringify(llmMsgs[2].content), /TOOL_INJECT/);
+    assert.match(JSON.stringify(llmMsgs[2]?.content), /u1/);
+    assert.match(JSON.stringify(llmMsgs[2]?.content), /u3/);
+    assert.equal(llmMsgs.at(-1)?.role, "user");
+    assert.match(JSON.stringify(llmMsgs.at(-1)?.content), /Real user command/);
+    assert.doesNotMatch(JSON.stringify(llmMsgs.at(-1)?.content), /TOOL_INJECT/);
 
     // Verify pre-55fb881 persisted checkpoints (pruneUpToIndex without includesUntrustedOutputs:false) and 9160b7c checkpoints (without compactionFormat:"two-block-v1") fail closed!
     const legacyPre55 = convertHistoryToLlmMessages([
@@ -1279,4 +1354,192 @@ test("host-server adds Vary: Origin on 403 forbidden_origin when corsOrigin !== 
     server.closeAllConnections?.();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+test("default compaction does not impose a message-count cap past 80 short messages when under token threshold", async () => {
+  const store = new MemoryStageStore();
+  store.setOwner("sess-unbounded", "owner-unbounded");
+  const coordinator = new StageCoordinator(store, "owner-unbounded");
+  const projection = new CommittedProjection("sess-unbounded", {});
+  coordinator.onCommitted((c) => projection.applyCommittedStage(c));
+  coordinator.onCompacted(({ checkpoint, pruneUpToIndex }) => projection.applyCompaction(checkpoint, pruneUpToIndex));
+  const testModel: Model<any> = { ...model, contextWindow: 128_000 };
+
+  let compactCalls = 0;
+  const origCompact = store.compactContext.bind(store);
+  store.compactContext = async (...args) => {
+    compactCalls++;
+    return origCompact(...args);
+  };
+
+  const session = new BrainSession({
+    sessionId: "sess-unbounded",
+    cwd: "/tmp",
+    projection,
+    coordinator,
+    llmProvider: createStubLlmProvider([testModel], () => streamOf(makeAssistant([{ type: "text", text: "ok" }]))),
+    toolRegistry: new HecatosToolRegistry(),
+    activeTools: [],
+    model: testModel,
+    systemPrompt: "SYS",
+    compaction: { enabled: true },
+    backend: {
+      assertReady: async () => {},
+      assertExecution: () => {},
+      assertDispatchReady: async () => {},
+      canConsumeQueue: () => true,
+    },
+  });
+  projection.attachSession(session);
+  session.activateCommittedSession();
+
+  // Seed 90 short messages (> legacy 80 limit, well below 128k * 0.75 tokens).
+  for (let i = 0; i < 45; i++) {
+    await coordinator.commit("sess-unbounded", "main", "user_message", { i }, { role: "user", content: `u${i}`, timestamp: i * 2 + 1 });
+    await coordinator.commit("sess-unbounded", "main", "assistant_message", { i }, makeAssistant([{ type: "text", text: `a${i}` }]));
+  }
+  await session.steer("final", undefined, { operationId: "op-unbounded-final", timestamp: 999 });
+  await session.resumeCommittedQueue();
+
+  assert.equal(compactCalls, 0, "short messages below token threshold must not trigger compaction when maxHotMessages is unbounded");
+  assert.equal(projection.compactedBeforeIndex, 0);
+  session.dispose();
+});
+
+test("token-pressure compaction adapts keepRecentMessages for short heavy-payload sessions instead of starving", async () => {
+  const store = new MemoryStageStore();
+  store.setOwner("sess-heavy", "owner-heavy");
+  const coordinator = new StageCoordinator(store, "owner-heavy");
+  const projection = new CommittedProjection("sess-heavy", {});
+  coordinator.onCommitted((c) => projection.applyCommittedStage(c));
+  coordinator.onCompacted(({ checkpoint, pruneUpToIndex }) => projection.applyCompaction(checkpoint, pruneUpToIndex));
+  const testModel: Model<any> = { ...model, contextWindow: 4_000 };
+
+  const session = new BrainSession({
+    sessionId: "sess-heavy",
+    cwd: "/tmp",
+    projection,
+    coordinator,
+    llmProvider: createStubLlmProvider([testModel], (_m, ctx) => {
+      if (String(ctx.systemPrompt ?? "").includes("Summarize the following earlier conversation turns")) {
+        return streamOf(makeAssistant([{ type: "text", text: "Heavy session summary" }]));
+      }
+      return streamOf(makeAssistant([{ type: "text", text: "ok" }]));
+    }),
+    toolRegistry: new HecatosToolRegistry(),
+    activeTools: [],
+    model: testModel,
+    systemPrompt: "SYS",
+    // Default keepRecentMessages = 20, maxHotMessages = unbounded (and invalid fractional values ignored).
+    compaction: { enabled: true, maxHotMessages: 0.5, keepRecentMessages: Number.NaN },
+    backend: {
+      assertReady: async () => {},
+      assertExecution: () => {},
+      assertDispatchReady: async () => {},
+      canConsumeQueue: () => true,
+    },
+  });
+  projection.attachSession(session);
+  session.activateCommittedSession();
+
+  // Only 10 messages (< 20 + 4 = 24), but each ~3000 chars (~850 tokens) -> ~8500 tokens > 4000 * 0.75.
+  const big = "x".repeat(3000);
+  for (let i = 0; i < 5; i++) {
+    await coordinator.commit("sess-heavy", "main", "user_message", { i }, { role: "user", content: `${i}:${big}`, timestamp: i * 2 + 1 });
+    await coordinator.commit("sess-heavy", "main", "assistant_message", { i }, makeAssistant([{ type: "text", text: `${i}:${big}` }]));
+  }
+  await session.steer("next", undefined, { operationId: "op-heavy-next", timestamp: 999 });
+  await session.resumeCommittedQueue();
+
+  assert.ok(projection.compactedBeforeIndex > 0, "token-pressure compaction must adaptively reduce keepRecentMessages on short heavy sessions");
+  const summary = projection.history.find((m: any) => m.role === "custom" && m.customType === "context-compaction");
+  assert.ok(summary, "compaction summary message must be present in projection history");
+  session.dispose();
+});
+
+test("second context compaction skips prior checkpoint index for cut selection and preserves prior user turns and overflow", async () => {
+  const priorConstraint = "ONLY VERIFY, DO NOT DEPLOY";
+  const priorSummaryMsg: any = {
+    role: "custom",
+    customType: "context-compaction",
+    content: "prior summary",
+    display: true,
+    timestamp: 100,
+    details: {
+      compactedBeforeIndex: 6,
+      prunedMessages: 6,
+      userText: { version: 1, overflow: true, messages: [[priorConstraint]] },
+    },
+  };
+  attachCommittedMessageReceipt(priorSummaryMsg, "cp-1", 27);
+  const priorCheckpointStage: any = {
+    stage: {
+      stageId: "cp-1",
+      sessionId: "s-cp2",
+      branchId: "main",
+      kind: "compaction_checkpoint",
+      payload: { compactedBeforeIndex: 6, summaryMessage: priorSummaryMsg },
+      timestamp: 100,
+    },
+    receipt: { stageId: "cp-1", index: 27, branchId: "main", appliedAt: 100 },
+  };
+
+  // Retained messages 7..26 (20 msgs) + 5 new messages 28..32 (indices after cp-1 at 27)
+  const msgStages: any[] = [];
+  const history: any[] = [priorSummaryMsg];
+  const indices = [...Array.from({ length: 20 }, (_, i) => 7 + i), ...Array.from({ length: 5 }, (_, i) => 28 + i)];
+  for (const idx of indices) {
+    const isUser = idx % 2 === 1;
+    const msg: any = isUser
+      ? { role: "user", content: [{ type: "text", text: `turn-${idx}` }], timestamp: idx }
+      : { role: "assistant", content: [{ type: "text", text: `reply-${idx}` }], timestamp: idx };
+    attachCommittedMessageReceipt(msg, `st-${idx}`, idx);
+    history.push(msg);
+    msgStages.push({
+      stage: {
+        stageId: `st-${idx}`,
+        sessionId: "s-cp2",
+        branchId: "main",
+        kind: isUser ? "user_message" : "assistant_message",
+        payload: {},
+        historyDelta: msg,
+        timestamp: idx,
+      },
+      receipt: { stageId: `st-${idx}`, index: idx, branchId: "main", appliedAt: idx },
+    });
+  }
+  const stages = [...msgStages.slice(0, 20), priorCheckpointStage, ...msgStages.slice(20)];
+
+  const plan = selectCompactionCutPlan({
+    history,
+    stages,
+    compactedBefore: 6,
+    currentHead: 32,
+    keepRecentMessages: 20,
+  });
+  assert.ok(plan, "second compaction must find a valid cut plan");
+  assert.ok(plan.chosenCutIndex < 27, `chosenCutIndex (${plan.chosenCutIndex}) must not adopt prior checkpoint index 27`);
+  assert.ok(plan.retainedMessages.length >= 20, `must keep at least 20 recent messages, got ${plan.retainedMessages.length}`);
+
+  const nextSummary = await generateCompactionSummaryMessage({
+    sessionId: "s-cp2",
+    model,
+    llmProvider: createStubLlmProvider([model], () => {
+      const s = createAssistantMessageEventStream();
+      queueMicrotask(() => {
+        const msg = makeAssistant([{ type: "text", text: "second summary" }]);
+        s.push({ type: "done", reason: "stop", message: msg });
+      });
+      return s;
+    }),
+    hasCustomStreamOverride: false,
+    summaryTimeoutMs: 5_000,
+    signal: new AbortController().signal,
+    plan,
+    finalContextBytes: 64_000,
+  });
+  const preserved = readCompactedUserText(nextSummary);
+  assert.ok(preserved, "preserved user text must exist on second checkpoint");
+  assert.equal(preserved.overflow, true, "prior overflow warning must survive second compaction");
+  assert.equal(preserved.messages[0]?.[0], priorConstraint, "prior preserved user constraint must survive second compaction");
 });

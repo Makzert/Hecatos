@@ -288,6 +288,7 @@ export function createHostSseController(host: HostSseHost): HostSseController {
         }
         addFormalKey(rawEvent.messageId);
       }
+      if (rawEvent.type === "user_queue_changed" && rawEvent.index <= snapshotIndex) return;
       if (format === "raw") {
         writeFrame(rawEvent);
       } else {

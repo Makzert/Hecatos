@@ -89,7 +89,7 @@ export class BrainClient {
   }
   private headers() { return { "content-type": "application/json", ...(this.token ? { authorization: `Bearer ${this.token}` } : {}) }; }
 
-  async locate(): Promise<any> {
+  async locate(signal?: AbortSignal): Promise<any> {
     const visited = new Set<string>();
     const seen = new Set<string>();
     const pending: string[] = [];
@@ -110,11 +110,13 @@ export class BrainClient {
     for (const seed of this.seeds) enqueue(seed);
 
     while (pending.length > 0 && visited.size < MAX_LOCATE_PEERS) {
+      signal?.throwIfAborted();
       const peer = pending.shift()!;
       if (visited.has(peer)) continue;
       visited.add(peer);
       try {
-        const response = await this.fetchImpl(`${peer}/health`, { headers: this.headers(), redirect: "error", signal: AbortSignal.timeout(3000) });
+        const timeout = AbortSignal.timeout(3000);
+        const response = await this.fetchImpl(`${peer}/health`, { headers: this.headers(), redirect: "error", signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
         assertNotAuthError(response);
         const health = await response.json() as any;
         if (!response.ok) continue;
@@ -139,6 +141,7 @@ export class BrainClient {
           return health;
         }
       } catch (error) {
+        signal?.throwIfAborted();
         if (error instanceof BrainAuthError) throw error;
         /* Try another known peer; no user write has been sent. */
       }
@@ -146,10 +149,11 @@ export class BrainClient {
     throw new Error("Brain leader is unavailable or still recovering");
   }
 
-  async request(path: string, body?: unknown): Promise<any> {
-    await this.locate();
+  async request(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+    await this.locate(signal);
+    const timeout = AbortSignal.timeout(15000);
     const response = await this.fetchImpl(this.baseUrl + path, { method: body === undefined ? "GET" : "POST", headers: this.headers(), redirect: "error",
-      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: AbortSignal.timeout(15000) });
+      ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
     assertNotAuthError(response);
     const value = await response.json();
     if (!response.ok) throw new Error(`Brain HTTP ${response.status}: ${JSON.stringify(value)}`);
@@ -191,7 +195,7 @@ export class BrainClient {
         let monitor: ReturnType<typeof setInterval> | undefined;
         let monitoring = false;
         try {
-          const health = await this.locate();
+          const health = await this.locate(connection.signal);
           const activationId = health.activationId;
           const base = this.baseUrl;
           const response = await this.fetchImpl(`${base}/sessions/${encodeURIComponent(sessionId)}/events`, {
@@ -237,15 +241,13 @@ export class BrainClient {
           }
         } catch (error) {
           if (error instanceof BrainAuthError) throw error;
-          if (!lifetime.signal.aborted) {
-            yield { type: "CUSTOM", name: "brain_disconnect", sessionId, timestamp: Date.now(), value: {} };
-          }
         } finally {
           if (monitor) clearInterval(monitor);
           connection.abort();
           lifetime.signal.removeEventListener("abort", disconnect);
         }
         if (!lifetime.signal.aborted) {
+          yield { type: "CUSTOM", name: "brain_disconnect", sessionId, timestamp: Date.now(), value: {} };
           const delay = backoffMs;
           backoffMs = Math.min(STREAM_BACKOFF_MAX_MS, backoffMs * 2);
           await sleep(delay, lifetime.signal);

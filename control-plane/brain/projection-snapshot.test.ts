@@ -66,3 +66,62 @@ test("invalid or conflicting snapshots cannot replace a confirmed projection", (
   projection.installSnapshot([item, structuredClone(item)], {}, 1);
   assert.deepEqual(projection.history, before, "identical duplicate facts remain idempotent");
 });
+
+test("in-order incremental append avoids full rebuilds and matches installSnapshot exactly (including branch metadata)", () => {
+  const config = { model: { provider: "anthropic", id: "claude-sonnet" }, thinkingLevel: "medium", tools: [] };
+  const incManager = new InMemoryBranchManager("snapshot");
+  let newSessionCalls = 0;
+  const origNewSession = incManager.newSession.bind(incManager);
+  incManager.newSession = ((opts?: { id?: string }) => {
+    newSessionCalls++;
+    return origNewSession(opts);
+  }) as typeof incManager.newSession;
+
+  const incremental = new CommittedProjection(incManager, config);
+  const m1 = { role: "user", content: "first", timestamp: 1 };
+  const m2 = { role: "assistant", content: [{ type: "text", text: "second" }], timestamp: 2 };
+  const m3 = { role: "custom", customType: "node-bg-result", content: "bg done", display: true, timestamp: 3 };
+  const m4 = { role: "user", content: "queued-4", timestamp: 4 };
+  const s1 = committed("s1", 1, "user_message", m1, m1);
+  const s2 = committed("s2", 4, "assistant_message", m2, m2);
+  const s3 = committed("s3", 7, "external_event", m3, m3);
+  const s4 = committed("s4", 10, "queue_take", {});
+  s4.receipt.queueEffect = { kind: "take", items: [{ itemId: "q4", message: m4 }] };
+
+  const stages = [s1, s2, s3, s4];
+  for (const s of stages) incremental.applyCommittedStage(s);
+
+  // Only the very first stage initializes manager via rebuild(); subsequent in-order stages append incrementally.
+  assert.equal(newSessionCalls, 1, "subsequent in-order stages must use O(1) incremental append without rebuilding");
+
+  const snapManager = new InMemoryBranchManager("snapshot");
+  const fromSnapshot = new CommittedProjection(snapManager, config);
+  fromSnapshot.installSnapshot(stages, config, 10);
+
+  assert.deepEqual(incremental.history, fromSnapshot.history);
+  assert.deepEqual(incremental.config, fromSnapshot.config);
+  assert.equal(incremental.index, fromSnapshot.index);
+  assert.deepEqual(incManager.getBranch(), snapManager.getBranch(), "full manager branch (including model/thinking headers) must match");
+  assert.equal(committedMessageReceipt(incremental.history[0])?.messageId, formalMessageId("s1"));
+  assert.equal(committedMessageReceipt(incremental.history[3])?.messageId, formalMessageId("s4", "q4"));
+  assert.equal(committedMessageReceipt(m4)?.messageId, formalMessageId("s4", "q4"));
+});
+
+test("out-of-order stage arrival falls back to rebuild and preserves canonical order", () => {
+  const config = { model: { provider: "anthropic", id: "claude-sonnet" }, thinkingLevel: "low", tools: [] };
+  const projection = new CommittedProjection(new InMemoryBranchManager("snapshot"), config);
+  const s10 = committed("s10", 10, "user_message", {}, { role: "user", content: "ten", timestamp: 10 });
+  const s12 = committed("s12", 12, "assistant_message", {}, { role: "assistant", content: [{ type: "text", text: "twelve" }], timestamp: 12 });
+  const s15 = committed("s15", 15, "user_message", {}, { role: "user", content: "fifteen", timestamp: 15 });
+
+  projection.applyCommittedStage(s10);
+  projection.applyCommittedStage(s15);
+  projection.applyCommittedStage(s12); // out-of-order
+
+  const reference = new CommittedProjection(new InMemoryBranchManager("snapshot"), config);
+  reference.installSnapshot([s10, s12, s15], config, 15);
+
+  assert.deepEqual(projection.history, reference.history);
+  assert.equal(projection.index, 15);
+  assert.deepEqual(projection.manager.getBranch(), reference.manager.getBranch());
+});

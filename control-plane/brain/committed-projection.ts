@@ -142,6 +142,7 @@ export class CommittedProjection {
   private readonly accepted = new Map<string, CommittedStage>();
   private session?: ProjectionAttachableSession;
   private initialConfig: Record<string, any>;
+  private managerInitialized = false;
   readonly manager: ProjectionBranchManager;
   config: Record<string, any>;
   history: any[] = [];
@@ -188,11 +189,48 @@ export class CommittedProjection {
         throw new StageConflictError("conflicting applied stage");
       }
     } else {
-      this.accepted.set(stage.stageId, structuredClone(committed));
-      this.rebuild();
+      const cloned = structuredClone(committed);
+      this.accepted.set(stage.stageId, cloned);
+      if (
+        this.managerInitialized
+        && stage.kind !== "compaction_checkpoint"
+        && stage.kind !== "context_change"
+        && receipt.index > this.index
+      ) {
+        this.appendStageIncrementally(cloned);
+      } else {
+        this.rebuild();
+      }
     }
     markStageMessages(committed);
   };
+
+  private appendStageIncrementally({ stage, receipt }: CommittedStage): void {
+    this.index = Math.max(this.index, receipt.index);
+    const addedMessages: any[] = [];
+    if (stage.historyDelta !== undefined) {
+      const cloned = structuredClone(stage.historyDelta);
+      attachCommittedMessageReceipt(cloned, stage.stageId, receipt.index);
+      this.history.push(cloned);
+      addedMessages.push(cloned);
+    }
+    if (receipt.queueEffect?.kind === "take") {
+      for (const item of receipt.queueEffect.items) {
+        const cloned = structuredClone(item.message);
+        attachCommittedMessageReceipt(cloned, stage.stageId, receipt.index, item.itemId);
+        this.history.push(cloned);
+        addedMessages.push(cloned);
+      }
+    }
+    for (const message of addedMessages) {
+      if (message.role === "custom") {
+        this.manager.appendCustomMessageEntry?.(message.customType, message.content, message.display, message.details);
+      } else {
+        this.manager.appendMessage?.(message);
+      }
+    }
+    this.syncAgent();
+  }
 
   applyCompaction(checkpoint: CommittedStage, pruneUpToIndex: number): void {
     const { stage, receipt } = checkpoint;
@@ -340,6 +378,7 @@ export class CommittedProjection {
       }
     }
     this.manager.newSession?.({ id: this.manager.getSessionId() });
+    this.managerInitialized = true;
     if (this.config.model) this.manager.appendModelChange?.(this.config.model.provider, this.config.model.id);
     if (this.config.thinkingLevel) this.manager.appendThinkingLevelChange?.(this.config.thinkingLevel);
     for (const message of this.history) {

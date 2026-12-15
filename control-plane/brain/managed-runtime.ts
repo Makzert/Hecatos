@@ -156,7 +156,14 @@ export function exitToolStageContext<T>(run: () => T): T { return context.exit(r
 export function assertManagedExecution(): void {
   const current = context.getStore();
   if (current?.blockedError) throw current.blockedError;
-  current?.execution?.assertReady();
+  try {
+    current?.execution?.assertReady();
+  } catch (error) {
+    if (current && ["STAGE_COMMIT_UNAVAILABLE", "STAGE_COMMIT_CONFLICT", "NODE_OUTCOME_UNKNOWN"].includes((error as any)?.code)) {
+      current.blockedError = error;
+    }
+    throw error;
+  }
 }
 
 /** Live consensus verification before dispatching a mutating request without a preceding stage commit (e.g. confirmedRecovery). */

@@ -5,7 +5,7 @@ import {
   hasActiveGatewayActivityForSession,
   restoreManagedGatewayReservations,
 } from "../node-gateway.ts";
-import { appendHecatosContext, appendUntrustedRemoteEventRule } from "../hecatos-context.ts";
+import { DEFAULT_BASE_PROMPT, SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE } from "../hecatos-context.ts";
 import { isInternalSessionId, isSubagentSessionId } from "../subagents/types.ts";
 import type { AppliedFeed } from "./applied-feed.ts";
 import type {
@@ -517,10 +517,7 @@ export async function createHostSessionNow(
   if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("committed session cwd must be an absolute project identity");
   const isSubagent = isSubagentSessionId(sessionId);
   const configuredTools: string[] = Array.isArray(config.tools) ? config.tools : DEFAULT_HOST_TOOLS;
-  const sessionTools = isSubagent ? configuredTools.filter((t) => t !== "subagent") : configuredTools;
-  const defaultSystemPrompt = isSubagent
-    ? appendUntrustedRemoteEventRule("Use the remote Node tools to carry out the user's task.")
-    : appendHecatosContext("Use the remote Node tools to carry out the user's task. During takeover, verify original operations before deciding how to continue.");
+  const sessionTools = [...new Set(isSubagent ? configuredTools.filter((t) => t !== "subagent") : configuredTools)];
   if (config.thinkingLevel !== undefined && !VALID_THINKING_LEVELS.has(config.thinkingLevel)) {
     throw new Error("invalid thinking level");
   }
@@ -532,7 +529,9 @@ export async function createHostSessionNow(
       model: resolvedModel,
       thinkingLevel,
       tools: sessionTools,
-      systemPrompt: config.systemPrompt ?? defaultSystemPrompt,
+      systemPrompt: config.systemPrompt ?? (isSubagent
+        ? `${DEFAULT_BASE_PROMPT}\n\n${SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE}`
+        : DEFAULT_BASE_PROMPT),
       protocolVersion: 1,
       sdkVersion: "hecatos-native-1",
     }),

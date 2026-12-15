@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import type { BrainLeadership, ReplicatedCredentialsRegistry } from "./http-stage-store.ts";
 import {
   FileCredentialStore,
@@ -31,6 +32,7 @@ export class HostCredentialsController {
 
   private llmProvider?: LlmProvider;
   private llmProviderMode?: CredentialMode;
+  private credentialStore?: CredentialStore;
   private credentialsMasterKey?: CredentialsMasterKey;
   private raftCredentialStore?: RaftCredentialStore;
   private raftCredentialsHydrated = false;
@@ -63,6 +65,49 @@ export class HostCredentialsController {
 
   getCredentialMode(): CredentialMode | undefined {
     return this.llmProviderMode;
+  }
+
+  async listCredentialInfo(signal?: AbortSignal): Promise<readonly CredentialInfo[]> {
+    await this.resolveLlmProvider();
+    return this.credentialStore?.list({ signal }) ?? [];
+  }
+
+  private readonlyClusterErrorCode(): string {
+    if (this.llmProviderMode !== "readonly-cluster") {
+      return "provider_credentials_not_managed";
+    }
+    return this.ensureCredentialsKeyLoaded()
+      ? "provider_credentials_cluster_capability_required"
+      : "provider_credentials_cluster_key_required";
+  }
+
+  async setApiKey(providerId: string, apiKey: string, signal?: AbortSignal): Promise<void> {
+    await this.resolveLlmProvider();
+    if (!this.credentialStore || (this.llmProviderMode !== "local-file" && this.llmProviderMode !== "raft")) {
+      throw new Error(this.readonlyClusterErrorCode());
+    }
+    await this.credentialStore.modify(providerId, async (current: Credential | undefined) => {
+      if (current?.type === "oauth") throw new Error("provider_credentials_oauth_present");
+      return { type: "api_key", key: apiKey };
+    }, { signal });
+  }
+
+  async deleteCredential(providerId: string, signal?: AbortSignal): Promise<"deleted" | "missing" | "wrong_type"> {
+    await this.resolveLlmProvider();
+    if (!this.credentialStore || (this.llmProviderMode !== "local-file" && this.llmProviderMode !== "raft")) {
+      throw new Error(this.readonlyClusterErrorCode());
+    }
+    if (this.llmProviderMode === "raft" && this.raftCredentialStore) {
+      return this.raftCredentialStore.deleteApiKey(providerId, { signal });
+    }
+    if (this.credentialStore instanceof FileCredentialStore) {
+      return this.credentialStore.deleteApiKey(providerId, { signal });
+    }
+    const current = await this.credentialStore.read(providerId, { signal });
+    if (!current) return "missing";
+    if (current.type !== "api_key") return "wrong_type";
+    await this.credentialStore.delete(providerId, { signal });
+    return "deleted";
   }
 
   applyCredentialsRegistry(reg: ReplicatedCredentialsRegistry, index: number): void {
@@ -226,6 +271,7 @@ export class HostCredentialsController {
     if (this.ctx.options.llmProvider) {
       this.llmProvider = this.ctx.options.llmProvider;
       this.llmProviderMode = "custom";
+      this.credentialStore = undefined;
       return this.llmProvider;
     }
     const epoch = this.ctx.getIncarnationEpoch();
@@ -258,6 +304,7 @@ export class HostCredentialsController {
     }
     const authPath = join(this.ctx.agentDir, "auth.json");
     let nextProvider: LlmProvider;
+    let nextCredentialStore: CredentialStore;
     if (desiredMode === "raft") {
       this.raftCredentialStore ??= new RaftCredentialStore({
         store: this.ctx.options.store,
@@ -275,21 +322,26 @@ export class HostCredentialsController {
         agentDir: this.ctx.agentDir,
         credentials: this.raftCredentialStore,
       });
+      nextCredentialStore = this.raftCredentialStore;
       if (!isStillCurrent()) return nextProvider;
       if (this.ctx.runtime.executable) {
         await this.hydrateRaftCredentialsOnce();
       }
     } else if (desiredMode === "readonly-cluster") {
+      const fallback = new FileCredentialStore(authPath);
+      nextCredentialStore = new ReadOnlyClusterFallbackCredentialStore(fallback);
       nextProvider = await createPiAiLlmProvider({
         agentDir: this.ctx.agentDir,
-        credentials: new ReadOnlyClusterFallbackCredentialStore(new FileCredentialStore(authPath)),
+        credentials: nextCredentialStore,
       });
     } else {
-      nextProvider = await createPiAiLlmProvider({ agentDir: this.ctx.agentDir });
+      nextCredentialStore = new FileCredentialStore(authPath);
+      nextProvider = await createPiAiLlmProvider({ agentDir: this.ctx.agentDir, credentials: nextCredentialStore });
     }
     if (!isStillCurrent()) return nextProvider;
     this.llmProvider = nextProvider;
     this.llmProviderMode = desiredMode;
+    this.credentialStore = nextCredentialStore;
     if (desiredMode === "raft") {
       for (const hosted of this.ctx.sessions.values()) {
         hosted.session.setLlmProvider(nextProvider);

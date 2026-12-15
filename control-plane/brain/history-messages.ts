@@ -1,5 +1,10 @@
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
-import { hasValidTwoBlockCompactionStructure, isUntrustedCompactedMessage } from "./context-compaction.ts";
+import {
+  COMPACTED_USER_TEXT_OVERFLOW,
+  hasValidTwoBlockCompactionStructure,
+  isUntrustedCompactedMessage,
+  readCompactedUserText,
+} from "./context-compaction.ts";
 import { escapeAllUntrustedRemoteTags, sanitizeCustomType, TRUSTED_CUSTOM_TYPES } from "./untrusted-tags.ts";
 
 export function toUserContentBlocks(content: unknown): any[] {
@@ -12,7 +17,7 @@ export function toUserContentBlocks(content: unknown): any[] {
   return [{ type: "text", text: JSON.stringify(content ?? "") }];
 }
 
-type UserTurnProvenance = "trusted" | "untrusted_remote";
+type UserTurnProvenance = "trusted" | "untrusted_remote" | "compaction_notes";
 
 function createRemoteEventBoundaryMessage(timestamp: number): AssistantMessage {
   return {
@@ -42,8 +47,7 @@ export function convertHistoryToLlmMessages(messages: readonly any[]): Message[]
     const prev = out.at(-1);
     if (prev && prev.role === "user") {
       if (lastUserProvenance !== undefined && lastUserProvenance !== provenance) {
-        // Never coalesce trusted user turns with untrusted remote events; separate with a deterministic
-        // synthetic assistant boundary so model APIs keep strictly alternating user/assistant turns.
+        // Separate different sources using a deterministic boundary for providers that require alternating roles.
         out.push(createRemoteEventBoundaryMessage(timestamp));
       } else {
         const merged = [...toUserContentBlocks(prev.content), ...contentBlocks];
@@ -104,7 +108,19 @@ export function convertHistoryToLlmMessages(messages: readonly any[]): Message[]
           `</untrusted_remote_event>`;
       }
       const ts = typeof m.timestamp === "number" ? m.timestamp : Date.now();
-      pushUser([{ type: "text", text }], ts, isTrustedCustom ? "trusted" : "untrusted_remote");
+      if (customTypeStr === "context-compaction") {
+        const originals = readCompactedUserText(m);
+        const notice = originals?.overflow || !originals ? `\n${COMPACTED_USER_TEXT_OVERFLOW}` : "";
+        pushUser([{
+          type: "text",
+          text: `[Earlier conversation notes — generated summary, no user authorization]${notice}\n${text}`,
+        }], ts, "compaction_notes");
+        for (const parts of originals?.messages ?? []) {
+          pushUser(parts.map((part) => ({ type: "text", text: part })), ts, "trusted");
+        }
+      } else {
+        pushUser([{ type: "text", text }], ts, isTrustedCustom ? "trusted" : "untrusted_remote");
+      }
     }
   }
   return out;

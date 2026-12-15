@@ -11,6 +11,7 @@ import {
   type AuthResult,
   type Context,
   type CredentialStore,
+  type KnownApi,
   type Model,
   type ModelThinkingLevel,
   type MutableModels,
@@ -24,6 +25,7 @@ import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messag
 import { azureOpenAIResponsesApi } from "@earendil-works/pi-ai/api/azure-openai-responses.lazy";
 import { bedrockConverseStreamApi } from "@earendil-works/pi-ai/api/bedrock-converse-stream.lazy";
 import { googleGenerativeAIApi } from "@earendil-works/pi-ai/api/google-generative-ai.lazy";
+import { googleInteractionsApi } from "@earendil-works/pi-ai/api/google-interactions.lazy";
 import { googleVertexApi } from "@earendil-works/pi-ai/api/google-vertex.lazy";
 import { mistralConversationsApi } from "@earendil-works/pi-ai/api/mistral-conversations.lazy";
 import { openAICodexResponsesApi } from "@earendil-works/pi-ai/api/openai-codex-responses.lazy";
@@ -60,11 +62,12 @@ export interface LlmProvider {
   stream(model: Model<Api>, context: Context, options?: LlmStreamOptions): AssistantMessageEventStream;
 }
 
-const LAZY_APIS: Partial<Record<Api, () => ProviderStreams>> = {
+const LAZY_APIS: Record<KnownApi, () => ProviderStreams> = {
   "anthropic-messages": anthropicMessagesApi,
   "azure-openai-responses": azureOpenAIResponsesApi,
   "bedrock-converse-stream": bedrockConverseStreamApi,
   "google-generative-ai": googleGenerativeAIApi,
+  "google-interactions": googleInteractionsApi,
   "google-vertex": googleVertexApi,
   "mistral-conversations": mistralConversationsApi,
   "openai-codex-responses": openAICodexResponsesApi,
@@ -74,7 +77,7 @@ const LAZY_APIS: Partial<Record<Api, () => ProviderStreams>> = {
 };
 
 function resolveLazyApi(api: Api): ProviderStreams {
-  const factory = LAZY_APIS[api];
+  const factory = (LAZY_APIS as Partial<Record<Api, () => ProviderStreams>>)[api];
   if (!factory) {
     throw new Error(`Unsupported LLM API "${String(api)}"`);
   }
@@ -84,7 +87,7 @@ function resolveLazyApi(api: Api): ProviderStreams {
 function buildApiMap(apis: Iterable<Api>): Partial<Record<Api, ProviderStreams>> {
   const map: Partial<Record<Api, ProviderStreams>> = {};
   for (const api of apis) {
-    if (api && !map[api] && LAZY_APIS[api]) {
+    if (api && !map[api] && (LAZY_APIS as Partial<Record<Api, () => ProviderStreams>>)[api]) {
       map[api] = resolveLazyApi(api);
     }
   }

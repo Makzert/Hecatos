@@ -4,6 +4,7 @@ import { RequestBodyTooLargeError } from "../gateway/http-json.ts";
 import { callNodeMediaTicket, validateNodeTransport } from "../gateway/node-client.ts";
 import { getNode } from "../gateway/nodes-config.ts";
 import { createEnvHecatosFetch } from "./tls-fetch.ts";
+import { isProviderLeaderRoute, providerForwardOriginHeader } from "./provider-management.ts";
 
 const MCP_FORWARD_TIMEOUT_MS = 310_000;
 export const MAX_FORWARD_INFLIGHT = 64;
@@ -131,6 +132,7 @@ export function createHostLeaderProxy(
       url.pathname === "/mcp/toggle" ||
       url.pathname === "/mcp/unresolved" ||
       url.pathname === "/mcp/reconcile";
+    const isProviderRoute = isProviderLeaderRoute(request.method, url.pathname);
     if (
       peer &&
       !isStreamingOrBinary &&
@@ -139,7 +141,8 @@ export function createHostLeaderProxy(
         url.pathname === "/models" ||
         url.pathname === "/nodes" ||
         url.pathname.startsWith("/onboard/") ||
-        isMcpRoute)
+        isMcpRoute ||
+        isProviderRoute)
     ) {
       if (forwardInflight >= MAX_FORWARD_INFLIGHT) {
         send(429, { error: "too_many_forwarded_requests", message: "Too many concurrent leader-forwarded requests" });
@@ -191,6 +194,7 @@ export function createHostLeaderProxy(
               ? { "content-type": "application/json" }
               : {}),
           ...(request.headers.authorization ? { authorization: request.headers.authorization } : {}),
+          ...(isProviderRoute ? providerForwardOriginHeader(request.headers.origin) : {}),
         };
         if (typeof request.headers["mcp-session-id"] === "string") {
           forwardHeaders["mcp-session-id"] = request.headers["mcp-session-id"];

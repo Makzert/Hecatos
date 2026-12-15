@@ -15,6 +15,7 @@ import {
   toPiAiTool,
   type HecatosSessionWaitResult,
   type HecatosToolContext,
+  type HecatosToolModelScope,
   type HecatosToolRegistry,
 } from "../runtime/tool-contract.ts";
 import {
@@ -24,7 +25,7 @@ import {
   type ProjectionAttachableSession,
 } from "./committed-projection.ts";
 import type { LlmProvider, LlmStreamFn } from "./llm-provider.ts";
-import { withToolStageContext } from "./managed-runtime.ts";
+import { sessionIsRecovering, withToolStageContext } from "./managed-runtime.ts";
 import { notifyCommandSlotSettled } from "../node-gateway.ts";
 import { StageCoordinator, StageHeadConflictError } from "./stage-coordinator.ts";
 import { eventBatchSize, StageConflictError, type CompactContextResult, type QueueLane, type StageReceipt } from "./stage-store.ts";
@@ -73,7 +74,8 @@ export interface BrainSessionOptions {
   model?: Model<Api>;
   thinkingLevel?: ModelThinkingLevel;
   systemPrompt: string;
-  formatSystemPrompt?: (prompt: string) => string;
+  formatSystemPrompt?: (prompt: string, activeTools: readonly string[]) => string;
+  subagentScope?: HecatosToolModelScope["subagent"];
   backend: BrainBackendGuards;
   compaction?: BrainSessionCompactionOptions;
   transformContext?: (messages: any[]) => Promise<any[]>;
@@ -153,6 +155,7 @@ export class BrainSession implements ProjectionAttachableSession {
 
   private _model: Model<Api> | undefined;
   private _thinkingLevel: ModelThinkingLevel;
+  private _rawSystemPrompt: string;
   private _systemPrompt: string;
   private _activeTools: string[];
   private _isStreaming = false;
@@ -169,11 +172,12 @@ export class BrainSession implements ProjectionAttachableSession {
     cleanup: () => void;
   };
   private readonly listeners = new Set<(event: any) => void>();
-  private readonly formatSystemPrompt?: (prompt: string) => string;
+  private readonly formatSystemPrompt?: (prompt: string, activeTools: readonly string[]) => string;
+  private readonly subagentScope?: HecatosToolModelScope["subagent"];
   private readonly transformContext?: (messages: any[]) => Promise<any[]>;
   private readonly beforeToolCall?: BrainSessionOptions["beforeToolCall"];
   private readonly _compactionEnabled: boolean | (() => boolean);
-  private readonly _maxHotMessages: number;
+  private readonly _maxHotMessages?: number;
   private readonly _keepRecentMessages: number;
   private readonly _compactionThresholdRatio: number;
   private readonly _summaryTimeoutMs: number;
@@ -205,15 +209,26 @@ export class BrainSession implements ProjectionAttachableSession {
     this._model = options.model;
     this._thinkingLevel = options.thinkingLevel ?? "off";
     this.formatSystemPrompt = options.formatSystemPrompt;
-    this._systemPrompt = this.formatSystemPrompt
-      ? this.formatSystemPrompt(options.systemPrompt)
-      : options.systemPrompt;
-    this._activeTools = [...options.activeTools];
+    this.subagentScope = options.subagentScope;
+    this._activeTools = [...new Set(options.activeTools)];
+    this._rawSystemPrompt = options.systemPrompt;
+    this._systemPrompt = this.applySystemPromptFormat(this._rawSystemPrompt);
     this.transformContext = options.transformContext;
     this.beforeToolCall = options.beforeToolCall;
     this._compactionEnabled = options.compaction?.enabled ?? true;
-    this._maxHotMessages = options.compaction?.maxHotMessages ?? 80;
-    this._keepRecentMessages = options.compaction?.keepRecentMessages ?? 6;
+    const rawMaxHot = options.compaction?.maxHotMessages;
+    this._maxHotMessages =
+      typeof rawMaxHot === "number" && Number.isFinite(rawMaxHot) && Math.floor(rawMaxHot) >= 1
+        ? Math.floor(rawMaxHot)
+        : undefined;
+    const defaultKeepRecent = this._maxHotMessages !== undefined
+      ? Math.min(20, Math.max(2, this._maxHotMessages - 2))
+      : 20;
+    const rawKeep = options.compaction?.keepRecentMessages;
+    this._keepRecentMessages =
+      typeof rawKeep === "number" && Number.isFinite(rawKeep) && Math.floor(rawKeep) >= 1
+        ? Math.floor(rawKeep)
+        : defaultKeepRecent;
     this._compactionThresholdRatio = options.compaction?.thresholdRatio ?? 0.75;
     this._summaryTimeoutMs = options.compaction?.summaryTimeoutMs ?? 20_000;
     this._onCompacted = options.compaction?.onCompacted;
@@ -230,7 +245,10 @@ export class BrainSession implements ProjectionAttachableSession {
         get thinkingLevel() { return self._thinkingLevel; },
         set thinkingLevel(v: ModelThinkingLevel) { self._thinkingLevel = v; },
         get systemPrompt() { return self._systemPrompt; },
-        set systemPrompt(v: string) { self._systemPrompt = v; },
+        set systemPrompt(v: string) {
+          self._rawSystemPrompt = v;
+          self._systemPrompt = self.applySystemPromptFormat(v);
+        },
         get tools() { return self.toolRegistry.list(self._activeTools); },
       },
       abort: () => {
@@ -248,23 +266,29 @@ export class BrainSession implements ProjectionAttachableSession {
   get llmProvider(): LlmProvider { return this._llmProvider; }
   setLlmProvider(provider: LlmProvider): void { this._llmProvider = provider; }
 
+  private applySystemPromptFormat(rawPrompt: string): string {
+    return this.formatSystemPrompt
+      ? this.formatSystemPrompt(rawPrompt, this._activeTools)
+      : rawPrompt;
+  }
+
   getActiveToolNames(): string[] {
     return [...this._activeTools];
   }
 
   setActiveToolsByName(names: string[]): void {
-    this._activeTools = [...names];
+    this._activeTools = [...new Set(names)];
+    this._systemPrompt = this.applySystemPromptFormat(this._rawSystemPrompt);
   }
 
   syncFromProjection(projection: CommittedProjection): void {
     if (projection.config.model) this._model = projection.config.model;
     if (projection.config.thinkingLevel) this._thinkingLevel = projection.config.thinkingLevel;
-    if (Array.isArray(projection.config.tools)) this._activeTools = [...projection.config.tools];
+    if (Array.isArray(projection.config.tools)) this._activeTools = [...new Set<string>(projection.config.tools)];
     if (typeof projection.config.systemPrompt === "string") {
-      this._systemPrompt = this.formatSystemPrompt
-        ? this.formatSystemPrompt(projection.config.systemPrompt)
-        : projection.config.systemPrompt;
+      this._rawSystemPrompt = projection.config.systemPrompt;
     }
+    this._systemPrompt = this.applySystemPromptFormat(this._rawSystemPrompt);
   }
 
   subscribe(listener: (event: any) => void): () => void {
@@ -591,12 +615,20 @@ export class BrainSession implements ProjectionAttachableSession {
   private buildToolContext(): HecatosToolContext {
     return createHecatosToolContext({
       sessionId: this.sessionId,
+      activeTools: this.getActiveToolNames(),
       cwd: this.cwd,
       model: this._model,
       getBranch: () => this.projection.manager.getBranch(),
       hasUI: false,
       resolveModel: (provider, id) => this.llmProvider.getModel(provider, id),
       waitForSessionEvent: (timeoutMs, signal) => this.waitForSessionEvent(timeoutMs, signal),
+    });
+  }
+
+  private modelTools() {
+    return this.toolRegistry.toPiAiTools(this._activeTools, {
+      subagent: this.subagentScope,
+      recovering: sessionIsRecovering(this.sessionId),
     });
   }
 
@@ -632,7 +664,7 @@ export class BrainSession implements ProjectionAttachableSession {
           historyMessages = await this.transformContext(historyMessages);
         }
         const llmMessages = convertHistoryToLlmMessages(historyMessages);
-        const tools = this.toolRegistry.toPiAiTools(this._activeTools);
+        const tools = this.modelTools();
         const context: Context = {
           systemPrompt: this._systemPrompt,
           messages: llmMessages,
@@ -956,17 +988,36 @@ export class BrainSession implements ProjectionAttachableSession {
     const contextWindow = typeof (model as any).contextWindow === "number" && (model as any).contextWindow > 0
       ? (model as any).contextWindow
       : 128_000;
-    const overMessageLimit = history.length > this._maxHotMessages;
+    const overMessageLimit = this._maxHotMessages !== undefined && history.length > this._maxHotMessages;
     const overTokenLimit = estimateHistoryTokens(history) > contextWindow * this._compactionThresholdRatio;
     if (!overMessageLimit && !overTokenLimit) return;
 
-    const plan = selectCompactionCutPlan({
+    let plan = selectCompactionCutPlan({
       history,
       stages: this.projection.stages,
       compactedBefore: this.projection.compactedBeforeIndex,
       currentHead,
       keepRecentMessages: this._keepRecentMessages,
     });
+    if (!plan && overTokenLimit && history.length >= 6 && this._keepRecentMessages > 2) {
+      const adaptiveKeep = Math.max(2, Math.min(this._keepRecentMessages - 1, history.length - 4));
+      plan = selectCompactionCutPlan({
+        history,
+        stages: this.projection.stages,
+        compactedBefore: this.projection.compactedBeforeIndex,
+        currentHead,
+        keepRecentMessages: adaptiveKeep,
+      });
+      if (!plan && adaptiveKeep > 2) {
+        plan = selectCompactionCutPlan({
+          history,
+          stages: this.projection.stages,
+          compactedBefore: this.projection.compactedBeforeIndex,
+          currentHead,
+          keepRecentMessages: 2,
+        });
+      }
+    }
     if (!plan) {
       this._lastCompactedHead = currentHead;
       return;
@@ -980,6 +1031,9 @@ export class BrainSession implements ProjectionAttachableSession {
       summaryTimeoutMs: this._summaryTimeoutMs,
       signal,
       plan,
+      finalContextBytes: Math.max(0, Math.floor((contextWindow - Math.min(model.maxTokens || 4_096, contextWindow / 4)
+        - estimateHistoryTokens(plan.retainedMessages) - Math.ceil((this._systemPrompt.length
+          + JSON.stringify(this.modelTools()).length) / 3.5)) * 3.5)),
     });
     if (signal.aborted || this._disposed) return;
     this.backend.assertExecution();

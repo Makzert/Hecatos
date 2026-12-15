@@ -48,15 +48,18 @@ test("directory transfer commits each source, destination and child ID before st
   };
   setTestStageCoordinator(new StageCoordinator(store, "owner-1"));
   const paths: string[] = [];
-  t.mock.method(globalThis, "fetch", async (url: any) => {
+  t.mock.method(globalThis, "fetch", async (url: any, init: any) => {
     const path = new URL(String(url)).pathname;
+    const requestBody = JSON.parse(init.body);
     paths.push(path);
     const body = path === "/health" ? { os: "linux", capabilities: [
       "command-journal-v1", "acl-preserve-v1", "xattr-preserve-v1", "fs-stat-hash-v1",
       "transfer-v2", "transfer-random-read-v1", "transfer-random-write-v1", "transfer-resume-v1", "transfer-expiry-v1",
-    ] } : path === "/fs/stat" ? { exists: true, type: "dir" }
+    ] } : path === "/fs/stat" && requestBody.path === "/from" ? { exists: true, type: "dir" }
       : path === "/list" ? { entries: [{ name: "a.txt", type: "file" }] }
-      : path === "/command/head" ? { nextSeq: 1 } : {};
+      : path === "/command/head" ? { nextSeq: 1 }
+      : path === "/fs/stat" && requestBody.path === "/to" ? { exists: true, type: "dir" }
+      : path === "/fs/stat" ? { exists: false, type: "missing" } : {};
     return new Response(JSON.stringify(body), { status: 200 });
   });
   const tool = createTransferTools(createCommandLanes()).node_transfer;

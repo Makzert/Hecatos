@@ -4,9 +4,13 @@
   "private": true,
   "type": "module",
   "description": "Hecatos native Raft-first Brain runtime, Node gateway, and subagent orchestration",
-  "keywords": ["hecatos", "raft", "agent"],
+  "keywords": [
+    "hecatos",
+    "raft",
+    "agent"
+  ],
   "engines": {
-    "node": ">=22.0.0"
+    "node": ">=22.19.0"
   },
   "bin": {
     "hecatos": "./bin/hecatos.mjs"
@@ -23,7 +27,7 @@
     "test:gateway:integration": "node test-helpers/run-tests.mjs gateway-integration"
   },
   "dependencies": {
-    "@earendil-works/pi-ai": "0.84.2",
+    "@earendil-works/pi-ai": "1.10.0",
     "tsx": "^4.19.2",
     "typebox": "^1.3.14"
   },

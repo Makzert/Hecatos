@@ -123,6 +123,19 @@ export class FileCredentialStore implements CredentialStore {
       await this.writeAll(all);
     }, options?.signal);
   }
+
+  async deleteApiKey(providerId: string, options?: AuthOperationOptions): Promise<"deleted" | "missing" | "wrong_type"> {
+    return this.enqueue(async () => {
+      const all = await this.readAll();
+      const current = all[providerId];
+      if (!current) return "missing";
+      if (current.type !== "api_key") return "wrong_type";
+      options?.signal?.throwIfAborted();
+      delete all[providerId];
+      await this.writeAll(all);
+      return "deleted";
+    }, options?.signal);
+  }
 }
 
 /**

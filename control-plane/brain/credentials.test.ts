@@ -289,6 +289,150 @@ async function setupBoundClusterStore(clusterId = "c-raft-durability") {
   return { bStore, lead, ownerToken: act.ownerToken!, masterKey };
 }
 
+test("RaftCredentialStore conditional API-key deletion handles pending credentials by type", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-raft-delete-api-key-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { bStore, lead, ownerToken, masterKey } = await setupBoundClusterStore("c-delete-api-key-pending");
+  const store = new RaftCredentialStore({
+    store: bStore,
+    masterKey,
+    getClusterId: () => lead.clusterId,
+    getOwnerToken: () => ownerToken,
+    isExecutable: () => true,
+    assertDispatchReady: async () => {},
+    maxCommitAttempts: 1,
+  });
+  t.after(() => store.stop());
+
+  const upsert = bStore.upsertCredential.bind(bStore);
+  bStore.upsertCredential = async () => { throw new Error("simulated temporary registry outage"); };
+  await assert.rejects(store.modify("openai", async () => ({ type: "api_key", key: "test-key" })));
+  assert.equal(await store.deleteApiKey("openai"), "deleted");
+  assert.equal(await store.read("openai"), undefined);
+
+  await assert.rejects(store.modify("anthropic", async () => ({
+    type: "oauth",
+    access: "test-access",
+    refresh: "test-refresh",
+    expires: Date.now() + 60_000,
+  })));
+  assert.equal(await store.deleteApiKey("anthropic"), "wrong_type");
+  assert.equal((await store.read("anthropic"))?.type, "oauth");
+
+  bStore.upsertCredential = upsert;
+  await store.modify("openai", async () => ({ type: "api_key", key: "committed-api-key" }));
+  bStore.upsertCredential = async () => { throw new Error("simulated temporary registry outage"); };
+  await assert.rejects(store.modify("openai", async () => ({
+    type: "oauth",
+    access: "pending-oauth-access",
+    refresh: "pending-oauth-refresh",
+    expires: Date.now() + 60_000,
+  })));
+  assert.equal(await store.deleteApiKey("openai"), "wrong_type");
+  assert.equal((await store.read("openai"))?.type, "oauth", "deleting a committed API key must preserve a same-version pending OAuth credential");
+
+  // If Raft already deleted the record remotely, a stale baseRecordVersion > 0 pending entry must be cleared and reported as missing.
+  bStore.upsertCredential = upsert;
+  const regBeforeDelete = await bStore.getCredentialsRegistry();
+  const openaiRec = regBeforeDelete.credentials.find((r) => r.providerId === "openai")!;
+  await bStore.deleteCredential({ providerId: "openai", expectedRecordVersion: openaiRec.recordVersion }, ownerToken);
+  assert.equal(await store.deleteApiKey("openai"), "missing");
+  assert.equal(await store.read("openai"), undefined);
+
+  await store.modify("google", async () => ({ type: "api_key", key: "committed-google" }));
+  bStore.upsertCredential = async () => { throw new Error("simulated temporary registry outage"); };
+  await assert.rejects(store.modify("google", async () => ({ type: "api_key", key: "pending-google" })));
+  bStore.upsertCredential = upsert;
+  const googleRec = (await bStore.getCredentialsRegistry()).credentials.find((r) => r.providerId === "google")!;
+  await bStore.deleteCredential({ providerId: "google", expectedRecordVersion: googleRec.recordVersion }, ownerToken);
+  assert.equal(await store.deleteApiKey("google"), "missing");
+  assert.equal(await store.read("google"), undefined);
+});
+
+test("FileCredentialStore.deleteApiKey handles missing, api_key, and preserves oauth credentials", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-file-delete-api-key-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new FileCredentialStore(join(dir, "auth.json"));
+
+  assert.equal(await store.deleteApiKey("openai"), "missing");
+  await store.modify("openai", async () => ({ type: "api_key", key: "sk-file-test" }));
+  assert.equal(await store.deleteApiKey("openai"), "deleted");
+  assert.equal(await store.read("openai"), undefined);
+
+  const oauthCred = { type: "oauth" as const, access: "acc", refresh: "ref", expires: Date.now() + 60_000 };
+  await store.modify("anthropic", async () => oauthCred);
+  assert.equal(await store.deleteApiKey("anthropic"), "wrong_type");
+  assert.deepEqual(await store.read("anthropic"), oauthCred);
+});
+
+test("RaftCredentialStore.deleteApiKey handles committed credentials, CAS type race, and transient outages", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-raft-delete-committed-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const { bStore, lead, ownerToken, masterKey } = await setupBoundClusterStore("c-delete-committed");
+  const store = new RaftCredentialStore({
+    store: bStore,
+    masterKey,
+    getClusterId: () => lead.clusterId,
+    getOwnerToken: () => ownerToken,
+    isExecutable: () => true,
+    assertDispatchReady: async () => {},
+    maxCommitAttempts: 3,
+  });
+  t.after(() => store.stop());
+
+  // Committed api_key -> deleted; committed oauth -> wrong_type
+  await store.modify("openai", async () => ({ type: "api_key", key: "sk-committed" }));
+  assert.equal(await store.deleteApiKey("openai"), "deleted");
+  assert.equal(await store.read("openai"), undefined);
+
+  await store.modify("anthropic", async () => ({
+    type: "oauth",
+    access: "acc-1",
+    refresh: "ref-1",
+    expires: Date.now() + 60_000,
+  }));
+  assert.equal(await store.deleteApiKey("anthropic"), "wrong_type");
+  assert.equal((await store.read("anthropic"))?.type, "oauth");
+
+  // Real CAS version-conflict race: api_key concurrently transitions to oauth before delete commits
+  await store.modify("openai", async () => ({ type: "api_key", key: "sk-race" }));
+  const realDelete = bStore.deleteCredential.bind(bStore);
+  let racedOnce = false;
+  bStore.deleteCredential = async (input, token) => {
+    if (!racedOnce && input.providerId === "openai") {
+      racedOnce = true;
+      await bStore.upsertCredential(
+        {
+          expectedRecordVersion: input.expectedRecordVersion,
+          record: encryptCredentialRecord(
+            "openai",
+            { type: "oauth", access: "race-acc", refresh: "race-ref", expires: Date.now() + 60_000 },
+            masterKey,
+            lead.clusterId,
+          ),
+        },
+        ownerToken,
+      );
+      throw new StageConflictError("credential record version conflict");
+    }
+    return realDelete(input, token);
+  };
+  assert.equal(await store.deleteApiKey("openai"), "wrong_type");
+  assert.equal((await store.read("openai"))?.type, "oauth");
+  bStore.deleteCredential = realDelete;
+
+  // Transient outage in fetchFreshRegistry() or deleteCredential() wraps as StageCommitUnavailableError
+  await store.modify("google", async () => ({ type: "api_key", key: "sk-outage" }));
+  const realGetReg = bStore.getCredentialsRegistry.bind(bStore);
+  bStore.getCredentialsRegistry = async () => { throw new Error("stage service HTTP 503: quorum lost"); };
+  await assert.rejects(store.deleteApiKey("google"), StageCommitUnavailableError);
+  bStore.getCredentialsRegistry = realGetReg;
+
+  bStore.deleteCredential = async () => { throw new Error("stage service HTTP 503: leader stepped down"); };
+  await assert.rejects(store.deleteApiKey("google"), StageCommitUnavailableError);
+  bStore.deleteCredential = realDelete;
+});
+
 test("#11 RaftCredentialStore: transient retry (503/timeout/ECONNRESET), lost-ACK confirmation, and post-refresh AbortSignal durability", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hecatos-raft-retry-"));
   t.after(() => rm(dir, { recursive: true, force: true }));

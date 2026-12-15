@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { createAssistantMessageEventStream, type AssistantMessage, type Model } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, type AssistantMessage, type JsonObject, type Model } from "@earendil-works/pi-ai";
 import { InMemoryBranchManager } from "./committed-projection.ts";
 import { createStubLlmProvider } from "./llm-provider.ts";
 import { ManagedBrainHost } from "./host.ts";
@@ -120,7 +120,7 @@ function answer(toolCall?: ToolCall) {
   const stream = createAssistantMessageEventStream();
   queueMicrotask(() => {
     const message: AssistantMessage = {
-      role: "assistant", content: toolCall ? [{ type: "toolCall", ...toolCall }] : [{ type: "text", text: "confirmed answer" }],
+      role: "assistant", content: toolCall ? [{ type: "toolCall", id: toolCall.id, name: toolCall.name, arguments: toolCall.arguments as JsonObject }] : [{ type: "text", text: "confirmed answer" }],
       api: model.api, provider: model.provider, model: model.id, stopReason: toolCall ? "toolUse" : "stop", timestamp: Date.now(),
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
         cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
@@ -499,7 +499,7 @@ test("default managed main sessions deliver Hecatos context in the model systemP
  const h=await harness();
  try {
   await h.host.start();
-  const id=await h.host.createSession({model,tools:[]});
+  const id=await h.host.createSession({model});
   await h.host.admit(id,"hello managed hecatos","hecatos-ctx-input",100);
   await until(()=>h.contexts.length===1&&h.host.sessions.get(id)!.session.isIdle,"hecatos context turn");
   const deliveredPrompt=String(h.contexts[0]?.systemPrompt??"");

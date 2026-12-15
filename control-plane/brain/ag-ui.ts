@@ -426,6 +426,11 @@ export function createAgUiEventTranslator(sessionId: string) {
         return out;
       }
 
+      if (raw.type === "user_queue_changed") {
+        out.push({ ...meta, type: "CUSTOM", name: "user_queue_changed", value: raw.change });
+        return out;
+      }
+
       if (raw.type === "operation_unknown") {
         out.push({
           ...meta,
