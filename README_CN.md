@@ -84,7 +84,7 @@ hecatos --url http://127.0.0.1:9080 --token "$BRAIN_HOST_TOKEN"
 
 ### 2. 配置或接纳节点
 
-如果已有手动部署的节点，可写入 `~/.pi/agent/nodes.json`（读取优先级：`$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json` → 显式开启 `HECATOS_ALLOW_CWD_NODES_CONFIG=1` 时的 `<项目>/.pi/nodes.json`），最小示例见 [`node-agent/nodes.example.json`](node-agent/nodes.example.json)：
+如果已有手动部署的节点，可写入 `~/.pi/agent/nodes.json`（读取优先级：`$HECATOS_NODES_CONFIG` → `$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json` → 显式开启 `HECATOS_ALLOW_CWD_NODES_CONFIG=1` 时的 `<项目>/.pi/nodes.json`），最小示例见 [`node-agent/nodes.example.json`](node-agent/nodes.example.json)：
 
 ```json
 {
@@ -137,6 +137,8 @@ hecatos -m deepseek/deepseek-chat --session <id>
 hecatos --gateway-only --port 9080
 ```
 
+单次执行请使用空闲会话。CLI 将已提交的最终回答一次性写入标准输出。断线后若无法核实回答属于本次输入，会以非零状态退出。中断本地等待后，远端任务仍可能运行。
+
 **常用交互式斜杠命令：**
 * `/nodes` — 探测并列出所有已配置节点状态
 * `/onboard [status|start|stop|invite|revoke <code>]` — 管理节点接入服务与邀请码
@@ -154,7 +156,7 @@ hecatos --gateway-only --port 9080
 | 执行与任务 | `node_exec` / `node_bg` / `node_session` | 同步执行与自动转后台长任务（支持 `\r` 进度条折叠、`/bg/read` 与 `/bg/write` 交互 I/O、分页读取大输出 `resultRef`）；支持 Unix/Windows 持久 `cwd`/`env` 会话与 `{ program, args }` 无 shell 直通 |
 | 会话与编排 | `session_wait` / `subagent` | 当前会话等待后台工具回执或超时；派发 1～4 个隔离上下文子代理执行并行只读调研或单机有界操作 |
 | 文件 | `node_read` / `node_write` / `node_edit` / `node_list` / `node_fs` | 读取、原子写、精确编辑、列目录与 `stat`/`rm`/`mv`/`cp`，保留权限与 ACL/xattr/ADS，支持大结果分页与节点侧变更排队 |
-| 传输 | `node_upload` / `node_download` / `node_transfer` | 分块校验（SHA-256）与断点续传；支持跨节点直传目录并自动跳过未变化文件 |
+| 传输 | `node_upload` / `node_download` / `node_transfer` | 分块校验（SHA-256）与断点续传；目录逐文件提交并跳过未变化文件，中途失败可能保留已完成的变更 |
 | 媒体 | `node_image` / `node_video` / `node_image_model` / `node_video_model` | 区分“展示给用户”（经会话围栏代理在 Web UI 内联播放，不占模型上下文）与“传给模型”（视觉附件与元数据） |
 | 运维 | `node_status` / `node_update` | 单节点定向或全量健康探测、查看在途队列与后台任务、待核实操作恢复（`operationRef`），以及经 SHA-256 校验的安全自升级 |
 

@@ -84,7 +84,7 @@ hecatos --url http://127.0.0.1:9080 --token "$BRAIN_HOST_TOKEN"
 
 ### 2. Configure or Onboard Nodes
 
-If you already have nodes running, add them to `~/.pi/agent/nodes.json` (lookup order: `$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json` → `<cwd>/.pi/nodes.json` when `HECATOS_ALLOW_CWD_NODES_CONFIG=1`). See [`node-agent/nodes.example.json`](node-agent/nodes.example.json):
+If you already have nodes running, add them to `~/.pi/agent/nodes.json` (lookup order: `$HECATOS_NODES_CONFIG` → `$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json` → `<cwd>/.pi/nodes.json` when `HECATOS_ALLOW_CWD_NODES_CONFIG=1`). See [`node-agent/nodes.example.json`](node-agent/nodes.example.json):
 
 ```json
 {
@@ -137,6 +137,8 @@ hecatos -m deepseek/deepseek-chat --session <id>
 hecatos --gateway-only --port 9080
 ```
 
+In single-shot mode, use an idle session. The CLI writes the committed final answer once to stdout. If it cannot tie the answer to this input after a disconnect, it exits with a nonzero status. Interrupting the local wait does not confirm that remote work has stopped.
+
 **Common Interactive CLI Commands:**
 * `/nodes` — Probe and list all configured nodes
 * `/onboard [status|start|stop|invite|revoke <code>]` — Manage node onboarding & invite codes
@@ -154,7 +156,7 @@ Composed of `17` `node_*` tools + `session_wait` + `subagent`:
 | Execution | `node_exec` / `node_bg` / `node_session` | Foreground execution with automatic background promotion (`\r` progress folding, interactive `/bg/read` & `/bg/write` I/O, paged `resultRef` output), persistent Unix/Windows `cwd`/`env` sessions, and shell-free `{ program, args }` invocation |
 | Orchestration | `session_wait` / `subagent` | Wait on background tool receipts or timeout; spawn 1–4 isolated-context subagents for parallel read-only research or bounded per-node execution |
 | Files | `node_read` / `node_write` / `node_edit` / `node_list` / `node_fs` | Read, atomic write, surgical edit, directory listing, and `stat`/`rm`/`mv`/`cp` preserving permissions and ACL/xattr/ADS, with paged results and FIFO mutation queuing |
-| Transfers | `node_upload` / `node_download` / `node_transfer` | Chunked transfers with SHA-256 verification and resume; direct node-to-node directory sync skipping unchanged files |
+| Transfers | `node_upload` / `node_download` / `node_transfer` | Chunked transfers with SHA-256 verification and resume; per-file directory copies skip unchanged files and may leave earlier changes in place on failure |
 | Media | `node_image` / `node_video` / `node_image_model` / `node_video_model` | Separates user-facing inline media (served via session-fenced proxy to Web UI without bloating model context) from model-facing visual attachments |
 | Operations | `node_status` / `node_update` | Targeted or fleet-wide health probes, in-flight queue & background job inspection, `operationRef` recovery, and SHA-256 verified self-updates |
 
