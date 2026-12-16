@@ -821,3 +821,65 @@ test("N6 buildSubagentSystemPrompt includes UNTRUSTED_REMOTE_EVENT_RULE for read
   assert.ok(!actPrompt.includes(UNTRUSTED_REMOTE_EVENT_RULE));
   assert.doesNotMatch(actPrompt, /## Hecatos identity and remote-work rules/);
 });
+
+test("subagent gate allows valid node_recover during recovery (even past deadline/turns) and blocks it outside recovery", async () => {
+  const sessionId = "subagent-gate-node-recover";
+  const offRecovering = registerSessionExecution(sessionId, { assertReady() {}, recovering: true });
+  try {
+    const expiredGate = bindGateHarness({
+      gates: [
+        createSubagentGateHandler({
+          sessionId,
+          mode: "act",
+          allowedNodes: ["node-a"],
+          effectiveTools: ["node_write", "node_status"],
+          maxTurns: 1,
+          deadlineAt: Date.now() - 1000,
+        }),
+      ],
+    });
+    const overTurnCtx = {
+      sessionId,
+      model: textModel,
+      getBranch: () => [
+        { role: "assistant", content: [{ type: "toolCall", id: "b1", name: "node_write", arguments: { node: "node-a", path: "/a", content: "x" } }] },
+        { role: "assistant", content: [{ type: "toolCall", id: "r1", name: "node_recover", arguments: { operationRef: "op-1", action: "adopt" } }] },
+      ],
+    };
+    assert.equal(countUsedToolTurns(overTurnCtx.getBranch()), 1, "node_recover turns must not consume business maxTurns");
+    assert.equal(
+      await expiredGate.runToolCall("node_recover", { operationRef: "op-1", action: "adopt" }, overTurnCtx),
+      undefined,
+    );
+    assert.equal(
+      (await expiredGate.runToolCall("node_recover", { operationRef: "", action: "adopt" }, overTurnCtx))?.block,
+      true,
+    );
+    assert.equal(
+      (await expiredGate.runToolCall("node_recover", { operationRef: "op-1", action: "adopt", extra: 1 }, overTurnCtx))?.block,
+      true,
+    );
+  } finally {
+    offRecovering();
+  }
+
+  const nonRecoveringGate = bindGateHarness({
+    gates: [
+      createSubagentGateHandler({
+        sessionId: "subagent-gate-non-recovering",
+        mode: "act",
+        allowedNodes: ["node-a"],
+        effectiveTools: ["node_write", "node_status"],
+        maxTurns: 3,
+        deadlineAt: Date.now() + 60_000,
+      }),
+    ],
+  });
+  const blocked = await nonRecoveringGate.runToolCall(
+    "node_recover",
+    { operationRef: "op-1", action: "cancel" },
+    { sessionId: "subagent-gate-non-recovering", model: textModel, getBranch: () => [] },
+  );
+  assert.equal(blocked?.block, true);
+  assert.match(blocked?.reason ?? "", /only valid when recovering/);
+});

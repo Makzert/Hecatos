@@ -106,6 +106,45 @@ export interface SubagentToolHostBridge {
   getThinkingLevel(): string;
 }
 
+const compactModelSchema = Type.Optional(Type.String({ description: '"provider/id"' }));
+const compactModeSchema = Type.Optional(StringEnum(["readonly", "act"] as const, { description: "readonly (default) or act (needs nodes)" }));
+const compactThinkingSchema = Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Reasoning level override" }));
+
+const compactSubagentTaskSchema = Type.Object(
+  {
+    name: Type.Optional(Type.String({ description: "Short label (1..64)" })),
+    task: Type.String({ description: "Task prompt (<=16 KiB)" }),
+    mode: compactModeSchema,
+    nodes: Type.Optional(Type.Array(Type.String(), { description: "Allowed nodes (req for act)" })),
+    tools: Type.Optional(Type.Array(Type.String(), { description: "Tool subset" })),
+    model: compactModelSchema,
+    thinkingLevel: compactThinkingSchema,
+    timeoutMs: Type.Optional(Type.Number({ description: `Timeout ms (5000..900000, def ${SUBAGENT_TIMEOUT_DEFAULT_MS})` })),
+    maxTurns: Type.Optional(Type.Number({ description: `Max turns (1..${SUBAGENT_MAX_TURNS_MAX}, def ${SUBAGENT_MAX_TURNS_DEFAULT})` })),
+  },
+  { additionalProperties: false },
+);
+
+const compactSubagentModelParameters = Type.Object(
+  {
+    task: Type.Optional(Type.String({ description: "Single task prompt (exclusive with tasks)" })),
+    tasks: Type.Optional(
+      Type.Array(Type.Union([Type.String(), compactSubagentTaskSchema]), {
+        description: `1..${MAX_TASKS_PER_CALL} parallel tasks (exclusive with task)`,
+      }),
+    ),
+    mode: compactModeSchema,
+    nodes: Type.Optional(Type.Array(Type.String(), { description: "Default allowed nodes (req for act)" })),
+    tools: Type.Optional(Type.Array(Type.String(), { description: "Default tool subset" })),
+    model: compactModelSchema,
+    thinkingLevel: compactThinkingSchema,
+    timeoutMs: Type.Optional(Type.Number({ description: `Default timeout ms (5000..900000, def ${SUBAGENT_TIMEOUT_DEFAULT_MS})` })),
+    maxTurns: Type.Optional(Type.Number({ description: `Default max turns (1..${SUBAGENT_MAX_TURNS_MAX}, def ${SUBAGENT_MAX_TURNS_DEFAULT})` })),
+    allowSharedActNodes: Type.Optional(Type.Boolean({ description: "Allow parallel act tasks to share nodes (def true)" })),
+  },
+  { additionalProperties: false },
+);
+
 export function createSubagentToolDefinition(
   pi: SubagentToolHostBridge,
 ): HecatosToolDefinition {
@@ -122,6 +161,10 @@ export function createSubagentToolDefinition(
       'Use subagent(mode="act", nodes=[...]) for bounded, synchronous per-node work; parallel act tasks may share target nodes by default (set allowSharedActNodes: false to enforce disjoint nodes).',
       "Subagents never create persistent background jobs; use node_bg directly in the main session for long-lived tasks.",
     ],
+    modelView: () => ({
+      description: "Delegate 1..4 isolated readonly or node-scoped act tasks in parallel and receive structured reports.",
+      parameters: compactSubagentModelParameters,
+    }),
     parameters: subagentParametersSchema,
     async execute(toolCallId, rawParams, signal, onUpdate, ctx) {
       const parentSessionId = String(ctx.sessionId ?? "");

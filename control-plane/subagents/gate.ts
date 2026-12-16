@@ -24,6 +24,7 @@ function unwrapEntryMessage(entryOrMessage: unknown): Record<string, any> | unde
 
 function isPureRecoveryToolCallPart(part: any): boolean {
   if (!part || typeof part !== "object" || part.type !== "toolCall") return false;
+  if (part.name === "node_recover") return true;
   const args = part.arguments;
   if (!isPlainObject(args)) return false;
   if (Object.hasOwn(args, "recovery")) return true;
@@ -149,6 +150,19 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
         if (totalToolTurns >= options.maxTurns + 8) {
           return { block: true, terminate: true, reason: "Recovery turn safety ceiling reached." };
         }
+        if (event.toolName === "node_recover") {
+          const keys = Object.keys(input);
+          if (
+            keys.length !== 2 ||
+            keys.some((k) => k !== "operationRef" && k !== "action") ||
+            typeof input.operationRef !== "string" ||
+            input.operationRef.trim().length === 0 ||
+            !["retry", "adopt", "cancel"].includes(input.action)
+          ) {
+            return { block: true, reason: "invalid recovery parameters" };
+          }
+          return undefined;
+        }
         if (Object.hasOwn(input, "recovery")) {
           const rec = input.recovery;
           if (
@@ -200,6 +214,9 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
             block: true,
             reason: "Tool budget exhausted. Write your final text summary now without calling tools.",
           };
+        }
+        if (event.toolName === "node_recover") {
+          return { block: true, reason: "node_recover is only valid when recovering an unverified operation" };
         }
         if (Object.hasOwn(input, "recovery")) {
           return { block: true, reason: "recovery action is only valid when recovering an unverified operation" };

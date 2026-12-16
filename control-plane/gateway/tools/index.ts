@@ -1,5 +1,6 @@
-import { allowsLocalResources, assertNodeOutcomeKnown, isDirectGatewayExecution, isProductionManagedExecution, managedNativeCallId, withToolStageContext } from "../../brain/managed-runtime.ts";
-import { assertRecoveryActionAllowed } from "../../brain/recovery-actions.ts";
+import { StringEnum } from "@earendil-works/pi-ai";
+import { allowsLocalResources, assertManagedExecution, assertNodeOutcomeKnown, isDirectGatewayExecution, isProductionManagedExecution, managedNativeCallId, sessionIsRecovering, withToolStageContext } from "../../brain/managed-runtime.ts";
+import { assertRecoveryActionAllowed, getRecoveryOperation, RecoveryValidationError } from "../../brain/recovery-actions.ts";
 import { Type } from "typebox";
 import type { HecatosToolDefinition, HecatosToolRegistry } from "../../runtime/tool-contract.ts";
 import { executeRecovery, recoveryParameter } from "../recovery.ts";
@@ -64,8 +65,9 @@ export function buildGatewayTools(
   waitSource?: SessionEventWaitSource,
 ): HecatosToolDefinition[] {
   const rawTools = buildRawGatewayTools(services, waitSource);
+  const rawToolsByName = new Map(rawTools.map((tool) => [tool.name, tool]));
 
-  return rawTools.map((registered) => {
+  const wrappedTools: HecatosToolDefinition[] = rawTools.map((registered) => {
     const recoverable = !["node_status", "session_wait"].includes(registered.name);
     return {
       ...registered,
@@ -106,6 +108,69 @@ export function buildGatewayTools(
       },
     };
   });
+
+  const nodeRecoverTool: HecatosToolDefinition = {
+    name: "node_recover",
+    label: "Node Recover",
+    description: "Resolve a pending recovery operation during takeover.",
+    parameters: Type.Object(
+      {
+        operationRef: Type.String({ minLength: 1, description: "Pending recovery operationRef" }),
+        action: StringEnum(["retry", "adopt", "cancel"] as const, { description: "Recovery decision" }),
+      },
+      { additionalProperties: false },
+    ),
+    modelView: (scope) => gatewayToolModelView(nodeRecoverTool, scope),
+    execute(toolCallId, params: any, signal, onUpdate, ctx) {
+      const sessionId = String(ctx.sessionId ?? "");
+      return withToolStageContext(sessionId, toolCallId, () => withNodeRequestSignal(signal, async () => {
+        try {
+          if (!sessionIsRecovering(sessionId)) {
+            return toolErrorResult(new Error("node_recover is only valid when the session is recovering an unverified operation"));
+          }
+          const operationRef = typeof params?.operationRef === "string" ? params.operationRef : "";
+          const action = params?.action;
+          assertRecoveryActionAllowed("control", operationRef);
+          const op = await getRecoveryOperation(operationRef);
+          if (op.toolName === "node_recover" && action === "retry") {
+            return toolErrorResult(new Error("cannot retry a node_recover call; use action=cancel instead"));
+          }
+          const rawTool = op.toolName ? rawToolsByName.get(op.toolName) : undefined;
+          const result = await withNodeResultContext(
+            () =>
+              executeRecovery(
+                op.toolName ?? "",
+                { recovery: { operationRef, action } },
+                rawTool
+                  ? (original) =>
+                      withToolStageContext(
+                        sessionId,
+                        original.toolCallId,
+                        () => rawTool.execute(managedNativeCallId(original.toolCallId), original.input as any, signal, onUpdate, ctx),
+                        original.callInstanceId,
+                      )
+                  : undefined,
+                { commands: services.commands, ctx, onUpdate, watchers: services.watchers },
+              ),
+            !UNBUDGETED_RESULT_TOOL_NAMES.has(op.toolName ?? ""),
+          );
+          assertNodeOutcomeKnown();
+          return result;
+        } catch (error) {
+          assertNodeOutcomeKnown();
+          if (error instanceof RecoveryValidationError) {
+            assertManagedExecution();
+            return toolErrorResult(error);
+          }
+          if (["STAGE_COMMIT_UNAVAILABLE", "STAGE_COMMIT_CONFLICT", "NODE_OUTCOME_UNKNOWN"].includes((error as any)?.code)) throw error;
+          return toolErrorResult(error);
+        }
+      }));
+    },
+  };
+
+  wrappedTools.push(nodeRecoverTool);
+  return wrappedTools;
 }
 
 export function registerHecatosGatewayTools(registry: HecatosToolRegistry, services: GatewayServices, waitSource?: SessionEventWaitSource) {

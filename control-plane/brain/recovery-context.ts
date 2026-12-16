@@ -66,7 +66,7 @@ export function buildRecoveryContext(
   }
   if (pending.length) messages.push({
     role: "user", timestamp: leadership.index,
-    content: [{ type: "text", text: "你正在接替上一任 Brain leader。以下原操作结果待核实（unknown）；尚无 node_request 的调用标为 not_dispatched。已派发请求先观察，再选择采纳、等待、取消或满足去重条件的原身份重试。call_only/not_dispatched 的原调用可选择原参数首次执行，或派发前取消。普通新业务操作暂缓。详情过期不代表原命令未执行。\n"
+    content: [{ type: "text", text: "你正在接替上一任 Brain leader。以下原操作结果待核实（unknown）；尚无 node_request 的调用标为 not_dispatched。所有待核实项必须通过 node_recover({\"operationRef\":\"<operationRef>\",\"action\":\"retry\"|\"adopt\"|\"cancel\"}) 结案（禁止直接重传原业务参数如 command/node/path，否则会被恢复锁拦截）。其中：已派发（unknown）先用 node_status({operationRef}) 或观察工具核实，再选 adopt/cancel/retry；未派发（call_only/not_dispatched）直接调用 node_recover({\"operationRef\":\"<operationRef>\",\"action\":\"retry\"})（按原参数首次执行）或 \"cancel\"（派发前取消）。普通新业务操作暂缓。详情过期不代表原命令未执行。\n"
       + JSON.stringify({ leadership, pending: pending.map((operation) => ({ ...operation, status: operation.serializedBody ? "unknown" : "not_dispatched" })) }) }],
   });
   return { messages, recovering: pending.length > 0, pending };

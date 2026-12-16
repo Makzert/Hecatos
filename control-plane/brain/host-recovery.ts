@@ -70,7 +70,8 @@ export async function finalizeConfirmedHostRecoveryCalls(
   const stages = hosted.projection.stages;
   const calls = toolInvocations(stages);
   for (const control of calls) {
-    const ref = (control.input as any)?.recovery?.operationRef;
+    const ref = (control.input as any)?.recovery?.operationRef
+      ?? (control.toolName === "node_recover" ? (control.input as any)?.operationRef : undefined);
     if (!ref || control.result || !control.validation) continue;
     const original = calls.find((call) =>
       call.id === ref

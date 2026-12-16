@@ -4,7 +4,7 @@ import { mkdtemp, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { MemoryStageStore, StageCommitUnavailableError } from "../brain/stage-store.ts";
+import { MemoryStageStore, StageCommitUnavailableError, StageConflictError } from "../brain/stage-store.ts";
 import { StageCoordinator } from "../brain/stage-coordinator.ts";
 import { NodeOutcomeUnknownError, registerSessionExecution, sessionIsRecovering, setTestStageCoordinator, unregisterSessionExecution, withToolStageContext } from "../brain/managed-runtime.ts";
 import { createHecatosToolContext, HecatosToolRegistry } from "../runtime/tool-contract.ts";
@@ -200,6 +200,63 @@ test("recovery wrapper blocks new business calls but allows real result pages", 
   assert.equal(page.content[0].type === "text" ? page.content[0].text : "", "实际结果😀");
   assert.equal(page.details.nextOffset, 16); assert.equal(h.calls.some((item) => item.path === "/write"), false);
   services.watchers.reset();
+});
+
+test("node_recover returns tool errors on non-recovering or stale operationRef and resolves call_only cancel cleanly", async (t) => {
+  const h = await setup(t);
+  const registered = new HecatosToolRegistry();
+  const services = createGatewayServices();
+  registerHecatosGatewayTools(registered, services);
+  const ctx = createHecatosToolContext({ sessionId: "session", getBranch: () => [] });
+  const nodeRecover = registered.get("node_recover")!;
+  try {
+    // 1. Typo'd / unknown operationRef during recovery returns isError toolResult (does not throw barrier)
+    const staleRes = await nodeRecover.execute("rec-stale", { operationRef: "nonexistent-op", action: "cancel" }, undefined, undefined, ctx);
+    assert.equal(staleRes.isError, true);
+    assert.match(staleRes.content[0].type === "text" ? staleRes.content[0].text : "", /not an unfinished confirmed operation/);
+
+    // 2. Pending call_only op can be cancelled via node_recover without passing raw business params
+    await h.coordinator.commit("session", "main", "tool_call", { toolCallId: "undisp-1", toolName: "node_exec", input: { node: "test", command: "echo hi" } }, undefined, "undisp-stage");
+    const cancelRes = await nodeRecover.execute("rec-cancel", { operationRef: "undisp-stage", action: "cancel" }, undefined, undefined, ctx);
+    assert.equal(Boolean(cancelRes.isError), false);
+    assert.equal(cancelRes.details?.decision, "cancel");
+
+    // 2b. Recursive retry of a pending node_recover call is rejected as toolErrorResult (cancel remains allowed)
+    registerSessionExecution("session", { recovering: true, assertReady() {} });
+    await h.coordinator.commit("session", "main", "tool_call", { toolCallId: "rec-self-1", toolName: "node_recover", input: { operationRef: "undisp-stage", action: "cancel" } }, undefined, "rec-self-stage");
+    const selfRetryRes = await nodeRecover.execute("rec-self-retry", { operationRef: "rec-self-stage", action: "retry" }, undefined, undefined, ctx);
+    assert.equal(selfRetryRes.isError, true);
+    assert.match(selfRetryRes.content[0].type === "text" ? selfRetryRes.content[0].text : "", /cannot retry a node_recover call/);
+    const selfCancelRes = await nodeRecover.execute("rec-self-cancel", { operationRef: "rec-self-stage", action: "cancel" }, undefined, undefined, ctx);
+    assert.equal(Boolean(selfCancelRes.isError), false);
+
+    // 2c. Real Raft StageConflictError during node_recover commit propagates fail-closed as infrastructure barrier
+    registerSessionExecution("session", { recovering: true, assertReady() {} });
+    await h.coordinator.commit("session", "main", "tool_call", { toolCallId: "raft-409-1", toolName: "node_exec", input: { node: "test", command: "echo 409" } }, undefined, "raft-409-stage");
+    const origCommit = h.store.commit.bind(h.store);
+    h.store.commit = async (...args) => {
+      if (args[0].kind === "context_change" && (args[0].payload as any)?.action === "recovery_decision") {
+        throw new StageConflictError("stale ownerToken on 409");
+      }
+      return origCommit(...args);
+    };
+    try {
+      await assert.rejects(
+        nodeRecover.execute("rec-raft-409", { operationRef: "raft-409-stage", action: "cancel" }, undefined, undefined, ctx),
+        /stale ownerToken on 409/,
+      );
+    } finally {
+      h.store.commit = origCommit;
+    }
+
+    // 3. When session is NOT recovering, node_recover returns isError toolResult without throwing
+    registerSessionExecution("session", { recovering: false, assertReady() {} });
+    const notRecRes = await nodeRecover.execute("rec-not-recovering", { operationRef: "undisp-stage", action: "cancel" }, undefined, undefined, ctx);
+    assert.equal(notRecRes.isError, true);
+    assert.match(notRecRes.content[0].type === "text" ? notRecRes.content[0].text : "", /only valid when the session is recovering/);
+  } finally {
+    services.watchers.reset();
+  }
 });
 
 test("node_write replay renders actual endpoint result instead of undefined success", async (t) => {

@@ -83,6 +83,8 @@ const IDENTITY_RULE = [
 const NODE_RULES = [false, true].map((hasStatus) =>
   `For machine operations, use \`node_*\` tools and specify the target node. Verify deployment details with available evidence${hasStatus ? " (use \`node_status\` for node health and capabilities)" : ""}. Keep a node job (node and bgId) distinct from its cwd/env session (node and sessionId). Do not bypass a blocked Guard. Guard changes require user authorization. Stop blind retries and report concrete diagnostics when nodes are unreachable or a tool repeatedly fails.`,
 );
+const TOOL_CONVENTIONS_RULE =
+  "Shared `node_*` parameter conventions: `node` is the target node name; `path`/`cwd` are absolute paths on the target node (relative `cwd` allowed with `sessionId`); `queueWaitMs` is mutation queue wait in ms (default 5000; 25000 for upload/transfer/update; max 25000, 0=fail fast); `sourceEncoding` defaults to auto/BOM then UTF-8 (utf16le/utf16be/gbk/gb18030 supported); `shellProfile` selects Windows shell (`cmd`/`powershell`/`pwsh`); `expectedSha256` enables optimistic SHA-256 locking.";
 const BG_RULE =
   "To request termination while retaining the native final receipt, use `node_bg action=kill`. Use `node_bg action=cancel` for obsolete work whose receipt should be suppressed. A termination request alone does not confirm the process stopped.";
 const WAIT_RULE =
@@ -91,7 +93,7 @@ const DELEGATION_RULE =
   "Prefer delegating independent multi-step investigations or parallel work via `subagent`, and keep simple one-shot calls direct. Keep tightly dependent steps together. Check the mode, available tools, node scope, and evidence required before delegating. Default readonly excludes command execution and mutations. Use act only for synchronous work already authorized on explicit nodes. Treat session completion as distinct from task completion and verify critical findings.";
 
 const CURRENT_PROTOCOL_SECTIONS = [
-  AUTHORITY_RULE, ...NODE_RULES, IDENTITY_RULE, TAKEOVER_RULE, BG_RULE, WAIT_RULE, DELEGATION_RULE, COMPLETION_RULE,
+  AUTHORITY_RULE, ...NODE_RULES, TOOL_CONVENTIONS_RULE, IDENTITY_RULE, TAKEOVER_RULE, BG_RULE, WAIT_RULE, DELEGATION_RULE, COMPLETION_RULE,
 ];
 const EVENT_RULES = [
   ...LEGACY_EVENT_RULES, UNTRUSTED_REMOTE_EVENT_RULE, SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE,
@@ -188,10 +190,12 @@ export function assembleHecatosSystemPrompt(options: HecatosSystemPromptOptions)
   }
   const tools = new Set(options.activeTools);
   const strippedBase = stripBuiltins(basePrompt, true);
+  const hasNodeTools = options.activeTools.some((name) => name.startsWith("node_"));
   const protocol = [
     hasUnreplacedBuiltinHeading(strippedBase) ? "" : HECATOS_CONTEXT_MARKER,
     AUTHORITY_RULE,
-    options.activeTools.some((name) => name.startsWith("node_")) ? NODE_RULES[Number(tools.has("node_status"))]! : "",
+    hasNodeTools ? NODE_RULES[Number(tools.has("node_status"))]! : "",
+    hasNodeTools ? TOOL_CONVENTIONS_RULE : "",
     IDENTITY_RULE,
     tools.has("subagent") ? DELEGATION_RULE : "",
     TAKEOVER_RULE,

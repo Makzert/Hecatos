@@ -82,7 +82,7 @@ test("gateway services have no circular dependencies or imports of the extension
   for (const file of files) visit(file, []);
 });
 
-test("composition registers the 17 Node tools and adds session_wait without starting services", async (t) => {
+test("composition registers the 17 Node tools plus session_wait and node_recover without starting services", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hecatos-composition-"));
   const old = process.env.PI_NODES_CONFIG;
   process.env.PI_NODES_CONFIG = join(dir, "nodes.json");
@@ -91,7 +91,7 @@ test("composition registers the 17 Node tools and adds session_wait without star
   const a = createGatewayServices(); const b = createGatewayServices();
   const registry = new HecatosToolRegistry();
   registerHecatosGatewayTools(registry, a);
-  assert.deepEqual(registry.names(), ["node_exec", "node_read", "node_image", "node_video", "node_image_model", "node_video_model", "node_write", "node_edit", "node_session", "node_bg", "node_fs", "node_upload", "node_download", "node_transfer", "node_list", "node_update", "node_status", "session_wait"]);
+  assert.deepEqual(registry.names(), ["node_exec", "node_read", "node_image", "node_video", "node_image_model", "node_video_model", "node_write", "node_edit", "node_session", "node_bg", "node_fs", "node_upload", "node_download", "node_transfer", "node_list", "node_update", "node_status", "session_wait", "node_recover"]);
   assert.notEqual(a.commands, b.commands); assert.notEqual(a.watchers, b.watchers); assert.notEqual(a.onboarding, b.onboarding);
   assert.equal(a.onboarding.isRunning(), false); assert.equal(b.onboarding.isRunning(), false);
   assert.equal(a.watchers.snapshot().bgTimers, 0);

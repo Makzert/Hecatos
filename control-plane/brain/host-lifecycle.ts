@@ -24,7 +24,7 @@ import type { BrainHostOptions, HostedSession } from "./host.ts";
 export const DEFAULT_HOST_TOOLS = [
   "node_exec", "node_read", "node_image", "node_video", "node_image_model", "node_video_model",
   "node_write", "node_edit", "node_session", "node_bg", "node_fs", "node_upload", "node_download",
-  "node_transfer", "node_list", "node_update", "node_status", "session_wait", "subagent",
+  "node_transfer", "node_list", "node_update", "node_status", "session_wait", "node_recover", "subagent",
 ];
 export const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
