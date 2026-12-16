@@ -17,23 +17,35 @@ function formatUptime(sec?: number): string {
 export function NodesDrawer({
   client,
   open,
+  isOverlay = false,
   onClose,
   onError,
+  nodes,
+  nodesLoading,
+  nodesError,
+  onRefreshNodes,
 }: {
   client: WebBrainClient;
   open: boolean;
+  isOverlay?: boolean;
   onClose: () => void;
   onError?: (err: unknown) => void;
+  nodes: readonly BrainNodeInfo[];
+  nodesLoading: boolean;
+  nodesError: string | null;
+  onRefreshNodes: (probe?: boolean) => Promise<void>;
 }) {
-  const [nodes, setNodes] = useState<BrainNodeInfo[]>([]);
   const [onboard, setOnboard] = useState<OnboardStatus | null>(null);
   const [latestInvite, setLatestInvite] = useState<OnboardInviteResult | null>(null);
-  const [loading, setLoading] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [onboardLoading, setOnboardLoading] = useState(false);
+  const [onboardError, setOnboardError] = useState<string | null>(null);
   const { copiedKey, copy } = useCopyFeedback(1500);
   const mountedRef = useRef(true);
   const clientGenRef = useRef(0);
   const refreshSeqRef = useRef(0);
+
+  const loading = nodesLoading || onboardLoading;
+  const error = onboardError || nodesError;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -42,33 +54,35 @@ export function NodesDrawer({
     };
   }, []);
 
-  const refresh = useCallback(async () => {
+  const refreshOnboard = useCallback(async () => {
     const gen = clientGenRef.current;
     const seq = ++refreshSeqRef.current;
-    setLoading(true);
-    setError(null);
+    setOnboardLoading(true);
+    setOnboardError(null);
     try {
-      const [nodeList, onboardSt] = await Promise.all([client.fetchNodes(true), client.onboardStatus()]);
+      const onboardSt = await client.onboardStatus();
       if (!mountedRef.current || clientGenRef.current !== gen || refreshSeqRef.current !== seq) return;
-      setNodes(nodeList);
       setOnboard(onboardSt);
     } catch (err) {
       if (!mountedRef.current || clientGenRef.current !== gen || refreshSeqRef.current !== seq) return;
       if (err instanceof WebBrainAuthError) onError?.(err);
-      setError(err instanceof Error ? err.message : String(err));
+      setOnboardError(err instanceof Error ? err.message : String(err));
     } finally {
       if (mountedRef.current && clientGenRef.current === gen && refreshSeqRef.current === seq) {
-        setLoading(false);
+        setOnboardLoading(false);
       }
     }
   }, [client, onError]);
 
+  const refresh = useCallback(async () => {
+    await Promise.all([onRefreshNodes(true), refreshOnboard()]);
+  }, [onRefreshNodes, refreshOnboard]);
+
   useEffect(() => {
     clientGenRef.current += 1;
     refreshSeqRef.current += 1;
-    setLoading(false);
-    setError(null);
-    setNodes([]);
+    setOnboardLoading(false);
+    setOnboardError(null);
     setOnboard(null);
     setLatestInvite(null);
   }, [client]);
@@ -79,7 +93,7 @@ export function NodesDrawer({
 
   const handleInvite = async () => {
     const gen = clientGenRef.current;
-    setError(null);
+    setOnboardError(null);
     try {
       const inv = await client.onboardInvite();
       if (!mountedRef.current || clientGenRef.current !== gen) return;
@@ -88,13 +102,13 @@ export function NodesDrawer({
     } catch (err) {
       if (!mountedRef.current || clientGenRef.current !== gen) return;
       if (err instanceof WebBrainAuthError) onError?.(err);
-      setError(err instanceof Error ? err.message : String(err));
+      setOnboardError(err instanceof Error ? err.message : String(err));
     }
   };
 
   const handleRevoke = async (code?: string) => {
     const gen = clientGenRef.current;
-    setError(null);
+    setOnboardError(null);
     try {
       const next = await client.onboardRevoke(code);
       if (!mountedRef.current || clientGenRef.current !== gen) return;
@@ -103,14 +117,19 @@ export function NodesDrawer({
     } catch (err) {
       if (!mountedRef.current || clientGenRef.current !== gen) return;
       if (err instanceof WebBrainAuthError) onError?.(err);
-      setError(err instanceof Error ? err.message : String(err));
+      setOnboardError(err instanceof Error ? err.message : String(err));
     }
   };
 
   if (!open) return null;
 
   return (
-    <aside className="nodes-drawer">
+    <aside
+      className={`nodes-drawer ${isOverlay ? "nodes-drawer-overlay" : ""}`}
+      role={isOverlay ? "dialog" : undefined}
+      aria-modal={isOverlay ? true : undefined}
+      aria-label="Nodes and onboarding"
+    >
       <div className="drawer-header">
         <div className="drawer-title">
           <Server size={16} />

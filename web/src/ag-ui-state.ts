@@ -190,6 +190,7 @@ export interface SessionViewStamp {
 
 export interface SessionUiState {
   sessionId: string;
+  hydrated: boolean;
   activationId?: string;
   viewStamp?: SessionViewStamp;
   index: number;
@@ -241,8 +242,8 @@ function snapshotUserQueue(raw: any, index: number): UserQueue {
 function assistantInterruption(raw: any): HecatosUiMessage["interruption"] {
   if (raw?.role !== "assistant") return undefined;
   if (raw.stopReason === "error") return { reason: "error", message: String(raw.errorMessage || "LLM request failed") };
-  if (raw.stopReason === "aborted") return { reason: "cancelled", message: "回复已取消" };
-  if (raw.stopReason === "length") return { reason: "length", message: "回复达到长度限制" };
+  if (raw.stopReason === "aborted") return { reason: "cancelled", message: "Response cancelled" };
+  if (raw.stopReason === "length") return { reason: "length", message: "Response reached length limit" };
   return undefined;
 }
 
@@ -279,9 +280,33 @@ function withObservedIndex(state: SessionUiState, candidateIndex: unknown): Sess
   };
 }
 
+export function clearSessionUserQueue(
+  state: SessionUiState,
+  expected?: { head: number; activationId?: string },
+): SessionUiState {
+  if (state.userQueue.steer.length === 0 && state.userQueue.followUp.length === 0) {
+    return state;
+  }
+  if (
+    expected &&
+    (state.userQueue.head !== expected.head || state.activationId !== expected.activationId)
+  ) {
+    return state;
+  }
+  return {
+    ...state,
+    userQueue: {
+      head: state.userQueue.head,
+      steer: [],
+      followUp: [],
+    },
+  };
+}
+
 export function createInitialSessionState(sessionId: string): SessionUiState {
   return {
     sessionId,
+    hydrated: false,
     index: 0,
     isRunning: false,
     recovering: false,
@@ -382,6 +407,7 @@ export function applyAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
     const model = runtime.model ?? cfg.model;
     return {
       sessionId: nextSessionId,
+      hydrated: true,
       activationId: nextActivationId,
       viewStamp: nextViewStamp,
       index: nextIndex,
@@ -407,7 +433,9 @@ export function applyAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
     return state;
   }
 
-  return withObservedIndex(applyLiveAgUiEvent(state, ev), ev.index);
+  const live = applyLiveAgUiEvent(state, ev);
+  const updated = withObservedIndex(live, ev.index);
+  return live !== state && !updated.hydrated ? { ...updated, hydrated: true } : updated;
 }
 
 function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
@@ -606,6 +634,18 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
       recordSeenMessageId(nextSeen, messageId);
     }
     const clearStreaming = msg.role === "assistant";
+    const committedItemId = typeof val.itemId === "string" && val.itemId.length > 0 ? val.itemId : undefined;
+    const hasQueuedItem =
+      committedItemId !== undefined &&
+      (state.userQueue.steer.some(({ itemId }) => itemId === committedItemId) ||
+        state.userQueue.followUp.some(({ itemId }) => itemId === committedItemId));
+    const nextUserQueue = hasQueuedItem
+      ? {
+          head: state.userQueue.head,
+          steer: state.userQueue.steer.filter(({ itemId }) => itemId !== committedItemId),
+          followUp: state.userQueue.followUp.filter(({ itemId }) => itemId !== committedItemId),
+        }
+      : state.userQueue;
     const nextState: SessionUiState = {
       ...state,
       index:
@@ -613,6 +653,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
           ? Math.max(state.index, val.index)
           : state.index,
       committed: [...state.committed, msg],
+      userQueue: nextUserQueue,
       streamingMessage: clearStreaming ? undefined : state.streamingMessage,
       lastError: clearStreaming ? undefined : state.lastError,
       seenMessageIds: nextSeen,

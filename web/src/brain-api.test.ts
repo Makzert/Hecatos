@@ -1228,3 +1228,58 @@ test("WebBrainClient exposes Provider routes with caller cancellation and acknow
     globalThis.fetch = originalFetch;
   }
 });
+
+test("WebBrainClient.deleteSession sends bodyless DELETE and configureSession supports title", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method: string; headers: Headers; body: unknown }> = [];
+  globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const headers = new Headers(init?.headers);
+    requests.push({
+      url,
+      method: init?.method ?? "GET",
+      headers,
+      body: init?.body,
+    });
+    if (url.endsWith("/health")) {
+      return new Response(JSON.stringify({ executable: true, activationId: "act-del" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/sessions/s%2F1") && init?.method === "DELETE") {
+      return new Response(JSON.stringify({ deleted: true }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/sessions/s1/config") && init?.method === "POST") {
+      const parsed = JSON.parse(String(init.body ?? "{}"));
+      return new Response(JSON.stringify(parsed.title === null ? {} : { title: parsed.title }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const client = new WebBrainClient({ baseUrl: "http://127.0.0.1:9080", token: "tok" });
+    const delRes = await client.deleteSession("s/1");
+    assert.deepEqual(delRes, { deleted: true });
+
+    const delReq = requests.find((r) => r.method === "DELETE");
+    assert.ok(delReq);
+    assert.equal(new URL(delReq.url).pathname, "/sessions/s%2F1");
+    assert.equal(delReq.body, undefined);
+    assert.equal(delReq.headers.has("content-type"), false);
+
+    const renamed = await client.configureSession("s1", { title: "My Session" });
+    assert.deepEqual(renamed, { title: "My Session" });
+
+    const cleared = await client.configureSession("s1", { title: null });
+    assert.deepEqual(cleared, {});
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

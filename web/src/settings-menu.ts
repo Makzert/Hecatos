@@ -1,6 +1,7 @@
 import {
   WebBrainAuthError,
   WebBrainConnectError,
+  WebBrainHttpError,
   type BrainCatalog,
   type BrainProviderStatus,
   type BrainProviders,
@@ -133,10 +134,17 @@ export function groupModelsByProvider<T extends { provider: string; id: string; 
   return Array.from(grouped, ([provider, items]) => ({ provider, models: items }));
 }
 
-export function filterProviderEntries<T extends { providerId: string }>(providers: readonly T[], query: string): T[] {
+export function filterProviderEntries<T extends { providerId: string; name?: string }>(
+  providers: readonly T[],
+  query: string,
+): T[] {
   const normalizedQuery = query.trim().toLocaleLowerCase();
   if (!normalizedQuery) return [...providers];
-  return providers.filter((provider) => provider.providerId.toLocaleLowerCase().includes(normalizedQuery));
+  return providers.filter(
+    (provider) =>
+      provider.providerId.toLocaleLowerCase().includes(normalizedQuery) ||
+      Boolean(provider.name?.toLocaleLowerCase().includes(normalizedQuery)),
+  );
 }
 
 export function shouldRestoreSettingsOpener(input: {
@@ -168,13 +176,44 @@ export function applyUpdatedProviderStatus(
   updated: BrainProviderStatus,
 ): BrainProviders | null {
   if (!current) return current;
+  const usesExplicitDirectory = Array.isArray(current.presets);
+  const shouldKeep = !usesExplicitDirectory || updated.kind === "custom" || isProviderConfigured(updated);
   let matched = false;
-  const providers = current.providers.map((entry) => {
-    if (entry.providerId !== updated.providerId) return entry;
-    matched = true;
-    return updated;
-  });
-  return matched ? { ...current, providers } : current;
+  const nextProviders: BrainProviderStatus[] = [];
+  for (const entry of current.providers) {
+    if (entry.providerId === updated.providerId) {
+      matched = true;
+      if (shouldKeep) nextProviders.push(updated);
+    } else {
+      nextProviders.push(entry);
+    }
+  }
+  if (!matched) {
+    if (!shouldKeep) return current;
+    nextProviders.push(updated);
+  }
+  return { ...current, providers: nextProviders };
+}
+
+export function removeProviderStatus(
+  current: BrainProviders | null,
+  providerId: string,
+): BrainProviders | null {
+  if (!current) return current;
+  const nextProviders = current.providers.filter((entry) => entry.providerId !== providerId);
+  return nextProviders.length === current.providers.length ? current : { ...current, providers: nextProviders };
+}
+
+export function parseCustomModelList(raw: string): Array<{ id: string }> {
+  const seen = new Set<string>();
+  const out: Array<{ id: string }> = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const id = part.trim();
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id });
+  }
+  return out;
 }
 
 function isSafeProviderId(providerId: string): boolean {
@@ -274,9 +313,13 @@ export function filterCatalogByProviders(
     }
   }
 
+  const usesExplicitDirectory = Boolean(providers && Array.isArray(providers.presets));
   const isVisibleProvider = (rawProvider: string): boolean => {
     const id = rawProvider.trim();
     if (disabledSet.has(id)) return false;
+    if (usesExplicitDirectory) {
+      return configuredSet.has(id);
+    }
     if (providers && knownProviderSet.has(id) && !configuredSet.has(id)) return false;
     return true;
   };
@@ -319,15 +362,78 @@ export function formatProviderAuthError(error: WebBrainAuthError): string {
   return "Authentication failed. Update your Bearer token in Connection settings.";
 }
 
-export function formatProviderMutationError(error: unknown, action: "save" | "delete"): string {
+const CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export function validateCustomBaseUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || CONTROL_CHAR_RE.test(trimmed)) {
+    return "Enter a valid http:// or https:// Base URL.";
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return "Base URL must start with http:// or https://.";
+    }
+    if (parsed.username || parsed.password || !parsed.hostname) {
+      return "Base URL must not contain embedded credentials.";
+    }
+    return null;
+  } catch {
+    return "Enter a valid http:// or https:// Base URL.";
+  }
+}
+
+export function isDiscoveryFallbackError(error: unknown): boolean {
+  if (error instanceof WebBrainHttpError) {
+    if (error.status === 404 || error.status === 501) return true;
+    const code = error.code ?? error.message.trim();
+    return (
+      code === "provider_models_not_supported" ||
+      code === "provider_models_empty" ||
+      code === "provider_models_fetch_failed" ||
+      code === "invalid_models"
+    );
+  }
+  const msg = error instanceof Error ? error.message.trim() : "";
+  return (
+    msg === "provider_models_not_supported" ||
+    msg === "provider_models_empty" ||
+    msg === "provider_models_fetch_failed" ||
+    msg === "invalid_models"
+  );
+}
+
+export function formatProviderMutationError(
+  error: unknown,
+  action: "save" | "delete" | "create_custom" | "delete_custom" | "discover_models" | "refresh_models",
+): string {
   if (error instanceof WebBrainAuthError) {
     return formatProviderAuthError(error);
   }
   if (error instanceof WebBrainConnectError) {
     return error.message;
   }
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return action === "discover_models" || action === "refresh_models" || action === "create_custom"
+      ? "Timed out fetching models from the provider."
+      : "Request timed out. Please retry.";
+  }
+  if (
+    error instanceof WebBrainHttpError &&
+    (error.status === 404 || error.status === 501) &&
+    (action === "discover_models" || action === "refresh_models") &&
+    error.code !== "custom_provider_not_found"
+  ) {
+    return "This Brain host does not support automatic model fetching yet. Enter model IDs manually or update Brain host.";
+  }
+  const code =
+    error instanceof WebBrainHttpError && error.code
+      ? error.code
+      : error instanceof Error
+        ? error.message.trim()
+        : "";
   const message = error instanceof Error ? error.message.trim() : "";
-  switch (message) {
+  switch (code) {
     case "provider_credentials_oauth_present":
       return "This provider uses OAuth. API key changes are blocked.";
     case "provider_credentials_oauth_delete_unsupported":
@@ -342,15 +448,130 @@ export function formatProviderMutationError(error: unknown, action: "save" | "de
       return "No stored API key was found for this provider.";
     case "invalid_api_key":
       return "Invalid API key. Check for empty input or unsupported control characters.";
+    case "invalid_provider_id":
+      return "Invalid provider ID. Use letters, digits, dots, hyphens, or underscores.";
+    case "invalid_provider_name":
+      return "Invalid display name. Remove control characters and keep it under 256 characters.";
+    case "provider_id_reserved":
+      return "That provider ID is reserved by a built-in preset. Add it from the Preset tab instead.";
+    case "unsupported_api":
+      return "Unsupported API protocol. Choose one of the supported protocols.";
+    case "invalid_base_url":
+      return "Invalid Base URL. Enter a valid http:// or https:// URL without embedded credentials.";
+    case "invalid_models":
+      return "Invalid model list. Enter at least one unique model ID.";
+    case "custom_providers_local_only":
+      return "Custom providers can only be managed on a local single-node Brain host.";
+    case "custom_provider_not_found":
+      return "Custom provider was not found.";
+    case "custom_provider_changed":
+      return "This provider's endpoint changed while refreshing. Retry to fetch models for the updated endpoint.";
+    case "models_config_corrupt":
+      return "Local models.json is invalid JSON. Fix it manually before editing custom providers.";
+    case "provider_models_unauthorized":
+      return "Provider rejected authentication (401/403). Check your API key.";
+    case "provider_models_timeout":
+      return "Timed out fetching models from the provider.";
+    case "provider_models_fetch_failed":
+      return "Could not fetch models from the provider. Check the Base URL or enter model IDs manually.";
+    case "provider_models_empty":
+      return "Provider returned no models. Check the Base URL or enter model IDs manually.";
+    case "provider_models_not_supported":
+      return "This API protocol does not support automatic model listing. Enter model IDs manually.";
+    case "provider_models_response_too_large":
+      return "Provider model list response exceeded the 2 MiB safety limit.";
     case "leader_not_ready":
     case "providers_unavailable":
       return "Brain leader is temporarily unavailable. Please retry.";
     default:
-      if (message.includes("HECATOS_CREDENTIALS_KEY") || message.includes("credentials-registry-v1")) {
+      if (
+        message.includes("HECATOS_CREDENTIALS_KEY") ||
+        message.includes("credentials-registry-v1") ||
+        message.includes("local single-node Brain host")
+      ) {
         return message;
+      }
+      if (action === "discover_models") {
+        return "Could not fetch models from the provider. Check the Base URL or enter model IDs manually.";
+      }
+      if (action === "refresh_models") {
+        return "Could not refresh models from the provider. Retry or check the endpoint.";
+      }
+      if (action === "create_custom") {
+        return "Could not save the custom provider. Check your fields and retry.";
+      }
+      if (action === "delete_custom") {
+        return "Could not remove the custom provider. Retry.";
       }
       return action === "save"
         ? "Could not save the API key. Check credential write access and retry."
         : "Could not delete the credential. Check credential write access and retry.";
+  }
+}
+
+export function resolveNewSessionModelRef(
+  visibleCatalog: BrainCatalog | null,
+  preferredModel?: { provider: string; id: string } | null,
+): { provider: string; id: string } | undefined {
+  const list = visibleCatalog?.modelList;
+  if (!visibleCatalog || !Array.isArray(list) || list.length === 0) return undefined;
+  if (
+    preferredModel &&
+    list.some(
+      (m) => m.provider === preferredModel.provider && m.id === preferredModel.id,
+    )
+  ) {
+    return { provider: preferredModel.provider, id: preferredModel.id };
+  }
+  if (visibleCatalog.defaultModel) {
+    return {
+      provider: visibleCatalog.defaultModel.provider,
+      id: visibleCatalog.defaultModel.id,
+    };
+  }
+  const first = list[0];
+  return first ? { provider: first.provider, id: first.id } : undefined;
+}
+
+export type WelcomeBgPattern = "none" | "dots" | "grid" | "mesh";
+
+export const WELCOME_BG_STORAGE_KEY = "hecatos.ui.welcomeBg";
+export const DEFAULT_WELCOME_BG_PATTERN: WelcomeBgPattern = "dots";
+
+export const WELCOME_BG_OPTIONS: readonly { id: WelcomeBgPattern; label: string }[] = [
+  { id: "none", label: "None" },
+  { id: "dots", label: "Dots" },
+  { id: "grid", label: "Grid" },
+  { id: "mesh", label: "Mesh" },
+];
+
+const VALID_WELCOME_BG_PATTERNS = new Set<string>(WELCOME_BG_OPTIONS.map((opt) => opt.id));
+
+export function isWelcomeBgPattern(value: unknown): value is WelcomeBgPattern {
+  return typeof value === "string" && VALID_WELCOME_BG_PATTERNS.has(value);
+}
+
+export function loadWelcomeBgPattern(
+  storage: Pick<Storage, "getItem"> | null | undefined,
+): WelcomeBgPattern {
+  if (!storage) return DEFAULT_WELCOME_BG_PATTERN;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(WELCOME_BG_STORAGE_KEY);
+  } catch {
+    return DEFAULT_WELCOME_BG_PATTERN;
+  }
+  return isWelcomeBgPattern(raw) ? raw : DEFAULT_WELCOME_BG_PATTERN;
+}
+
+export function saveWelcomeBgPattern(
+  storage: Pick<Storage, "setItem"> | null | undefined,
+  pattern: WelcomeBgPattern,
+): void {
+  if (!storage || !isWelcomeBgPattern(pattern)) return;
+  try {
+    storage.setItem(WELCOME_BG_STORAGE_KEY, pattern);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
   }
 }

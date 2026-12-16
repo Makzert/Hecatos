@@ -3,6 +3,7 @@ import test from "node:test";
 import {
   applyAgUiEvent,
   buildUiMessages,
+  clearSessionUserQueue,
   createInitialSessionState,
   MAX_SEEN_MESSAGE_IDS,
   parseBgWatcherEventDisplay,
@@ -533,4 +534,102 @@ test("empty-text aborted reply omits [Error] prefix and does not duplicate inter
 
   const partialLike = toThreadMessageLike(msgs[1]);
   assert.match(String(partialLike.metadata?.custom?.interruption ?? ""), /upstream reset/);
+});
+
+test("message_committed reconciles userQueue without advancing head, and clearSessionUserQueue respects head/activationId fence", () => {
+  let state = createInitialSessionState("s-queue");
+  state = applyAgUiEvent(state, {
+    type: "STATE_SNAPSHOT",
+    activationId: "act-1",
+    index: 10,
+    snapshot: {
+      sessionId: "s-queue",
+      activationId: "act-1",
+      index: 10,
+      queue: {
+        head: 10,
+        steer: [
+          { itemId: "item-1", message: { role: "user", content: [{ type: "text", text: "first" }] } },
+          { itemId: "item-2", message: { role: "user", content: [{ type: "text", text: "second" }] } },
+        ],
+        followUp: [],
+      },
+      history: { head: 10, entries: [] },
+    },
+  });
+
+  // Watcher message_committed with unrelated itemId keeps userQueue reference-equal and head unchanged
+  const queueBeforeWatcher = state.userQueue;
+  state = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "message_committed",
+    activationId: "act-1",
+    value: {
+      messageId: "m-watcher",
+      itemId: "watcher-1",
+      index: 11,
+      message: { role: "custom", customType: "node-bg-result", content: "done" },
+    },
+  });
+  assert.equal(state.userQueue, queueBeforeWatcher);
+  assert.equal(state.userQueue.head, 10);
+
+  // User message_committed removes item-1 without advancing userQueue.head, so same-index batch take still removes item-2
+  state = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "message_committed",
+    activationId: "act-1",
+    value: {
+      messageId: "m-user-1",
+      itemId: "item-1",
+      index: 12,
+      message: { role: "user", content: [{ type: "text", text: "first" }] },
+    },
+  });
+  assert.deepEqual(state.userQueue.steer.map((i) => i.itemId), ["item-2"]);
+  assert.equal(state.userQueue.head, 10);
+
+  // clearSessionUserQueue fenced by mismatched head or activationId is a no-op (does not clobber newer enqueues/snapshots)
+  assert.equal(clearSessionUserQueue(state, { head: 9, activationId: "act-1" }), state);
+  assert.equal(clearSessionUserQueue(state, { head: 10, activationId: "act-2" }), state);
+
+  // Same-index user_queue_changed(take) at index 12 still applies because userQueue.head stayed 10
+  const afterTake = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "user_queue_changed",
+    activationId: "act-1",
+    index: 12,
+    value: { action: "take", itemIds: ["item-1", "item-2"] },
+  });
+  assert.deepEqual(afterTake.userQueue.steer, []);
+  assert.equal(afterTake.userQueue.head, 12);
+  // Already empty -> same-ref no-op
+  assert.equal(clearSessionUserQueue(afterTake, { head: 12, activationId: "act-1" }), afterTake);
+
+  // Matching fence clears stale queue when SSE clear was missed
+  const cleared = clearSessionUserQueue(state, { head: 10, activationId: "act-1" });
+  assert.deepEqual(cleared.userQueue.steer, []);
+  assert.equal(cleared.userQueue.head, 10);
+});
+
+test("SessionUiState.hydrated starts false and becomes true on STATE_SNAPSHOT or accepted live event", () => {
+  const initial = createInitialSessionState("s-hydrate");
+  assert.equal(initial.hydrated, false);
+
+  // Unknown/no-op event (with or without numeric index) leaves hydrated false
+  const afterNoop = applyAgUiEvent(initial, { type: "UNKNOWN_EVENT" });
+  assert.equal(afterNoop.hydrated, false);
+  const afterIndexedNoop = applyAgUiEvent(initial, { type: "UNKNOWN_EVENT", index: 0 });
+  assert.equal(afterIndexedNoop.hydrated, false);
+
+  // STATE_SNAPSHOT sets hydrated true even when history is empty
+  const afterSnap = applyAgUiEvent(initial, {
+    type: "STATE_SNAPSHOT",
+    snapshot: { sessionId: "s-hydrate", index: 0, runtime: {}, config: {}, history: { entries: [] } },
+  });
+  assert.equal(afterSnap.hydrated, true);
+
+  // Accepted live event also sets hydrated true
+  const afterRunStart = applyAgUiEvent(initial, { type: "RUN_STARTED" });
+  assert.equal(afterRunStart.hydrated, true);
 });

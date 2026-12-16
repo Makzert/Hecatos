@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { WebBrainAuthError, WebBrainConnectError } from "./brain-api.ts";
+import { WebBrainAuthError, WebBrainConnectError, WebBrainHttpError } from "./brain-api.ts";
 import {
+  DEFAULT_WELCOME_BG_PATTERN,
   DISABLED_PROVIDERS_STORAGE_KEY,
   MAX_DISABLED_PROVIDERS,
+  WELCOME_BG_STORAGE_KEY,
   applyUpdatedProviderStatus,
   closeSettingsMenu,
   filterCatalogByProviders,
@@ -15,17 +17,24 @@ import {
   groupModelsByProvider,
   getSessionConfigLockReason,
   initialSettingsMenuState,
+  isDiscoveryFallbackError,
   isProviderConfigured,
   isProviderEnabled,
   isThinkingConfigurable,
+  isWelcomeBgPattern,
   loadDisabledProviders,
+  loadWelcomeBgPattern,
   navigateSettingsMenu,
   normalizeConnectionDraft,
   openSettingsMenu,
+  parseCustomModelList,
+  removeProviderStatus,
   saveDisabledProviders,
+  saveWelcomeBgPattern,
   setProviderEnabled,
   shouldRestoreSettingsOpener,
   toggleSettingsMenu,
+  validateCustomBaseUrl,
 } from "./settings-menu.ts";
 
 test("openSettingsMenu syncs connection draft only when entering connection from non-connection state", () => {
@@ -91,9 +100,15 @@ test("settings drawer keeps connection subpage and moves model/thinking out of d
   assert.equal("providers" in opened, false);
 });
 
-test("provider directory search filters names case-insensitively and preserves source order", () => {
-  const providers = [{ providerId: "OpenAI" }, { providerId: "anthropic" }, { providerId: "OpenRouter" }];
+test("provider directory search filters IDs and display names case-insensitively and preserves source order", () => {
+  const providers = [
+    { providerId: "OpenAI" },
+    { providerId: "anthropic" },
+    { providerId: "OpenRouter" },
+    { providerId: "local-vllm", name: "Internal Qwen Cluster" },
+  ];
   assert.deepEqual(filterProviderEntries(providers, "  OPEN "), [providers[0], providers[2]]);
+  assert.deepEqual(filterProviderEntries(providers, "  qwen "), [providers[3]]);
   assert.deepEqual(filterProviderEntries(providers, "  "), providers);
   assert.deepEqual(filterProviderEntries(providers, "missing"), []);
 });
@@ -244,25 +259,37 @@ test("summary helpers handle null catalog, thinking levels, and attention states
   assert.equal(getConnectionSummary("connected", "/api", false), "/api");
 });
 
-test("applyUpdatedProviderStatus patches only the updated provider immutably", () => {
+test("applyUpdatedProviderStatus upserts configured/custom providers and removes deleted built-ins under presets contract", () => {
   const initial = {
     credentialMode: "local-file" as const,
     writable: true,
+    customProvidersWritable: true,
+    presets: [
+      { providerId: "openai", apiKeySupported: true, oauthSupported: false },
+      { providerId: "anthropic", apiKeySupported: true, oauthSupported: false },
+    ],
     providers: [
-      { providerId: "openai", credentialType: null, configured: false, writable: true, modelCount: 0 },
-      { providerId: "anthropic", credentialType: "api_key" as const, configured: true, writable: true, modelCount: 2 },
+      { providerId: "anthropic", kind: "builtin" as const, credentialType: "api_key" as const, configured: true, writable: true, modelCount: 2 },
     ],
   };
-  const updated = { providerId: "openai", credentialType: "api_key" as const, configured: true, writable: true, modelCount: 5 };
-  const next = applyUpdatedProviderStatus(initial, updated);
-  assert.notEqual(next, initial);
-  assert.deepEqual(next?.providers[0], updated);
-  assert.equal(next?.providers[1], initial.providers[1]);
-  assert.equal(applyUpdatedProviderStatus(null, updated), null);
-  assert.equal(
-    applyUpdatedProviderStatus(initial, { ...updated, providerId: "unknown" }),
-    initial,
-  );
+  const addedPreset = { providerId: "openai", kind: "builtin" as const, credentialType: "api_key" as const, configured: true, writable: true, modelCount: 5 };
+  const afterAdd = applyUpdatedProviderStatus(initial, addedPreset);
+  assert.notEqual(afterAdd, initial);
+  assert.deepEqual(afterAdd?.providers.map((p) => p.providerId), ["anthropic", "openai"]);
+
+  // Deleting built-in key removes it from explicit directory
+  const afterDelete = applyUpdatedProviderStatus(afterAdd, { ...addedPreset, credentialType: null, configured: false, modelCount: 0 });
+  assert.deepEqual(afterDelete?.providers.map((p) => p.providerId), ["anthropic"]);
+
+  // Custom keyless provider is upserted and removeProviderStatus removes it
+  const custom = { providerId: "local-ollama", kind: "custom" as const, credentialType: null, configured: false, writable: true, modelCount: 1 };
+  const afterCustom = applyUpdatedProviderStatus(afterDelete, custom);
+  assert.deepEqual(afterCustom?.providers.map((p) => p.providerId), ["anthropic", "local-ollama"]);
+  const afterRemove = removeProviderStatus(afterCustom, "local-ollama");
+  assert.deepEqual(afterRemove?.providers.map((p) => p.providerId), ["anthropic"]);
+
+  assert.equal(applyUpdatedProviderStatus(null, addedPreset), null);
+  assert.deepEqual(parseCustomModelList("  m1, m2\nm1\n , m3 "), [{ id: "m1" }, { id: "m2" }, { id: "m3" }]);
 });
 
 test("formatProviderMutationError maps auth and backend error codes to actionable messages", () => {
@@ -280,6 +307,19 @@ test("formatProviderMutationError maps auth and backend error codes to actionabl
   assert.match(formatProviderMutationError(new Error("provider_credential_not_found"), "delete"), /No stored API key/i);
   assert.match(formatProviderMutationError(new Error("invalid_api_key"), "save"), /Invalid API key/i);
   assert.match(formatProviderMutationError(new Error("leader_not_ready"), "save"), /leader is temporarily unavailable/i);
+  assert.match(formatProviderMutationError(new WebBrainHttpError(502, "Upstream 401", "provider_models_unauthorized"), "discover_models"), /rejected authentication/i);
+  assert.match(formatProviderMutationError(new WebBrainHttpError(504, "timeout", "provider_models_timeout"), "refresh_models"), /Timed out/i);
+  assert.match(formatProviderMutationError(new WebBrainHttpError(404, "Not found"), "discover_models"), /does not support automatic model fetching/i);
+  const timeoutErr = new Error("aborted");
+  timeoutErr.name = "TimeoutError";
+  assert.match(formatProviderMutationError(timeoutErr, "discover_models"), /Timed out fetching models/i);
+  assert.match(formatProviderMutationError(timeoutErr, "save"), /Request timed out/i);
+  assert.equal(isDiscoveryFallbackError(new WebBrainHttpError(404, "Not found")), true);
+  assert.equal(isDiscoveryFallbackError(new WebBrainHttpError(400, "nope", "provider_models_not_supported")), true);
+  assert.equal(isDiscoveryFallbackError(new WebBrainHttpError(502, "auth", "provider_models_unauthorized")), false);
+  assert.equal(validateCustomBaseUrl("https://api.example.com/v1"), null);
+  assert.notEqual(validateCustomBaseUrl("not-a-url"), null);
+  assert.notEqual(validateCustomBaseUrl("https://user:pass@api.example.com/v1"), null);
   assert.match(formatProviderMutationError(new Error("unexpected"), "save"), /Could not save/i);
   assert.match(formatProviderMutationError(new Error("unexpected"), "delete"), /Could not delete/i);
 });
@@ -375,4 +415,63 @@ test("isProviderConfigured, isProviderEnabled, and filterCatalogByProviders hide
   });
   assert.equal(filtered?.defaultModel, null);
   assert.equal(filterCatalogByProviders(null, providers, ["openai"]), null);
+
+  // Under the new explicit directory contract (presets present), providers not in providers.providers are hidden immediately
+  const explicitProviders = {
+    ...providers,
+    presets: [{ providerId: "openai", apiKeySupported: true, oauthSupported: false }],
+    providers: [
+      { providerId: "openai-codex", kind: "builtin" as const, credentialType: "oauth" as const, configured: true, writable: false, modelCount: 1 },
+    ],
+  };
+  const explicitFiltered = filterCatalogByProviders(catalog, explicitProviders, []);
+  assert.deepEqual(explicitFiltered?.modelList.map((m) => m.provider), ["openai-codex"]);
+  assert.equal(explicitFiltered?.defaultModel, null);
+});
+
+test("welcome background pattern persistence validates allowlist and handles corrupt or throwing storage", () => {
+  assert.equal(isWelcomeBgPattern("none"), true);
+  assert.equal(isWelcomeBgPattern("dots"), true);
+  assert.equal(isWelcomeBgPattern("grid"), true);
+  assert.equal(isWelcomeBgPattern("mesh"), true);
+  assert.equal(isWelcomeBgPattern("toString"), false);
+  assert.equal(isWelcomeBgPattern("__proto__"), false);
+  assert.equal(isWelcomeBgPattern(""), false);
+  assert.equal(isWelcomeBgPattern(" dots "), false);
+
+  const backing = new Map<string, string>();
+  const storage = {
+    getItem(key: string) {
+      return backing.has(key) ? backing.get(key)! : null;
+    },
+    setItem(key: string, value: string) {
+      backing.set(key, value);
+    },
+  };
+
+  assert.equal(loadWelcomeBgPattern(null), DEFAULT_WELCOME_BG_PATTERN);
+  assert.equal(loadWelcomeBgPattern(storage), DEFAULT_WELCOME_BG_PATTERN);
+
+  backing.set(WELCOME_BG_STORAGE_KEY, "invalid-pattern");
+  assert.equal(loadWelcomeBgPattern(storage), DEFAULT_WELCOME_BG_PATTERN);
+
+  backing.set(WELCOME_BG_STORAGE_KEY, "constructor");
+  assert.equal(loadWelcomeBgPattern(storage), DEFAULT_WELCOME_BG_PATTERN);
+
+  saveWelcomeBgPattern(storage, "mesh");
+  assert.equal(loadWelcomeBgPattern(storage), "mesh");
+
+  saveWelcomeBgPattern(storage, "bogus" as any);
+  assert.equal(loadWelcomeBgPattern(storage), "mesh");
+
+  const throwing = {
+    getItem() {
+      throw new Error("denied");
+    },
+    setItem() {
+      throw new Error("quota");
+    },
+  };
+  assert.equal(loadWelcomeBgPattern(throwing), DEFAULT_WELCOME_BG_PATTERN);
+  assert.doesNotThrow(() => saveWelcomeBgPattern(throwing, "grid"));
 });

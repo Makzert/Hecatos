@@ -69,14 +69,24 @@ function readImage(file: File): Promise<DraftImage> {
     const reader = new FileReader();
     reader.onload = () => {
       if (typeof reader.result !== "string" || !reader.result.includes(",")) {
-        reject(new Error("无法读取附件"));
+        reject(new Error("Failed to read attachment"));
         return;
       }
       resolve({ type: "image", name: file.name, mimeType: file.type, data: reader.result.split(",", 2)[1] });
     };
-    reader.onerror = () => reject(reader.error ?? new Error("无法读取附件"));
+    reader.onerror = () => reject(reader.error ?? new Error("Failed to read attachment"));
     reader.readAsDataURL(file);
   });
+}
+
+export interface SessionQueueStamp {
+  head: number;
+  activationId?: string;
+}
+
+export interface SessionInputsOptions {
+  getQueueStamp?: (sessionId: string) => SessionQueueStamp | undefined;
+  onQueueCleared?: (sessionId: string, expected?: SessionQueueStamp) => void;
 }
 
 /** One in-memory input state per session for the lifetime of a connection. */
@@ -84,7 +94,10 @@ export class SessionInputs {
   private readonly sessions = new Map<string, SessionInputState>();
   private readonly listeners = new Set<() => void>();
 
-  constructor(private readonly client: Pick<WebBrainClient, "sendInput" | "hasInputReceipt" | "clearQueue">) {}
+  constructor(
+    private readonly client: Pick<WebBrainClient, "sendInput" | "hasInputReceipt" | "clearQueue">,
+    private readonly options: SessionInputsOptions = {},
+  ) {}
 
   get(sessionId: string): SessionInputState {
     return this.sessions.get(sessionId) ?? INITIAL_STATE;
@@ -114,7 +127,7 @@ export class SessionInputs {
     const total = files.reduce((sum, file) => sum + Math.ceil(file.size / 3) * 4, 0)
       + state.draft.images.reduce((sum, image) => sum + image.data.length, 0);
     if (files.some((file) => !INPUT_IMAGE_TYPES.some((type) => type === file.type) || !file.size) || total > limit) {
-      this.update(sessionId, (previous) => ({ ...previous, feedback: "附件需为 PNG、JPEG、GIF 或 WebP，总大小不超过 256 KiB。" }));
+      this.update(sessionId, (previous) => ({ ...previous, feedback: "Attachments must be PNG, JPEG, GIF, or WebP and 256 KiB total max." }));
       return;
     }
     this.update(sessionId, (previous) => ({ ...previous, readingImages: true }));
@@ -137,7 +150,7 @@ export class SessionInputs {
     const draft: InputDraft = options.starter === undefined ? state.draft : { ...EMPTY_DRAFT, text: options.starter };
     if ((!draft.text.trim() && !draft.images.length) || state.readingImages) return;
     if (this.hasMatchingInput(sessionId, draft) && !options.asNew) {
-      this.update(sessionId, (previous) => ({ ...previous, feedback: "相同内容有一条待核实的原消息。" }));
+      this.update(sessionId, (previous) => ({ ...previous, feedback: "A matching message is pending verification." }));
       return;
     }
     const pending: PendingInput = { operationId: makeOperationId(), draft, status: "sending" };
@@ -186,9 +199,9 @@ export class SessionInputs {
     try {
       const found = await this.client.hasInputReceipt(sessionId, operationId, wireInput(previous.draft));
       if (found) {
-        this.replace(sessionId, checking, undefined, "已核实原消息收件。");
+        this.replace(sessionId, checking, undefined, "Verified: original message was received.");
       } else {
-        this.replace(sessionId, checking, { ...previous, error: "在可读取的记录中没有找到原消息回执。" });
+        this.replace(sessionId, checking, { ...previous, error: "No receipt found for the original message." });
       }
     } catch (error) {
       this.replace(sessionId, checking, { ...previous, error: errorMessage(error) });
@@ -197,7 +210,7 @@ export class SessionInputs {
 
   confirmPending(sessionId: string, operationId: string) {
     const pending = this.get(sessionId).pending.find((input) => input.operationId === operationId);
-    if (pending) this.replace(sessionId, pending, undefined, "已确认原消息收件。");
+    if (pending) this.replace(sessionId, pending, undefined, "Confirmed: original message was received.");
   }
 
   dismiss(sessionId: string, operationId: string) {
@@ -208,14 +221,16 @@ export class SessionInputs {
 
   async clearQueue(sessionId: string) {
     if (this.get(sessionId).clearing) return;
+    const expected = this.options.getQueueStamp?.(sessionId);
     this.update(sessionId, (state) => ({ ...state, clearing: true }));
     let feedback: string;
     try {
       const cleared = await this.client.clearQueue(sessionId, makeOperationId());
+      this.options.onQueueCleared?.(sessionId, expected);
       const count = cleared.steering.length + cleared.followUp.length;
-      feedback = count ? `已清除 ${count} 条待处理消息。` : "没有待清除的消息。";
+      feedback = count ? `Cleared ${count} queued message${count === 1 ? "" : "s"}.` : "No queued messages to clear.";
     } catch (error) {
-      feedback = `清空队列结果未确认。 ${errorMessage(error)}`;
+      feedback = `Could not confirm queue clear. ${errorMessage(error)}`;
     }
     this.update(sessionId, (state) => ({ ...state, clearing: false, feedback }));
   }

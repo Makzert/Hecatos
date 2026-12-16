@@ -11,6 +11,7 @@ export interface ComposerModelPickerProps {
   configLockReason: string | null;
   onSelectModel: (modelKey: string) => void;
   onSelectThinking: (level: string) => void;
+  openModelSignal?: number;
 }
 
 type OpenMenu = "model" | "thinking" | null;
@@ -24,14 +25,23 @@ export function ComposerModelPicker({
   configLockReason,
   onSelectModel,
   onSelectThinking,
+  openModelSignal,
 }: ComposerModelPickerProps) {
   const groupIdPrefix = useId();
+  const modelListboxId = useId();
+  const thinkingListboxId = useId();
   const containerRef = useRef<HTMLDivElement>(null);
   const modelTriggerRef = useRef<HTMLButtonElement>(null);
   const thinkingTriggerRef = useRef<HTMLButtonElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const modelListRef = useRef<HTMLDivElement>(null);
+  const thinkingListRef = useRef<HTMLDivElement>(null);
+  const pendingScrollIndexRef = useRef<number | null>(null);
+  const lastSignalRef = useRef<number>(openModelSignal ?? 0);
   const [openMenu, setOpenMenu] = useState<OpenMenu>(null);
   const [query, setQuery] = useState("");
+  const [activeModelIndex, setActiveModelIndex] = useState(0);
+  const [activeThinkingIndex, setActiveThinkingIndex] = useState(0);
 
   const modelList = catalog?.modelList ?? EMPTY_MODELS;
   const currentModelKey = currentModel ? `${currentModel.provider}:${currentModel.id}` : "";
@@ -39,6 +49,34 @@ export function ComposerModelPicker({
   const thinkingConfigurable = isThinkingConfigurable(supportedThinking);
 
   const groupedModels = useMemo(() => groupModelsByProvider(modelList, query), [modelList, query]);
+  const flatModels = useMemo(() => {
+    const entries: Array<{ key: string; model: NonNullable<BrainCatalog["modelList"]>[number]; flatIndex: number }> = [];
+    for (const group of groupedModels) {
+      for (const model of group.models) {
+        entries.push({ key: `${model.provider}:${model.id}`, model, flatIndex: entries.length });
+      }
+    }
+    return entries;
+  }, [groupedModels]);
+
+  const safeActiveModelIndex = flatModels.length > 0 ? Math.min(activeModelIndex, flatModels.length - 1) : 0;
+  const activeModelOptionId =
+    openMenu === "model" && flatModels.length > 0 ? `${modelListboxId}-opt-${safeActiveModelIndex}` : undefined;
+
+  const safeActiveThinkingIndex =
+    supportedThinking.length > 0 ? Math.min(activeThinkingIndex, supportedThinking.length - 1) : 0;
+  const activeThinkingOptionId =
+    openMenu === "thinking" && supportedThinking.length > 0
+      ? `${thinkingListboxId}-opt-${safeActiveThinkingIndex}`
+      : undefined;
+
+  useEffect(() => {
+    if (openModelSignal === undefined || openModelSignal === lastSignalRef.current) return;
+    lastSignalRef.current = openModelSignal;
+    if (modelList.length > 0 || Boolean(currentModel)) {
+      setOpenMenu("model");
+    }
+  }, [openModelSignal, modelList.length, currentModel]);
 
   useEffect(() => {
     if (openMenu === "thinking" && !thinkingConfigurable) {
@@ -54,7 +92,17 @@ export function ComposerModelPicker({
       return;
     }
     if (openMenu === "model") {
+      const currentIdx = flatModels.findIndex((entry) => entry.key === currentModelKey);
+      const targetIdx = currentIdx >= 0 ? currentIdx : 0;
+      pendingScrollIndexRef.current = targetIdx;
+      setActiveModelIndex(targetIdx);
       searchRef.current?.focus();
+    } else if (openMenu === "thinking") {
+      const currentIdx = supportedThinking.indexOf(thinkingLevel);
+      const targetIdx = currentIdx >= 0 ? currentIdx : 0;
+      pendingScrollIndexRef.current = targetIdx;
+      setActiveThinkingIndex(targetIdx);
+      thinkingListRef.current?.focus();
     }
 
     const handlePointerDown = (event: PointerEvent) => {
@@ -77,7 +125,31 @@ export function ComposerModelPicker({
       document.removeEventListener("pointerdown", handlePointerDown);
       document.removeEventListener("keydown", handleKeyDown);
     };
+    // Only re-initialize active index / focus when openMenu itself transitions.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openMenu]);
+
+  useEffect(() => {
+    if (openMenu !== "model" || !activeModelOptionId || pendingScrollIndexRef.current !== safeActiveModelIndex) return;
+    pendingScrollIndexRef.current = null;
+    const activeEl = modelListRef.current?.querySelector<HTMLElement>(`#${CSS.escape(activeModelOptionId)}`);
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [openMenu, activeModelOptionId, safeActiveModelIndex]);
+
+  useEffect(() => {
+    if (openMenu !== "thinking" || !activeThinkingOptionId || pendingScrollIndexRef.current !== safeActiveThinkingIndex) return;
+    pendingScrollIndexRef.current = null;
+    const activeEl = thinkingListRef.current?.querySelector<HTMLElement>(`#${CSS.escape(activeThinkingOptionId)}`);
+    activeEl?.scrollIntoView?.({ block: "nearest" });
+  }, [openMenu, activeThinkingOptionId, safeActiveThinkingIndex]);
+
+  const flatIndexByKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of flatModels) {
+      map.set(entry.key, entry.flatIndex);
+    }
+    return map;
+  }, [flatModels]);
 
   return (
     <div className="composer-model-controls" ref={containerRef}>
@@ -104,12 +176,45 @@ export function ComposerModelPicker({
               <input
                 ref={searchRef}
                 type="search"
+                role="combobox"
+                aria-autocomplete="list"
+                aria-expanded={openMenu === "model" && flatModels.length > 0}
+                aria-controls={flatModels.length > 0 ? modelListboxId : undefined}
+                aria-activedescendant={activeModelOptionId}
                 value={query}
-                onChange={(event) => setQuery(event.target.value)}
+                onChange={(event) => {
+                  setQuery(event.target.value);
+                  pendingScrollIndexRef.current = 0;
+                  setActiveModelIndex(0);
+                }}
                 onKeyDown={(event) => {
-                  if (event.key === "Enter" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    if (flatModels.length === 0) return;
+                    const nextIdx = (safeActiveModelIndex + 1) % flatModels.length;
+                    pendingScrollIndexRef.current = nextIdx;
+                    setActiveModelIndex(nextIdx);
+                    return;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    if (flatModels.length === 0) return;
+                    const nextIdx = (safeActiveModelIndex - 1 + flatModels.length) % flatModels.length;
+                    pendingScrollIndexRef.current = nextIdx;
+                    setActiveModelIndex(nextIdx);
+                    return;
+                  }
+                  if (event.key === "Enter") {
                     event.preventDefault();
                     event.stopPropagation();
+                    const entry = flatModels[safeActiveModelIndex];
+                    if (!entry) return;
+                    const selected = entry.key === currentModelKey;
+                    if (!selected && configLockReason !== null) return;
+                    setOpenMenu(null);
+                    modelTriggerRef.current?.focus();
+                    if (!selected) onSelectModel(entry.key);
                   }
                 }}
                 placeholder="Search models…"
@@ -122,7 +227,7 @@ export function ComposerModelPicker({
                 {modelList.length === 0 ? "No available models" : "No matching models"}
               </div>
             ) : (
-              <div className="composer-popover-list" role="listbox" aria-label="Models">
+              <div id={modelListboxId} ref={modelListRef} className="composer-popover-list" role="listbox" aria-label="Models">
                 {groupedModels.map((group, groupIndex) => {
                   const headerId = `${groupIdPrefix}-group-${groupIndex}`;
                   return (
@@ -142,18 +247,26 @@ export function ComposerModelPicker({
                       </div>
                       {group.models.map((m) => {
                         const key = `${m.provider}:${m.id}`;
+                        const flatIndex = flatIndexByKey.get(key) ?? 0;
                         const selected = key === currentModelKey;
+                        const isActive = flatIndex === safeActiveModelIndex;
                         const disabled = !selected && configLockReason !== null;
                         const displayName = m.name?.trim();
                         return (
                           <button
                             key={key}
+                            id={`${modelListboxId}-opt-${flatIndex}`}
                             type="button"
                             role="option"
+                            tabIndex={-1}
                             aria-selected={selected}
-                            className={`settings-option-item ${selected ? "settings-option-selected" : ""}`}
+                            className={`settings-option-item ${selected ? "settings-option-selected" : ""} ${isActive ? "settings-option-active" : ""}`}
                             disabled={disabled}
                             title={`${m.provider} / ${m.id}`}
+                            onMouseEnter={() => {
+                              pendingScrollIndexRef.current = null;
+                              setActiveModelIndex(flatIndex);
+                            }}
                             onClick={() => {
                               setOpenMenu(null);
                               modelTriggerRef.current?.focus();
@@ -198,18 +311,63 @@ export function ComposerModelPicker({
           {openMenu === "thinking" && (
             <div className="composer-popover composer-thinking-popover" role="dialog" aria-label="Select thinking level">
               {configLockReason && <div className="settings-notice">{configLockReason}</div>}
-              <div className="composer-popover-list" role="listbox" aria-label="Thinking levels">
-                {supportedThinking.map((lvl) => {
+              <div
+                id={thinkingListboxId}
+                ref={thinkingListRef}
+                className="composer-popover-list"
+                role="listbox"
+                tabIndex={-1}
+                aria-label="Thinking levels"
+                aria-activedescendant={activeThinkingOptionId}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                  if (event.key === "ArrowDown") {
+                    event.preventDefault();
+                    if (supportedThinking.length === 0) return;
+                    const nextIdx = (safeActiveThinkingIndex + 1) % supportedThinking.length;
+                    pendingScrollIndexRef.current = nextIdx;
+                    setActiveThinkingIndex(nextIdx);
+                    return;
+                  }
+                  if (event.key === "ArrowUp") {
+                    event.preventDefault();
+                    if (supportedThinking.length === 0) return;
+                    const nextIdx = (safeActiveThinkingIndex - 1 + supportedThinking.length) % supportedThinking.length;
+                    pendingScrollIndexRef.current = nextIdx;
+                    setActiveThinkingIndex(nextIdx);
+                    return;
+                  }
+                  if (event.key === "Enter") {
+                    event.preventDefault();
+                    event.stopPropagation();
+                    const lvl = supportedThinking[safeActiveThinkingIndex];
+                    if (!lvl) return;
+                    const selected = lvl === thinkingLevel;
+                    if (!selected && configLockReason !== null) return;
+                    setOpenMenu(null);
+                    thinkingTriggerRef.current?.focus();
+                    if (!selected) onSelectThinking(lvl);
+                  }
+                }}
+              >
+                {supportedThinking.map((lvl, idx) => {
                   const selected = lvl === thinkingLevel;
+                  const isActive = idx === safeActiveThinkingIndex;
                   const disabled = !selected && configLockReason !== null;
                   return (
                     <button
                       key={lvl}
+                      id={`${thinkingListboxId}-opt-${idx}`}
                       type="button"
                       role="option"
+                      tabIndex={-1}
                       aria-selected={selected}
-                      className={`settings-option-item ${selected ? "settings-option-selected" : ""}`}
+                      className={`settings-option-item ${selected ? "settings-option-selected" : ""} ${isActive ? "settings-option-active" : ""}`}
                       disabled={disabled}
+                      onMouseEnter={() => {
+                        pendingScrollIndexRef.current = null;
+                        setActiveThinkingIndex(idx);
+                      }}
                       onClick={() => {
                         setOpenMenu(null);
                         thinkingTriggerRef.current?.focus();

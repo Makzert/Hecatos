@@ -65,8 +65,33 @@ export interface BrainCatalog {
 export type ProviderCredentialType = "api_key" | "oauth";
 export type ProviderCredentialMode = "raft" | "readonly-cluster" | "local-file" | "custom";
 
+export interface BrainProviderPreset {
+  providerId: string;
+  apiKeySupported: boolean;
+  oauthSupported: boolean;
+}
+
+export interface CustomProviderModelEntry {
+  id: string;
+  name?: string;
+}
+
+export interface CustomProviderDraftInput {
+  providerId: string;
+  name?: string;
+  api: string;
+  baseUrl: string;
+  models: CustomProviderModelEntry[];
+  apiKey?: string;
+}
+
 export interface BrainProviderStatus {
   providerId: string;
+  kind?: "builtin" | "custom";
+  name?: string;
+  api?: string;
+  baseUrl?: string;
+  models?: CustomProviderModelEntry[];
   credentialType: ProviderCredentialType | null;
   configured: boolean;
   writable: boolean;
@@ -76,7 +101,10 @@ export interface BrainProviderStatus {
 export interface BrainProviders {
   credentialMode: ProviderCredentialMode | null;
   writable: boolean;
+  customProvidersWritable?: boolean;
   providers: BrainProviderStatus[];
+  presets?: BrainProviderPreset[];
+  supportedApis?: string[];
 }
 
 export interface BrainNodeInfo {
@@ -136,6 +164,30 @@ const MAX_LOCATE_PEERS = 16;
 const MAX_PEER_SEEDS = 16;
 const SSE_BACKOFF_INITIAL_MS = 250;
 const SSE_BACKOFF_MAX_MS = 5000;
+
+export interface CustomProviderDiscoveryDirectInput {
+  api: string;
+  baseUrl: string;
+  apiKey?: string;
+}
+
+export interface CustomProviderDiscoveryResult {
+  models: CustomProviderModelEntry[];
+  truncated?: boolean;
+}
+
+export class WebBrainHttpError extends Error {
+  readonly status: number;
+  readonly code?: string;
+
+  constructor(status: number, message?: string, code?: string) {
+    const trimmed = message?.trim();
+    super(trimmed || `HTTP ${status}`);
+    this.name = "WebBrainHttpError";
+    this.status = status;
+    this.code = code?.trim() || undefined;
+  }
+}
 
 /**
  * Non-retryable authentication/authorization failure (HTTP 401 or 403) from Brain Host.
@@ -367,7 +419,14 @@ export class WebBrainClient {
     throw new WebBrainConnectError(UNAVAILABLE_CONNECT_ERROR_MESSAGE, false);
   }
 
-  private async jsonRequest<T>(path: string, body?: unknown, inputAdmission = false, signal?: AbortSignal): Promise<T> {
+  private async jsonRequest<T>(
+    path: string,
+    body?: unknown,
+    inputAdmission = false,
+    signal?: AbortSignal,
+    timeoutMs = 15_000,
+    method?: "GET" | "POST" | "DELETE",
+  ): Promise<T> {
     try {
       await this.locate(signal);
     } catch (error) {
@@ -376,14 +435,15 @@ export class WebBrainClient {
     }
     signal?.throwIfAborted();
     const url = `${this.baseUrl}${path}`;
+    const resolvedMethod = method ?? (body === undefined ? "GET" : "POST");
     let res: Response;
     try {
       res = await fetch(url, {
-        method: body === undefined ? "GET" : "POST",
+        method: resolvedMethod,
         headers: this.headers(body === undefined ? {} : { "Content-Type": "application/json" }),
         redirect: "error",
         ...(body === undefined ? {} : { body: JSON.stringify(body) }),
-        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(15000)]) : AbortSignal.timeout(15000),
+        signal: signal ? AbortSignal.any([signal, AbortSignal.timeout(timeoutMs)]) : AbortSignal.timeout(timeoutMs),
       });
     } catch (err) {
       wrapFetchTypeError(err, url, signal);
@@ -395,11 +455,12 @@ export class WebBrainClient {
     }
     const parsed = await res.json().catch(() => ({}));
     if (!res.ok) {
+      const code = typeof (parsed as any)?.error === "string" ? (parsed as any).error.trim() || undefined : undefined;
       const serverMsg =
         (typeof (parsed as any)?.message === "string" && (parsed as any).message.trim()) ||
-        (typeof (parsed as any)?.error === "string" && (parsed as any).error.trim()) ||
+        code ||
         undefined;
-      const error = new Error(serverMsg || `HTTP ${res.status}`);
+      const error = new WebBrainHttpError(res.status, serverMsg, code);
       if (inputAdmission && parsed?.admission === "rejected") throw new WebInputNotAdmittedError(error);
       throw error;
     }
@@ -473,6 +534,17 @@ export class WebBrainClient {
     return this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/config`, changes);
   }
 
+  async deleteSession(sessionId: string): Promise<{ deleted: boolean }> {
+    return this.jsonRequest<{ deleted: boolean }>(
+      `/sessions/${encodeURIComponent(sessionId)}`,
+      undefined,
+      false,
+      undefined,
+      15_000,
+      "DELETE",
+    );
+  }
+
   async fetchModels(signal?: AbortSignal): Promise<BrainCatalog> {
     return this.jsonRequest<BrainCatalog>("/models", undefined, false, signal);
   }
@@ -505,6 +577,66 @@ export class WebBrainClient {
       throw new Error("Provider deletion acknowledgment is missing");
     }
     return result.provider;
+  }
+
+  async saveCustomProvider(input: CustomProviderDraftInput, signal?: AbortSignal): Promise<BrainProviderStatus> {
+    const result = await this.jsonRequest<{ provider: BrainProviderStatus }>(
+      "/providers/custom",
+      input,
+      false,
+      signal,
+      25_000,
+    );
+    if (!result?.provider || result.provider.providerId !== input.providerId.trim()) {
+      throw new Error("Custom provider acknowledgment is missing");
+    }
+    return result.provider;
+  }
+
+  async discoverCustomProviderModels(
+    input: CustomProviderDiscoveryDirectInput,
+    signal?: AbortSignal,
+  ): Promise<CustomProviderDiscoveryResult> {
+    const result = await this.jsonRequest<CustomProviderDiscoveryResult>(
+      "/providers/custom/models",
+      input,
+      false,
+      signal,
+      25_000,
+    );
+    if (!result || !Array.isArray(result.models)) {
+      throw new Error("Provider models discovery response is missing");
+    }
+    return result;
+  }
+
+  async refreshCustomProviderModels(
+    providerId: string,
+    signal?: AbortSignal,
+  ): Promise<{ provider: BrainProviderStatus; truncated?: boolean }> {
+    const result = await this.jsonRequest<{ provider: BrainProviderStatus; truncated?: boolean }>(
+      "/providers/custom/refresh",
+      { providerId },
+      false,
+      signal,
+      25_000,
+    );
+    if (!result?.provider || result.provider.providerId !== providerId) {
+      throw new Error("Custom provider refresh acknowledgment is missing");
+    }
+    return result;
+  }
+
+  async deleteCustomProvider(providerId: string, confirmed: true, signal?: AbortSignal): Promise<void> {
+    const result = await this.jsonRequest<{ deleted?: boolean; providerId?: string }>(
+      "/providers/custom/delete",
+      { providerId, confirmed },
+      false,
+      signal,
+    );
+    if (result?.deleted !== true || result.providerId !== providerId) {
+      throw new Error("Custom provider deletion acknowledgment is missing");
+    }
   }
 
   async fetchNodes(probe = true): Promise<BrainNodeInfo[]> {
