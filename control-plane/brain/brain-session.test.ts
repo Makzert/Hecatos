@@ -22,6 +22,7 @@ import { currentToolStageContext, registerSessionStageCoordinator, releaseUndisp
 import { StageCoordinator } from "./stage-coordinator.ts";
 import { MemoryStageStore, StageConflictError } from "./stage-store.ts";
 import { invocationId, toolInvocations } from "./tool-invocations.ts";
+import { RecoveryActionBlockedError } from "./recovery-actions.ts";
 import type { CommandTicket } from "./command-ticket.ts";
 import { createBrainHostServer, type BrainHostServerHost } from "./host-server.ts";
 import { MemoryBrainStageStore } from "./memory-brain-store.ts";
@@ -1542,4 +1543,396 @@ test("second context compaction skips prior checkpoint index for cut selection a
   assert.ok(preserved, "preserved user text must exist on second checkpoint");
   assert.equal(preserved.overflow, true, "prior overflow warning must survive second compaction");
   assert.equal(preserved.messages[0]?.[0], priorConstraint, "prior preserved user constraint must survive second compaction");
+});
+
+test("RecoveryActionBlockedError returns as a tool error instead of crashing the turn loop", async () => {
+  const registry = new HecatosToolRegistry();
+  registry.register({
+    name: "blocked_exec",
+    label: "Blocked Exec",
+    description: "Simulates recovery policy block",
+    parameters: Type.Object({}),
+    async execute() {
+      throw new RecoveryActionBlockedError("session recovering: use the original operation recovery branch before new business actions");
+    },
+  });
+
+  const seenContexts: any[] = [];
+  const { session, projection } = makeHarness("s-recovery-policy-err", registry, ["blocked_exec"], (turn, context) => {
+    seenContexts.push(structuredClone(context));
+    if (turn === 1) {
+      return makeAssistant([{ type: "toolCall", id: "tc-blocked", name: "blocked_exec", arguments: {} }], "toolUse");
+    }
+    return makeAssistant([{ type: "text", text: "Understood, I will use recovery tools instead." }], "stop");
+  });
+
+  const events: string[] = [];
+  session.subscribe((ev) => {
+    if (ev.type === "tool_execution_end") events.push(`${ev.type}:${ev.toolCallId}:${ev.isError}`);
+  });
+
+  await session.steer("check node");
+  assert.equal(await session.resumeCommittedQueue(), true);
+
+  assert.equal(seenContexts.length, 2, "model must receive the blocked tool result and continue");
+  assert.deepEqual(events, ["tool_execution_end:tc-blocked:true"]);
+  const toolResults = projection.history.filter((m) => m.role === "toolResult");
+  assert.equal(toolResults.length, 1);
+  assert.equal(toolResults[0].isError, true);
+  assert.match(toolResults[0].content[0].text, /use the original operation recovery branch/);
+});
+
+test("mid-batch steer wakes onSteer listener and skips remaining unexecuted tool calls", async () => {
+  const registry = new HecatosToolRegistry();
+  let secondCalled = false;
+  let steerWoke = false;
+  let hadQueuedBeforeWait = true;
+  let releaseFirst!: () => void;
+  const firstEntered = new Promise<void>((resolve) => {
+    releaseFirst = resolve;
+  });
+
+  registry.register({
+    name: "slow_first",
+    label: "Slow First",
+    description: "Waits until onSteer fires",
+    parameters: Type.Object({}),
+    async execute(_id, _params, _signal, _onUpdate, ctx) {
+      hadQueuedBeforeWait = (await ctx.hasQueuedSteer?.()) ?? false;
+      await new Promise<void>((resolve) => {
+        const off = ctx.onSteer?.(() => {
+          steerWoke = true;
+          off?.();
+          resolve();
+        });
+        releaseFirst();
+      });
+      return { content: [{ type: "text", text: "backgrounded" }], details: { backgrounded: true } };
+    },
+  });
+  registry.register({
+    name: "second_tool",
+    label: "Second Tool",
+    description: "Should be skipped on steer",
+    parameters: Type.Object({}),
+    async execute() {
+      secondCalled = true;
+      return { content: [{ type: "text", text: "should not run" }], details: {} };
+    },
+  });
+
+  const seenContexts: any[] = [];
+  const { session, projection } = makeHarness("s-steer-batch", registry, ["slow_first", "second_tool"], (turn, context) => {
+    seenContexts.push(structuredClone(context));
+    if (turn === 1) {
+      return makeAssistant([
+        { type: "toolCall", id: "tc-1", name: "slow_first", arguments: {} },
+        { type: "toolCall", id: "tc-2", name: "second_tool", arguments: {} },
+      ], "toolUse");
+    }
+    return makeAssistant([{ type: "text", text: "Handled steering immediately." }], "stop");
+  });
+
+  await session.steer("start work");
+  const runPromise = session.resumeCommittedQueue();
+  await firstEntered;
+  await session.steer("stop and pivot now");
+  await runPromise;
+
+  assert.equal(hadQueuedBeforeWait, false);
+  assert.equal(steerWoke, true, "ctx.onSteer must wake the running tool");
+  assert.equal(secondCalled, false, "second tool in the batch must be skipped after steer");
+  assert.equal(seenContexts.length, 2);
+  const secondResult = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-2");
+  assert.ok(secondResult, "skipped tool call must have a committed toolResult");
+  assert.equal(secondResult.isError, true);
+  assert.match(secondResult.content[0].text, /Skipped due to queued user steering message/);
+  assert.ok(JSON.stringify(seenContexts[1]).includes("stop and pivot now"));
+});
+
+test("aborting a non-node_request tool closes it and skips remaining tool calls cleanly", async () => {
+  const registry = new HecatosToolRegistry();
+  let secondCalled = false;
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+
+  registry.register({
+    name: "abortable_local",
+    label: "Abortable Local",
+    description: "Blocks until aborted",
+    parameters: Type.Object({}),
+    async execute(_id, _params, signal) {
+      notifyStarted();
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+      });
+    },
+  });
+  registry.register({
+    name: "never_runs",
+    label: "Never Runs",
+    description: "Remaining tool in batch",
+    parameters: Type.Object({}),
+    async execute() {
+      secondCalled = true;
+      return { content: [{ type: "text", text: "nope" }], details: {} };
+    },
+  });
+
+  const seenContexts: any[] = [];
+  const { session, projection } = makeHarness("s-abort-clean", registry, ["abortable_local", "never_runs"], (turn, context) => {
+    seenContexts.push(structuredClone(context));
+    if (turn === 1) {
+      return makeAssistant([
+        { type: "toolCall", id: "tc-a1", name: "abortable_local", arguments: {} },
+        { type: "toolCall", id: "tc-a2", name: "never_runs", arguments: {} },
+      ], "toolUse");
+    }
+    return makeAssistant([{ type: "text", text: "Recovered after abort." }], "stop");
+  });
+
+  await session.steer("run task");
+  const runPromise = session.resumeCommittedQueue();
+  await started;
+  await session.steer("new instruction after abort");
+  await session.abort();
+  await runPromise;
+
+  assert.equal(secondCalled, false);
+  const res1 = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-a1");
+  const res2 = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-a2");
+  assert.ok(res1, "aborted non-node_request tool must have a committed interrupted toolResult");
+  assert.match(res1.content[0].text, /interrupted by user/);
+  assert.ok(res2, "remaining unexecuted tool must have a committed skipped toolResult");
+  assert.match(res2.content[0].text, /Skipped because the turn was interrupted by user/);
+
+  // Subsequent turn with queued steer succeeds with zero orphaned toolCalls.
+  assert.equal(await session.resumeCommittedQueue(), true);
+  assert.equal(seenContexts.length, 2);
+  assert.ok(JSON.stringify(seenContexts[1]).includes("new instruction after abort"));
+});
+
+test("aborting a tool with a committed node_request fails closed while still skipping unexecuted siblings", async () => {
+  const registry = new HecatosToolRegistry();
+  let notifyStarted!: () => void;
+  const started = new Promise<void>((resolve) => {
+    notifyStarted = resolve;
+  });
+
+  let harnessCoordinator!: StageCoordinator;
+  registry.register({
+    name: "remote_exec",
+    label: "Remote Exec",
+    description: "Commits node_request then blocks until aborted",
+    parameters: Type.Object({}),
+    async execute(_id, _params, signal) {
+      const ctx = currentToolStageContext();
+      assert.ok(ctx);
+      await harnessCoordinator.commit("s-abort-failclosed", "main", "node_request", {
+        callInstanceId: ctx.callInstanceId,
+        toolCallId: ctx.toolCallId,
+        node: "n1",
+        targetUrl: "http://127.0.0.1:9999/bg/start",
+        pathname: "/bg/start",
+        serializedBody: "{}",
+      });
+      notifyStarted();
+      return new Promise((_resolve, reject) => {
+        signal?.addEventListener("abort", () => reject(Object.assign(new Error("aborted"), { name: "AbortError" })), { once: true });
+      });
+    },
+  });
+  registry.register({
+    name: "sibling_tool",
+    label: "Sibling Tool",
+    description: "Unexecuted sibling",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{ type: "text", text: "nope" }], details: {} };
+    },
+  });
+
+  const { session, coordinator, projection } = makeHarness("s-abort-failclosed", registry, ["remote_exec", "sibling_tool"], () =>
+    makeAssistant([
+      { type: "toolCall", id: "tc-r1", name: "remote_exec", arguments: {} },
+      { type: "toolCall", id: "tc-r2", name: "sibling_tool", arguments: {} },
+    ], "toolUse"),
+  );
+  harnessCoordinator = coordinator;
+  registerSessionStageCoordinator("s-abort-failclosed", coordinator);
+  try {
+    await session.steer("run remote");
+    const runPromise = session.resumeCommittedQueue();
+    await started;
+    await session.abort();
+    await runPromise;
+
+    const res1 = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-r1");
+    const res2 = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-r2");
+    assert.equal(res1, undefined, "aborted tool with committed node_request must NOT fabricate a toolResult (fail-closed)");
+    assert.ok(res2, "unexecuted sibling tool must still be closed with skipped toolResult");
+    assert.match(res2.content[0].text, /Skipped because the turn was interrupted by user/);
+  } finally {
+    unregisterSessionStageCoordinator("s-abort-failclosed", coordinator);
+  }
+});
+
+test("unactivated takeover turn consumes user steer between tool turns while keeping events and followUp paused", async () => {
+  const registry = new HecatosToolRegistry();
+  let steerQueued = false;
+  let sessionRef!: BrainSession;
+  registry.register({
+    name: "takeover_probe",
+    label: "Takeover Probe",
+    description: "Simulates a tool call during unactivated takeover",
+    parameters: Type.Object({}),
+    async execute() {
+      if (!steerQueued) {
+        steerQueued = true;
+        await sessionRef.postEvent({ customType: "node-bg-result", content: "bg done" });
+        await sessionRef.followUp("later follow-up");
+        await sessionRef.steer("stop looping and use recovery");
+      }
+      return { content: [{ type: "text", text: "probed" }], details: {} };
+    },
+  });
+
+  const store = new MemoryStageStore();
+  store.setOwner("s-takeover-steer", "owner-1");
+  const coordinator = new StageCoordinator(store, "owner-1");
+  const projection = new CommittedProjection("s-takeover-steer", { model, tools: ["takeover_probe"], systemPrompt: "SYS" });
+  coordinator.onCommitted((c) => projection.applyCommittedStage(c));
+  const seenContexts: any[] = [];
+  let turns = 0;
+  const llmProvider = createStubLlmProvider([model], (_m, ctx) => {
+    turns++;
+    seenContexts.push(structuredClone(ctx));
+    if (turns === 1) {
+      return streamOf(makeAssistant([{ type: "toolCall", id: "tk-p1", name: "takeover_probe", arguments: {} }], "toolUse"));
+    }
+    return streamOf(makeAssistant([{ type: "text", text: "Received user steer during takeover." }], "stop"));
+  });
+  const session = new BrainSession({
+    sessionId: "s-takeover-steer",
+    cwd: "/tmp",
+    projection,
+    coordinator,
+    llmProvider,
+    toolRegistry: registry,
+    activeTools: ["takeover_probe"],
+    model,
+    systemPrompt: "SYS",
+    backend: {
+      assertReady: async () => {},
+      assertExecution: () => {},
+      assertDispatchReady: async () => {},
+      canConsumeQueue: () => true,
+    },
+  });
+  projection.attachSession(session);
+  sessionRef = session;
+  // Deliberately do NOT call session.activateCommittedSession() (simulating takeoverRun).
+  await session.sendCustomMessage(
+    { customType: "brain-takeover", content: "继续接替当前会话；先处理待核实操作。", display: true },
+    { triggerTurn: true, internalAuthToken: (await import("./untrusted-tags.ts")).BRAIN_INTERNAL_CUSTOM_TOKEN },
+  );
+
+  assert.equal(seenContexts.length, 2);
+  assert.ok(JSON.stringify(seenContexts[1]).includes("stop looping and use recovery"), "steer must reach takeover model between tool turns");
+  assert.ok(!JSON.stringify(seenContexts[1]).includes("bg done"), "events must remain paused until activation");
+  assert.ok(!JSON.stringify(seenContexts[1]).includes("later follow-up"), "followUp must remain paused until activation");
+  const queue = await coordinator.readQueue("s-takeover-steer", "main");
+  assert.equal(queue.steer.length, 0);
+  assert.equal(queue.events.length, 1);
+  assert.equal(queue.followUp.length, 1);
+});
+
+test("3-strike RecoveryActionBlockedError circuit breaker terminates turn and skips remaining batch tools cleanly", async () => {
+  const registry = new HecatosToolRegistry();
+  let siblingRan = false;
+  registry.register({
+    name: "blocked_exec",
+    label: "Blocked Exec",
+    description: "Always throws RecoveryActionBlockedError",
+    parameters: Type.Object({}),
+    async execute() {
+      throw new RecoveryActionBlockedError("session recovering: use node_recover");
+    },
+  });
+  registry.register({
+    name: "sibling_after_third",
+    label: "Sibling",
+    description: "Must be skipped when 3rd strike trips",
+    parameters: Type.Object({}),
+    async execute() {
+      siblingRan = true;
+      return { content: [{ type: "text", text: "should not run" }], details: {} };
+    },
+  });
+
+  let modelTurns = 0;
+  const { session, projection } = makeHarness("s-recovery-breaker", registry, ["blocked_exec", "sibling_after_third"], (turn) => {
+    modelTurns = turn;
+    if (turn <= 2) {
+      return makeAssistant([{ type: "toolCall", id: `tc-blk-${turn}`, name: "blocked_exec", arguments: {} }], "toolUse");
+    }
+    // 3rd turn has 2 tool calls; 1st trips the 3-strike breaker, 2nd must be skipped cleanly
+    return makeAssistant([
+      { type: "toolCall", id: "tc-blk-3", name: "blocked_exec", arguments: {} },
+      { type: "toolCall", id: "tc-sib-4", name: "sibling_after_third", arguments: {} },
+    ], "toolUse");
+  });
+
+  await session.steer("try again");
+  await session.resumeCommittedQueue();
+
+  assert.equal(modelTurns, 3, "circuit breaker must stop after 3 consecutive RecoveryActionBlockedError turns");
+  assert.equal(siblingRan, false, "remaining tool in batch after 3rd strike must not execute");
+  const sibResult = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-sib-4");
+  assert.ok(sibResult, "remaining tool in batch must have a committed skipped toolResult");
+  assert.equal(sibResult.details?.reason, "recovery_circuit_breaker");
+});
+
+test("effectiveActiveTools exposes node_recover for persisted sessions without node_recover in config.tools", async () => {
+  const registry = new HecatosToolRegistry();
+  let recoverCalled = false;
+  registry.register({
+    name: "node_exec",
+    label: "Node Exec",
+    description: "Exec",
+    parameters: Type.Object({}),
+    async execute() {
+      return { content: [{ type: "text", text: "ok" }], details: {} };
+    },
+  });
+  registry.register({
+    name: "node_recover",
+    label: "Node Recover",
+    description: "Recover",
+    parameters: Type.Object({ operationRef: Type.String(), action: Type.String() }),
+    async execute() {
+      recoverCalled = true;
+      return { content: [{ type: "text", text: "recovered" }], details: {} };
+    },
+  });
+
+  const seenTools: string[][] = [];
+  const { session, projection } = makeHarness("s-auto-recover-tool", registry, ["node_exec"], (turn, context) => {
+    seenTools.push((context.tools ?? []).map((t: any) => t.name));
+    if (turn === 1) {
+      return makeAssistant([{ type: "toolCall", id: "tc-rec-1", name: "node_recover", arguments: { operationRef: "op-1", action: "cancel" } }], "toolUse");
+    }
+    return makeAssistant([{ type: "text", text: "done" }], "stop");
+  });
+
+  // Survives syncFromProjection() without mutating getActiveToolNames()
+  session.syncFromProjection(projection);
+  assert.deepEqual(session.getActiveToolNames(), ["node_exec"]);
+  await session.steer("recover");
+  await session.resumeCommittedQueue();
+
+  assert.equal(recoverCalled, true);
+  assert.ok(seenTools[0].includes("node_recover"), "modelTools must include node_recover automatically for persisted node sessions");
 });

@@ -37,6 +37,8 @@ export interface HecatosToolContext {
   notify?(message: string, level?: "info" | "warning" | "error"): void;
   resolveModel?(provider: string, id: string): any;
   waitForSessionEvent?(timeoutMs: number, signal?: AbortSignal): Promise<HecatosSessionWaitResult>;
+  onSteer?(listener: () => void): () => void;
+  hasQueuedSteer?(): Promise<boolean>;
 }
 
 export interface HecatosToolModelScope {
@@ -76,6 +78,8 @@ export function createHecatosToolContext(input: {
   notify?: (message: string, level?: "info" | "warning" | "error") => void;
   resolveModel?: (provider: string, id: string) => any;
   waitForSessionEvent?: (timeoutMs: number, signal?: AbortSignal) => Promise<HecatosSessionWaitResult>;
+  onSteer?: (listener: () => void) => () => void;
+  hasQueuedSteer?: () => Promise<boolean>;
 }): HecatosToolContext {
   const hasUI = Boolean(input.hasUI);
   const confirm = input.confirm ?? (async () => false);
@@ -93,6 +97,8 @@ export function createHecatosToolContext(input: {
     notify,
     resolveModel: input.resolveModel,
     waitForSessionEvent: input.waitForSessionEvent,
+    onSteer: input.onSteer,
+    hasQueuedSteer: input.hasQueuedSteer,
   };
 }
 

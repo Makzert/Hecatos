@@ -38,6 +38,7 @@ import {
 import { convertHistoryToLlmMessages, toUserContentBlocks } from "./history-messages.ts";
 import { BRAIN_INTERNAL_CUSTOM_TOKEN, TRUSTED_CUSTOM_TYPES } from "./untrusted-tags.ts";
 import { invocationId, latestToolInvocation, toolInvocations } from "./tool-invocations.ts";
+import { isRecoveryActionBlockedError } from "./recovery-actions.ts";
 
 export { BRAIN_INTERNAL_CUSTOM_TOKEN, buildDeterministicCompactionSummary, convertHistoryToLlmMessages };
 
@@ -106,6 +107,9 @@ function isAbortError(error: unknown): boolean {
 function isInfrastructureBarrierError(error: unknown): boolean {
   let cur: unknown = error;
   for (let hop = 0; hop <= 2 && cur && typeof cur === "object"; hop++) {
+    if (isRecoveryActionBlockedError(cur)) {
+      return false;
+    }
     const code = (cur as any).code;
     if (
       code === "STAGE_COMMIT_UNAVAILABLE"
@@ -311,6 +315,31 @@ export class BrainSession implements ProjectionAttachableSession {
   }
 
   private _wakeSeq = 0;
+  private readonly steerListeners = new Set<() => void>();
+
+  private notifySteerListeners(): void {
+    if (this._disposed || !this.backend.canConsumeQueue("steer")) return;
+    for (const listener of [...this.steerListeners]) {
+      try {
+        listener();
+      } catch {
+        // Listener errors must not disrupt steer admission.
+      }
+    }
+  }
+
+  private onSteer(listener: () => void): () => void {
+    this.steerListeners.add(listener);
+    return () => {
+      this.steerListeners.delete(listener);
+    };
+  }
+
+  private async hasQueuedSteer(): Promise<boolean> {
+    if (this._disposed || !this.backend.canConsumeQueue("steer")) return false;
+    const queue = await this.coordinator.readQueue(this.sessionId, "main");
+    return queue.steer.length > 0;
+  }
 
   private wakeWaiter(reason: "event" | "user_input"): void {
     this._wakeSeq++;
@@ -376,6 +405,7 @@ export class BrainSession implements ProjectionAttachableSession {
       text,
     );
     this.wakeWaiter("user_input");
+    this.notifySteerListeners();
   }
 
   async followUp(
@@ -487,7 +517,7 @@ export class BrainSession implements ProjectionAttachableSession {
     return { steering: [], followUp: [] };
   }
 
-  private async takeNextQueueBatch(allowFollowUp = true): Promise<boolean> {
+  private async takeNextQueueBatch(allowFollowUp = true, allowEvents = true): Promise<boolean> {
     if (this._disposed) return false;
     for (let attempt = 0; attempt < 3; attempt++) {
       if (this._disposed) return false;
@@ -502,7 +532,7 @@ export class BrainSession implements ProjectionAttachableSession {
           const all = queue.modes?.steer === "all";
           itemIds = all ? queue.steer.map((i) => i.itemId) : [queue.steer[0].itemId];
         }
-      } else if (queue.events.length > 0 && this.backend.canConsumeQueue("events")) {
+      } else if (allowEvents && queue.events.length > 0 && this.backend.canConsumeQueue("events")) {
         lane = "events";
         const count = eventBatchSize(queue.events);
         itemIds = queue.events.slice(0, count).map((i) => i.itemId);
@@ -610,6 +640,7 @@ export class BrainSession implements ProjectionAttachableSession {
     }
     this._turnAbort?.abort();
     this.listeners.clear();
+    this.steerListeners.clear();
   }
 
   private buildToolContext(): HecatosToolContext {
@@ -622,11 +653,26 @@ export class BrainSession implements ProjectionAttachableSession {
       hasUI: false,
       resolveModel: (provider, id) => this.llmProvider.getModel(provider, id),
       waitForSessionEvent: (timeoutMs, signal) => this.waitForSessionEvent(timeoutMs, signal),
+      onSteer: (listener) => this.onSteer(listener),
+      hasQueuedSteer: () => this.hasQueuedSteer(),
     });
   }
 
+  private effectiveActiveTools(): string[] {
+    const tools = [...this._activeTools];
+    if (this.toolRegistry.has("node_recover") && !tools.includes("node_recover")) {
+      const hasRecoverableNodeTool = tools.some(
+        (t) => t.startsWith("node_") && t !== "node_status" && t !== "node_recover",
+      );
+      if ((!this.subagentScope && hasRecoverableNodeTool) || (this.subagentScope && sessionIsRecovering(this.sessionId))) {
+        tools.push("node_recover");
+      }
+    }
+    return tools;
+  }
+
   private modelTools() {
-    return this.toolRegistry.toPiAiTools(this._activeTools, {
+    return this.toolRegistry.toPiAiTools(this.effectiveActiveTools(), {
       subagent: this.subagentScope,
       recovering: sessionIsRecovering(this.sessionId),
     });
@@ -650,6 +696,7 @@ export class BrainSession implements ProjectionAttachableSession {
     this.emit({ type: "agent_start" });
 
     try {
+      let consecutiveRecoveryBlocks = 0;
       while (!signal.aborted && !this._disposed) {
         await this.backend.assertReady();
         this.backend.assertExecution();
@@ -687,7 +734,7 @@ export class BrainSession implements ProjectionAttachableSession {
           messageCount: llmMessages.length,
           messagesSha256: sha256Json(llmMessages),
           systemPromptSha256: sha256Text(this._systemPrompt),
-          toolNames: [...this._activeTools],
+          toolNames: this.effectiveActiveTools(),
           toolsSha256: sha256Json(tools),
         };
         await this.coordinator.commit(
@@ -792,8 +839,8 @@ export class BrainSession implements ProjectionAttachableSession {
           .filter((b): b is ToolCall => Boolean(b && typeof b === "object" && b.type === "toolCall"));
 
         if (toolCalls.length === 0) {
-          // Check if higher-priority events/steer arrived while streaming.
-          if (this._activated && !signal.aborted && !this._disposed && await this.takeNextQueueBatch()) {
+          // Check if higher-priority steer (or events/followUp when activated) arrived while streaming.
+          if (!signal.aborted && !this._disposed && await this.takeNextQueueBatch(this._activated, this._activated)) {
             continue;
           }
           break;
@@ -801,15 +848,37 @@ export class BrainSession implements ProjectionAttachableSession {
 
         // 5. Execute tool call batch with gate + validation + stage barriers.
         let terminated = false;
-        for (const tc of toolCalls) {
-          if (signal.aborted || this._disposed) {
+        for (let i = 0; i < toolCalls.length; i++) {
+          const tc = toolCalls[i];
+          if (this._disposed) {
             terminated = true;
             break;
+          }
+          if (signal.aborted) {
+            await this.commitSkippedRemainingToolCalls(toolCalls, i, assistantStageId, "user_abort");
+            terminated = true;
+            break;
+          }
+          if (i > 0 && this.backend.canConsumeQueue("steer")) {
+            const queue = await this.coordinator.readQueue(this.sessionId, "main");
+            if (this._disposed) {
+              terminated = true;
+              break;
+            }
+            if (signal.aborted) {
+              await this.commitSkippedRemainingToolCalls(toolCalls, i, assistantStageId, "user_abort");
+              terminated = true;
+              break;
+            }
+            if (queue.steer.length > 0) {
+              await this.commitSkippedRemainingToolCalls(toolCalls, i, assistantStageId, "user_steer");
+              break;
+            }
           }
           const callInstanceId = typeof tc.id === "string" ? invocationId(assistantStageId, tc.id) : undefined;
           const ctx = this.buildToolContext();
           const tool = this.toolRegistry.get(tc.name);
-          const isToolActive = this._activeTools.includes(tc.name);
+          const isToolActive = this.effectiveActiveTools().includes(tc.name);
 
           // 5a. Pre-stage gate (e.g., Subagent fail-closed gate: zero Raft dirty write on block).
           if (this.beforeToolCall) {
@@ -875,6 +944,7 @@ export class BrainSession implements ProjectionAttachableSession {
 
           // 5d. Execute tool and commit tool_result; always notify command-lane slot settlement.
           let result: { content: any[]; details?: any; isError?: boolean };
+          let wasRecoveryPolicyBlocked = false;
           try {
             try {
               result = await withToolStageContext(
@@ -925,17 +995,27 @@ export class BrainSession implements ProjectionAttachableSession {
                   } catch {
                     // Best-effort on shutdown/abort.
                   }
+                  if (signal.aborted) {
+                    await this.commitSkippedRemainingToolCalls(toolCalls, i + 1, assistantStageId, "user_abort");
+                  }
                 }
                 terminated = true;
                 break;
               }
-              if (signal.aborted || this._disposed || isAbortError(error)) {
+              if (this._disposed) {
                 terminated = true;
                 break;
               }
+              if (signal.aborted) {
+                await this.commitAbortedToolIfSafe(tc, callInstanceId);
+                await this.commitSkippedRemainingToolCalls(toolCalls, i + 1, assistantStageId, "user_abort");
+                terminated = true;
+                break;
+              }
+              wasRecoveryPolicyBlocked = isRecoveryActionBlockedError(error);
               result = {
                 content: [{ type: "text", text: error instanceof Error ? error.message : String(error) }],
-                details: {},
+                details: wasRecoveryPolicyBlocked ? { errorCode: "recovery_action_blocked" } : {},
                 isError: true,
               };
             }
@@ -955,6 +1035,17 @@ export class BrainSession implements ProjectionAttachableSession {
 
             // 5e. Commit tool_result stage.
             await this.commitToolResult(tc.id, tc.name, result, callInstanceId);
+
+            if (wasRecoveryPolicyBlocked) {
+              consecutiveRecoveryBlocks++;
+              if (consecutiveRecoveryBlocks >= 3) {
+                await this.commitSkippedRemainingToolCalls(toolCalls, i + 1, assistantStageId, "recovery_circuit_breaker");
+                terminated = true;
+                break;
+              }
+            } else {
+              consecutiveRecoveryBlocks = 0;
+            }
           } finally {
             if (callInstanceId) notifyCommandSlotSettled(callInstanceId);
           }
@@ -962,11 +1053,9 @@ export class BrainSession implements ProjectionAttachableSession {
 
         if (terminated || signal.aborted || this._disposed) break;
 
-        // If events or steer arrived during tool execution, consume them before next model turn
-        // (do NOT consume followUp mid-tool-loop).
-        if (this._activated) {
-          await this.takeNextQueueBatch(false);
-        }
+        // If steer (or events when activated) arrived during tool execution, consume them before next model turn
+        // (do NOT consume followUp mid-tool-loop; keep events paused during unactivated takeover turns).
+        await this.takeNextQueueBatch(false, this._activated);
       }
     } finally {
       this._isStreaming = false;
@@ -1054,6 +1143,99 @@ export class BrainSession implements ProjectionAttachableSession {
         return;
       }
       throw error;
+    }
+  }
+
+  private async commitAbortedToolIfSafe(tc: ToolCall, callInstanceId: string | undefined): Promise<void> {
+    if (this._disposed) return;
+    let stages;
+    try {
+      stages = await this.coordinator.readStages(this.sessionId, "main");
+    } catch (error) {
+      if (isInfrastructureBarrierError(error)) throw error;
+      return;
+    }
+    if (this._disposed) return;
+    const matchInv = (list: ReturnType<typeof toolInvocations>) =>
+      callInstanceId !== undefined
+        ? list.find((item) => item.id === callInstanceId)
+        : list.find((item) => item.toolCallId === tc.id);
+    const storeInv = matchInv(toolInvocations(stages));
+    const projInv = matchInv(toolInvocations(this.projection.stages));
+    // Fail-closed: if any node_request stage was committed for this call, preserve recovery invariant.
+    if ((storeInv && storeInv.requests.length > 0) || (projInv && projInv.requests.length > 0)) {
+      return;
+    }
+    if (storeInv?.result || projInv?.result) {
+      return;
+    }
+    this.backend.assertExecution();
+    const interruptedMsg = {
+      role: "toolResult",
+      toolCallId: tc.id,
+      ...(callInstanceId ? { callInstanceId } : {}),
+      toolName: tc.name,
+      content: [{ type: "text", text: "Tool execution interrupted by user." }],
+      details: { interrupted: true },
+      isError: true,
+      timestamp: Date.now(),
+    };
+    this.emit({
+      type: "tool_execution_end",
+      toolCallId: tc.id,
+      toolName: tc.name,
+      result: { content: interruptedMsg.content, details: interruptedMsg.details, isError: true },
+      isError: true,
+    });
+    const receipt = await this.coordinator.commit(
+      this.sessionId,
+      "main",
+      "tool_result",
+      interruptedMsg,
+      interruptedMsg,
+      `${this.sessionId}:tool-interrupted:${callInstanceId ?? tc.id}`,
+    );
+    this.emitMessageEnd(interruptedMsg, receipt);
+  }
+
+  private async commitSkippedRemainingToolCalls(
+    toolCalls: readonly ToolCall[],
+    startIndex: number,
+    assistantStageId: string,
+    reason: "user_steer" | "user_abort" | "recovery_circuit_breaker",
+  ): Promise<void> {
+    const text = reason === "user_steer"
+      ? "Skipped due to queued user steering message."
+      : reason === "recovery_circuit_breaker"
+        ? "Skipped: turn stopped after repeated recovery policy blocks. Use node_recover or node_status to resolve pending operations."
+        : "Skipped because the turn was interrupted by user.";
+    const details = reason === "user_abort"
+      ? { skipped: true, reason, interrupted: true }
+      : { skipped: true, reason };
+    for (let j = startIndex; j < toolCalls.length; j++) {
+      if (this._disposed) return;
+      const rem = toolCalls[j];
+      const remCallInstanceId = typeof rem.id === "string" ? invocationId(assistantStageId, rem.id) : undefined;
+      this.backend.assertExecution();
+      const skippedMsg = {
+        role: "toolResult",
+        toolCallId: rem.id,
+        ...(remCallInstanceId ? { callInstanceId: remCallInstanceId } : {}),
+        toolName: rem.name,
+        content: [{ type: "text", text }],
+        details,
+        isError: true,
+        timestamp: Date.now(),
+      };
+      const receipt = await this.coordinator.commit(
+        this.sessionId,
+        "main",
+        "tool_result",
+        skippedMsg,
+        skippedMsg,
+        `${this.sessionId}:tool-skipped:${remCallInstanceId ?? rem.id}`,
+      );
+      this.emitMessageEnd(skippedMsg, receipt);
     }
   }
 

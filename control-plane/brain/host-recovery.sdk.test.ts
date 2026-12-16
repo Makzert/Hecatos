@@ -507,3 +507,31 @@ test("default managed main sessions deliver Hecatos context in the model systemP
   assert.match(deliveredPrompt,/session_wait/);
  } finally {await h.close();}
 });
+
+test("takeover failure on non-infrastructure error still activates session and drains queued user steer", { timeout: 10000 }, async () => {
+ let turnCount = 0;
+ const h = await harness((_context, turn) => {
+  turnCount = turn;
+  if (turn === 1) {
+   throw new Error("synthetic non-infrastructure takeover failure");
+  }
+  return undefined;
+ });
+ try {
+  const id = randomUUID();
+  await h.store.createSession(id, { cwd: h.directory, model, tools: [], sdkVersion: "0.84.2", protocolVersion: 1 }, h.store.info.ownerToken!);
+  const coordinator = new StageCoordinator(h.store, h.store.info.ownerToken!);
+  const pending = { role: "assistant", content: [{ type: "toolCall", id: "tk-orig", name: "node_exec", arguments: { node: "n", command: "shipit" } }], api: model.api, provider: model.provider, model: model.id, stopReason: "toolUse", timestamp: 10 };
+  await coordinator.commit(id, "main", "assistant_message", pending, pending, "tk-assistant");
+  await coordinator.commit(id, "main", "tool_call", { toolCallId: "tk-orig", toolName: "node_exec", input: pending.content[0].arguments }, undefined, "tk-call");
+
+  await h.host.start();
+  await until(() => turnCount >= 1 && h.host.sessions.get(id)?.session.isIdle === true && !h.host.sessions.get(id)?.activating, "takeover settled");
+  await h.host.admit(id, "please continue after takeover error", "tk-steer-1", 20, "steer");
+  await until(() => turnCount >= 2 && h.host.sessions.get(id)?.session.isIdle === true, "steer drained after takeover failure");
+  const queue = await h.store.readQueue(id, "main");
+  assert.equal(queue.steer.length, 0, "user steer message must be consumed instead of permanently deadlocked");
+ } finally {
+  await h.close();
+ }
+});

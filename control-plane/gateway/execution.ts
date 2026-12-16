@@ -14,7 +14,7 @@ import {
   resolveWaitTimeoutMs,
   sleep,
 } from "./execution-policy.ts";
-import { callNode, callNodeBestEffortCancel, NodeHttpError, NodeTransportError, type NodeConfig } from "./node-client.ts";
+import { callNode, callNodeBestEffortCancel, NodeHttpError, NodeTransportError, withNodeRequestSignal, type NodeConfig } from "./node-client.ts";
 import { getNode, nodeNames } from "./nodes-config.ts";
 import { toolErrorResult, toolResult } from "./tool-result.ts";
 import { BG_WATCHER_REQUEST_TIMEOUT_MS, bgRetentionHoldId, isTerminalBgStatus } from "./watchers/background.ts";
@@ -177,7 +177,10 @@ export async function pollNodeExecBgWait(
     if (pollRemaining <= 0) break;
     let status: any;
     try {
-      status = await callNode(cfg, "/bg/status", { bgId }, Math.min(BG_WATCHER_REQUEST_TIMEOUT_MS, Math.max(1, pollRemaining)));
+      const statusTimeoutMs = Math.min(BG_WATCHER_REQUEST_TIMEOUT_MS, Math.max(1, pollRemaining));
+      status = signal
+        ? await withNodeRequestSignal(signal, () => callNode(cfg, "/bg/status", { bgId }, statusTimeoutMs))
+        : await callNode(cfg, "/bg/status", { bgId }, statusTimeoutMs);
     } catch {
       delay = Math.min(NODE_EXEC_POLL_MAX_MS, delay * 2);
       if (signal?.aborted || Date.now() >= deadline) break;
@@ -614,22 +617,58 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
           return formatNodeExecBackgroundedResult(cfg, meta, start, commandDisplay, waitTimeoutMs, directGateway, queuedMs, trimmedSessionId, timeoutMs === undefined, ctx.activeTools);
         }
 
-        const polled = await pollNodeExecBgWait({
-          cfg,
-          meta,
-          start,
-          deadline,
-          signal: _signal,
-          queuedMs,
-          nodeSessionId: trimmedSessionId,
-          onTerminal: (status) => {
-            if (subagent) {
-              watchers.bg.clearSession(sessionId);
-            } else if (!directGateway) {
-              watchers.bg.neutralize(cfg.name, bgId, watcherEpoch, status);
+        let polled: Awaited<ReturnType<typeof pollNodeExecBgWait>>;
+        if (!subagent && !directGateway && typeof ctx.onSteer === "function") {
+          const pollAbort = new AbortController();
+          const onParentAbort = () => pollAbort.abort();
+          if (_signal?.aborted) {
+            pollAbort.abort();
+          } else {
+            _signal?.addEventListener("abort", onParentAbort, { once: true });
+          }
+          const offSteer = ctx.onSteer(() => pollAbort.abort());
+          try {
+            if (!pollAbort.signal.aborted && typeof ctx.hasQueuedSteer === "function") {
+              try {
+                if (await ctx.hasQueuedSteer()) pollAbort.abort();
+              } catch {
+                // Ignore transient queue read errors; continue polling until deadline or steer wake.
+              }
             }
-          },
-        });
+            polled = await pollNodeExecBgWait({
+              cfg,
+              meta,
+              start,
+              deadline,
+              signal: pollAbort.signal,
+              queuedMs,
+              nodeSessionId: trimmedSessionId,
+              onTerminal: (status) => {
+                watchers.bg.neutralize(cfg.name, bgId, watcherEpoch, status);
+              },
+            });
+          } finally {
+            offSteer();
+            _signal?.removeEventListener("abort", onParentAbort);
+          }
+        } else {
+          polled = await pollNodeExecBgWait({
+            cfg,
+            meta,
+            start,
+            deadline,
+            signal: _signal,
+            queuedMs,
+            nodeSessionId: trimmedSessionId,
+            onTerminal: (status) => {
+              if (subagent) {
+                watchers.bg.clearSession(sessionId);
+              } else if (!directGateway) {
+                watchers.bg.neutralize(cfg.name, bgId, watcherEpoch, status);
+              }
+            },
+          });
+        }
         if (polled.completed) {
           return polled.result;
         }

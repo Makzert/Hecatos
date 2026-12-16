@@ -29,11 +29,41 @@ function current() {
   return value;
 }
 
+export class RecoveryValidationError extends StageConflictError {
+  readonly recoveryValidationError = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "RecoveryValidationError";
+  }
+}
+
+export class RecoveryActionBlockedError extends StageConflictError {
+  readonly recoveryPolicyBlocked = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "RecoveryActionBlockedError";
+  }
+}
+
+export function isRecoveryActionBlockedError(error: unknown): boolean {
+  let cur: unknown = error;
+  for (let hop = 0; hop <= 2 && cur && typeof cur === "object"; hop++) {
+    if (cur instanceof RecoveryActionBlockedError || (cur as { recoveryPolicyBlocked?: unknown }).recoveryPolicyBlocked === true) {
+      return true;
+    }
+    cur = (cur as { cause?: unknown }).cause;
+  }
+  return false;
+}
+
+const RECOVERY_ACTION_BLOCKED_MESSAGE =
+  'session recovering: use the original operation recovery branch before new business actions. Call node_recover({ operationRef, action: "retry" | "adopt" | "cancel" }) (or inspect with node_status({ operationRef })) instead of passing raw business parameters.';
+
 export function assertRecoveryActionAllowed(action: "observe" | "execute" | "control", operationRef?: string): void {
   assertManagedExecution();
   const ctx = currentToolStageContext();
   if (ctx && sessionIsRecovering(ctx.sessionId) && action !== "observe" && !operationRef) {
-    throw new StageConflictError("session recovering: use the original operation recovery branch before new business actions");
+    throw new RecoveryActionBlockedError(RECOVERY_ACTION_BLOCKED_MESSAGE);
   }
 }
 
@@ -46,7 +76,7 @@ export function assertRecoveryActionAllowedForSession(
   if (ctx?.sessionId === sessionId) assertManagedExecution();
   else assertSessionExecution(sessionId);
   if (sessionIsRecovering(sessionId) && action !== "observe" && !operationRef) {
-    throw new StageConflictError("session recovering: use the original operation recovery branch before new business actions");
+    throw new RecoveryActionBlockedError(RECOVERY_ACTION_BLOCKED_MESSAGE);
   }
 }
 
@@ -76,7 +106,7 @@ export async function getRecoveryOperation(operationRef: string): Promise<Recove
   const ctx = current();
   const operations = recoveryOperations(await ctx.coordinator.readStages(ctx.sessionId, ctx.branchId), ctx.sessionId);
   const operation = operations.find((item) => item.operationRef === operationRef);
-  if (!operation) throw new StageConflictError("operationRef is not an unfinished confirmed operation of this session");
+  if (!operation) throw new RecoveryValidationError("operationRef is not an unfinished confirmed operation of this session");
   return operation;
 }
 
@@ -105,7 +135,7 @@ export async function completeRecoveryStep(operationRef: string, observation: un
 export async function confirmRecoveryDecision(operationRef: string, action: "retry" | "adopt" | "cancel"): Promise<RecoveryOperation> {
   const operation = await getRecoveryOperation(operationRef);
   if (operation.kind === "node_request" && (action === "retry" || action === "adopt") && await getRecoveryObservation(operationRef) === undefined) {
-    throw new StageConflictError("observe the original operation before retry/adopt");
+    throw new RecoveryValidationError("observe the original operation before retry/adopt");
   }
   await commitToolStage("context_change", { action: "recovery_decision", operationRef, decision: action });
   assertManagedExecution();
@@ -123,7 +153,7 @@ export async function completeRecoveryOperation(operationRef: string, result: { 
     const invocation = toolInvocations(stages).find(call => call.id === operationRef || call.validation?.stage.stageId === operationRef);
     operation = invocation && operations.find(item => item.callInstanceId === invocation.id);
   }
-  if (!operation) throw new StageConflictError("operationRef is not an unfinished confirmed operation of this session");
+  if (!operation) throw new RecoveryValidationError("operationRef is not an unfinished confirmed operation of this session");
   const message = { role: "toolResult", toolCallId: operation.toolCallId, callInstanceId: operation.callInstanceId, toolName: operation.toolName ?? "unknown",
     content: result.content, ...(result.details === undefined ? {} : { details: result.details }), isError: result.isError ?? false,
     timestamp: Date.now() };
