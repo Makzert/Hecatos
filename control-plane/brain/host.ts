@@ -73,7 +73,14 @@ import {
 } from "./mcp-fencing.ts";
 import type { RaftCredentialStore } from "./credentials/index.ts";
 import type { LlmProvider } from "./llm-provider.ts";
-import { getBuiltinProviderManagementInfo, listBuiltinProviderManagementInfo } from "./provider-management.ts";
+import {
+  getBuiltinProviderManagementInfo,
+  listBuiltinProviderManagementInfo,
+  listSupportedCustomApis,
+  type CustomProviderDiscoveryInput,
+  type CustomProviderDiscoveryResult,
+  type CustomProviderInput,
+} from "./provider-management.ts";
 import { NodeOutcomeUnknownError, registerSessionExecution, registerSessionStageCoordinator, unregisterSessionStageCoordinator, sessionIsRecovering, setSessionRecovering, withNodeFenceToken } from "./managed-runtime.ts";
 import { toolInvocations } from "./tool-invocations.ts";
 import { buildRecoveryContext } from "./recovery-context.ts";
@@ -322,48 +329,109 @@ export class ManagedBrainHost {
     return this.credentials.getCredentialMode();
   }
 
-  async providerStatus(): Promise<{ credentialMode: CredentialMode | undefined; writable: boolean; providers: unknown[] }> {
+  async providerStatus(): Promise<{
+    credentialMode: CredentialMode | undefined;
+    writable: boolean;
+    customProvidersWritable: boolean;
+    providers: unknown[];
+    presets: readonly unknown[];
+    supportedApis: readonly string[];
+  }> {
     this.runtime.assertExecution();
     await this.runtime.assertBackendReady();
     const storedCredentials = await this.credentials.listCredentialInfo();
     const catalog = await this.catalog() as { modelList?: Array<{ provider: string }> };
+    const customProviders = await this.credentials.listCustomProviders();
     const credentialMode = this.credentials.getCredentialMode();
     const writable = credentialMode === "local-file" || credentialMode === "raft";
+    const customProvidersWritable = credentialMode === "local-file";
     const storedByProvider = new Map(storedCredentials.map(({ providerId, type }) => [providerId, type]));
     const modelCounts = new Map<string, number>();
     for (const model of catalog.modelList ?? []) {
       modelCounts.set(model.provider, (modelCounts.get(model.provider) ?? 0) + 1);
     }
-    return {
-      credentialMode,
-      writable,
-      providers: listBuiltinProviderManagementInfo().map(({ providerId, apiKeySupported }) => {
+    const configuredBuiltins = listBuiltinProviderManagementInfo()
+      .filter(({ providerId }) => storedByProvider.has(providerId) || (modelCounts.get(providerId) ?? 0) > 0)
+      .map(({ providerId, apiKeySupported }) => {
         const credentialType = storedByProvider.get(providerId) ?? null;
         return {
           providerId,
+          kind: "builtin" as const,
           credentialType,
           configured: credentialType !== null,
           writable: writable && apiKeySupported && credentialType !== "oauth",
           modelCount: modelCounts.get(providerId) ?? 0,
         };
-      }),
+      });
+    const customEntries = customProviders.map((custom) => {
+      const credentialType = storedByProvider.get(custom.providerId) ?? null;
+      return {
+        providerId: custom.providerId,
+        kind: "custom" as const,
+        ...(custom.name ? { name: custom.name } : {}),
+        ...(custom.api ? { api: custom.api } : {}),
+        ...(custom.baseUrl ? { baseUrl: custom.baseUrl } : {}),
+        models: custom.models,
+        credentialType,
+        configured: credentialType !== null,
+        writable: writable && credentialType !== "oauth",
+        modelCount: modelCounts.get(custom.providerId) ?? custom.models.length,
+      };
+    });
+    return {
+      credentialMode,
+      writable,
+      customProvidersWritable,
+      providers: [...configuredBuiltins, ...customEntries],
+      presets: listBuiltinProviderManagementInfo(),
+      supportedApis: listSupportedCustomApis(),
     };
   }
 
   async setProviderApiKey(providerId: string, apiKey: string): Promise<void> {
     this.runtime.assertExecution();
     await this.runtime.assertBackendReady();
-    const provider = getBuiltinProviderManagementInfo(providerId);
-    if (!provider?.apiKeySupported) throw new Error("provider_not_supported");
+    const builtin = getBuiltinProviderManagementInfo(providerId);
+    if (builtin && !builtin.apiKeySupported) throw new Error("provider_not_supported");
     await this.credentials.setApiKey(providerId, apiKey);
   }
 
   async deleteProviderCredential(providerId: string): Promise<"deleted" | "missing" | "wrong_type"> {
     this.runtime.assertExecution();
     await this.runtime.assertBackendReady();
-    const provider = getBuiltinProviderManagementInfo(providerId);
-    if (!provider?.apiKeySupported) throw new Error("provider_not_supported");
+    const builtin = getBuiltinProviderManagementInfo(providerId);
+    if (builtin && !builtin.apiKeySupported) throw new Error("provider_not_supported");
     return this.credentials.deleteCredential(providerId);
+  }
+
+  async saveCustomProvider(input: CustomProviderInput, signal?: AbortSignal): Promise<CustomProviderDiscoveryResult> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    return this.credentials.saveCustomProvider(input, signal);
+  }
+
+  async deleteCustomProvider(providerId: string): Promise<"deleted" | "missing"> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    return this.credentials.deleteCustomProvider(providerId);
+  }
+
+  async discoverCustomProviderModels(
+    input: CustomProviderDiscoveryInput,
+    signal?: AbortSignal,
+  ): Promise<CustomProviderDiscoveryResult> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    return this.credentials.discoverCustomProviderModels(input, signal);
+  }
+
+  async refreshCustomProviderModels(
+    providerId: string,
+    signal?: AbortSignal,
+  ): Promise<CustomProviderDiscoveryResult> {
+    this.runtime.assertExecution();
+    await this.runtime.assertBackendReady();
+    return this.credentials.refreshCustomProviderModels(providerId, signal);
   }
 
   private isSubagentClosing(id: string, hosted?: HostedSession): boolean {
@@ -1079,21 +1147,45 @@ export class ManagedBrainHost {
       if (hosted.session.isStreaming || this.isSubagentClosing(id, hosted)) return;
       const takeoverRun = runDetachedSubagentContext(async () => {
         if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
-        await hosted.session.sendCustomMessage(
-          {
-            customType: "brain-takeover",
-            content: "继续接替当前会话；先处理待核实操作。",
-            display: true,
-            details: { leadership: this.runtime.activationId, deliveryTimestamp: hosted.projection.index },
-          },
-          { triggerTurn: true, internalAuthToken: BRAIN_INTERNAL_CUSTOM_TOKEN },
-        );
+        let turnError: unknown;
+        try {
+          await hosted.session.sendCustomMessage(
+            {
+              customType: "brain-takeover",
+              content: "继续接替当前会话；先处理待核实操作。",
+              display: true,
+              details: { leadership: this.runtime.activationId, deliveryTimestamp: hosted.projection.index },
+            },
+            { triggerTurn: true, internalAuthToken: BRAIN_INTERNAL_CUSTOM_TOKEN },
+          );
+        } catch (error) {
+          turnError = error;
+          this.reportSession(hosted, error);
+        }
+        if (
+          this.stopped ||
+          this.isSubagentClosing(id, hosted) ||
+          this.sessions.get(id) !== hosted ||
+          this.runtime.ownerToken !== hosted.token ||
+          hosted.receiptBlocked ||
+          hosted.pendingOutcome ||
+          hosted.recoveringTransport ||
+          this.recoveringBySession.has(id)
+        ) {
+          return;
+        }
+        if (
+          turnError !== undefined && (
+            findErrorCause(turnError, NodeOutcomeUnknownError) ||
+            findErrorCause(turnError, StageCommitUnavailableError) ||
+            findErrorCause(turnError, StageHeadConflictError)
+          )
+        ) {
+          return;
+        }
+        hosted.session.activateCommittedSession();
+        await this.drain(hosted);
       })
-        .then(() => {
-          if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
-          hosted.session.activateCommittedSession();
-          return this.drain(hosted);
-        })
         .catch((error) => this.reportSession(hosted, error))
         .finally(() => { if (hosted.activating === takeoverRun) hosted.activating = undefined; });
       hosted.activating = takeoverRun;
@@ -1213,13 +1305,37 @@ export class ManagedBrainHost {
         if (this.isSubagentClosing(sessionId, hosted)) return;
         const resumedRun = runDetachedSubagentContext(async () => {
           if (this.stopped || this.isSubagentClosing(sessionId, hosted) || this.sessions.get(sessionId) !== hosted) return;
-          await hosted.session.continueTurn();
+          let turnError: unknown;
+          try {
+            await hosted.session.continueTurn();
+          } catch (error) {
+            turnError = error;
+            this.reportSession(hosted, error);
+          }
+          if (
+            this.stopped ||
+            this.isSubagentClosing(sessionId, hosted) ||
+            this.sessions.get(sessionId) !== hosted ||
+            this.runtime.ownerToken !== hosted.token ||
+            hosted.receiptBlocked ||
+            hosted.pendingOutcome ||
+            hosted.recoveringTransport ||
+            this.recoveringBySession.has(sessionId)
+          ) {
+            return;
+          }
+          if (
+            turnError !== undefined && (
+              findErrorCause(turnError, NodeOutcomeUnknownError) ||
+              findErrorCause(turnError, StageCommitUnavailableError) ||
+              findErrorCause(turnError, StageHeadConflictError)
+            )
+          ) {
+            return;
+          }
+          hosted.session.activateCommittedSession();
+          await this.drain(hosted);
         })
-          .then(() => {
-            if (this.stopped || this.isSubagentClosing(sessionId, hosted) || this.sessions.get(sessionId) !== hosted) return;
-            hosted.session.activateCommittedSession();
-            return this.drain(hosted);
-          })
           .catch((error) => this.reportSession(hosted, error))
           .finally(() => { if (hosted.activating === resumedRun) hosted.activating = undefined; });
         hosted.activating = resumedRun;
@@ -1238,8 +1354,30 @@ export class ManagedBrainHost {
       this.runtime.assertExecution();
       const hosted = await this.ensureSessionLoaded(sessionId);
       if (hosted.session.isStreaming || sessionIsRecovering(sessionId)) throw new Error("wait for this session's active/recovery turn before changing its configuration");
-      if (Object.keys(changes).some((key) => !["modelRef", "thinkingLevel", "tools", "systemPrompt"].includes(key))) throw new Error("unsupported managed configuration field");
+      if (Object.keys(changes).some((key) => !["modelRef", "thinkingLevel", "tools", "systemPrompt", "title"].includes(key))) throw new Error("unsupported managed configuration field");
       const config = { ...hosted.projection.config, ...changes };
+      if (Object.hasOwn(changes, "title")) {
+        if (changes.title === undefined) {
+          if (hosted.projection.config.title === undefined) delete config.title;
+          else config.title = hosted.projection.config.title;
+        } else if (changes.title === null) {
+          delete config.title;
+        } else if (typeof changes.title !== "string") {
+          throw new Error("title must be text or null");
+        } else {
+          if (/[\u0000-\u001f\u007f]/.test(changes.title)) {
+            throw new Error("title cannot contain control characters");
+          }
+          const trimmedTitle = changes.title.trim();
+          if (trimmedTitle.length === 0) {
+            delete config.title;
+          } else if (Array.from(trimmedTitle).length > 80) {
+            throw new Error("title must be 80 characters or fewer");
+          } else {
+            config.title = trimmedTitle;
+          }
+        }
+      }
       if (changes.modelRef) {
         config.model = hosted.session.llmProvider.getModel(changes.modelRef.provider, changes.modelRef.id);
         if (!config.model) throw new Error("requested remote model is unavailable");

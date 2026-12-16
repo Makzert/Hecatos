@@ -185,7 +185,11 @@ export function createHostLeaderProxy(
             ? MCP_FORWARD_TIMEOUT_MS
             : url.pathname === "/mcp/unresolved" || url.pathname === "/mcp/reconcile"
               ? 30_000
-              : 10_000;
+              : url.pathname === "/providers/custom" ||
+                  url.pathname === "/providers/custom/models" ||
+                  url.pathname === "/providers/custom/refresh"
+                ? 15_000
+                : 10_000;
         const forwardHeaders: Record<string, string> = {
           "x-hecatos-forwarded": "1",
           ...(hasBody && typeof request.headers["content-type"] === "string"

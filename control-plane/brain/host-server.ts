@@ -43,9 +43,9 @@ import {
   reconcileMcpOperationByOperator,
 } from "./mcp-fencing.ts";
 import { StageCommitUnavailableError } from "./stage-store.ts";
-import { dispatchProviderRoute } from "./provider-management.ts";
+import { dispatchProviderRoute, isProviderLeaderRoute, type ProviderRouteHost } from "./provider-management.ts";
 
-export interface BrainHostServerHost {
+export interface BrainHostServerHost extends ProviderRouteHost {
   readonly options: {
     readonly store: BrainStageStore;
     readonly allowLocalResources?: boolean;
@@ -104,9 +104,6 @@ export interface BrainHostServerHost {
   configure(sessionId: string, changes: Record<string, any>): Promise<Record<string, any>>;
   clearQueue(sessionId: string, operationId?: string): Promise<unknown>;
   catalog(): Promise<unknown>;
-  providerStatus?(): Promise<unknown>;
-  setProviderApiKey?(providerId: string, apiKey: string): Promise<void>;
-  deleteProviderCredential?(providerId: string): Promise<"deleted" | "missing" | "wrong_type">;
 }
 
 export {
@@ -409,14 +406,25 @@ export function createBrainHostServer(
         return;
       }
 
-      if (request.method === "POST" && (url.pathname === "/providers/set" || url.pathname === "/providers/delete")) {
+      if (request.method === "POST" && isProviderLeaderRoute(request.method, url.pathname)) {
         const body = await readJsonObject(request, (status, value) => {
           const error = value && typeof value === "object" && "error" in value ? (value as any).error : "invalid_request";
           send(status, { error: typeof error === "string" ? error : "invalid_request" });
         }, { invalidJsonEnvelope: "simple" });
         if (!body) return;
-        const result = await dispatchProviderRoute(request.method, url.pathname, host, body);
-        if (result) send(result.status, result.body);
+        const reqAbort = new AbortController();
+        const onDisconnect = () => {
+          if (!response.writableEnded) reqAbort.abort();
+        };
+        request.once("aborted", onDisconnect);
+        response.once("close", onDisconnect);
+        try {
+          const result = await dispatchProviderRoute(request.method, url.pathname, host, body, reqAbort.signal);
+          if (result && !response.writableEnded) send(result.status, result.body);
+        } finally {
+          request.off("aborted", onDisconnect);
+          response.off("close", onDisconnect);
+        }
         return;
       }
 

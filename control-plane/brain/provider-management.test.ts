@@ -1,18 +1,22 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { isHostAllowedForRequest, isOriginAllowed } from "../gateway/http-routes.ts";
 import { createBrainHostServer } from "./host-server.ts";
+import { HostCredentialsController } from "./host-credentials.ts";
 import { createPiAiLlmProvider } from "./llm-provider.ts";
 import { LeaderActivationUnavailableError } from "./host-mcp-sync.ts";
 import { StageCommitUnavailableError } from "./stage-store.ts";
 import {
+  buildDiscoveryModelsUrl,
+  discoverProviderModels,
   dispatchProviderRoute,
   getBuiltinProviderManagementInfo,
   isProviderLeaderRoute,
   listBuiltinProviderManagementInfo,
+  MAX_CUSTOM_MODELS,
   providerForwardOriginHeader,
 } from "./provider-management.ts";
 
@@ -37,8 +41,12 @@ test("provider handlers validate inputs, redact errors, and return matching muta
   let deleteResult: "deleted" | "missing" | "wrong_type" = "deleted";
   const host = {
     providerStatus: async () => ({ providers: [{ providerId: "openai", credentialType: "api_key", configured: true, writable: true, modelCount: 3 }] }),
-    setProviderApiKey: async (_providerId: string, apiKey: string) => { savedKeys.push(apiKey); },
+    setProviderApiKey: async (providerId: string, apiKey: string) => {
+      if (providerId !== "openai") throw new Error("provider_not_supported");
+      savedKeys.push(apiKey);
+    },
     deleteProviderCredential: async (providerId: string) => {
+      if (providerId !== "openai") throw new Error("provider_not_supported");
       if (deleteResult === "deleted") deletedIds.push(providerId);
       return deleteResult;
     },
@@ -290,4 +298,431 @@ test("createPiAiLlmProvider registers google-interactions custom provider from m
   const provider = await createPiAiLlmProvider({ agentDir: dir });
   const model = provider.getModel("custom-interactions", "gemini-interactions-test");
   assert.equal(model?.api, "google-interactions");
+});
+
+test("custom provider routes validate inputs, reject reserved/prototype IDs, and redact secrets", async () => {
+  const saved: any[] = [];
+  const deleted: string[] = [];
+  const host = {
+    providerStatus: async () => ({
+      providers: saved.map((item) => ({
+        providerId: item.providerId,
+        kind: "custom",
+        api: item.api,
+        baseUrl: item.baseUrl,
+        models: item.models,
+        credentialType: item.apiKey ? "api_key" : null,
+        configured: Boolean(item.apiKey),
+        writable: true,
+        modelCount: item.models.length,
+      })),
+    }),
+    saveCustomProvider: async (input: any) => { saved.push(input); },
+    deleteCustomProvider: async (providerId: string) => {
+      const idx = saved.findIndex((s) => s.providerId === providerId);
+      if (idx < 0) return "missing" as const;
+      saved.splice(idx, 1);
+      deleted.push(providerId);
+      return "deleted" as const;
+    },
+  };
+
+  // Reserved built-in ID -> 409
+  const reserved = await dispatchProviderRoute("POST", "/providers/custom", host, {
+    providerId: "openai",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1" }],
+  });
+  assert.equal(reserved?.status, 409);
+  assert.deepEqual(reserved?.body, { error: "provider_id_reserved" });
+
+  // Prototype key -> 400
+  const proto = await dispatchProviderRoute("POST", "/providers/custom", host, {
+    providerId: "__proto__",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1" }],
+  });
+  assert.equal(proto?.status, 400);
+  assert.deepEqual(proto?.body, { error: "invalid_provider_id" });
+
+  // Invalid baseUrl (control char / credentials / non-http)
+  for (const badUrl of ["https://api.example.com/\nv1", "https://user:pass@api.example.com/v1", "file:///etc/passwd"]) {
+    const res = await dispatchProviderRoute("POST", "/providers/custom", host, {
+      providerId: "my-custom",
+      api: "openai-completions",
+      baseUrl: badUrl,
+      models: [{ id: "m1" }],
+    });
+    assert.equal(res?.status, 400);
+    assert.deepEqual(res?.body, { error: "invalid_base_url" });
+  }
+
+  // Duplicate model IDs -> 400
+  const dupModels = await dispatchProviderRoute("POST", "/providers/custom", host, {
+    providerId: "my-custom",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1" }, { id: "m1" }],
+  });
+  assert.equal(dupModels?.status, 400);
+  assert.deepEqual(dupModels?.body, { error: "invalid_models" });
+
+  // Valid custom provider with apiKey (cleared from body and omitted from response)
+  const secret = "sk-custom-secret-123";
+  const createBody = {
+    providerId: "my-custom",
+    name: "My Custom",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1", name: "Model 1" }],
+    apiKey: `  ${secret}\n`,
+  };
+  const created = await dispatchProviderRoute("POST", "/providers/custom", host, createBody);
+  assert.equal(created?.status, 200);
+  assert.equal(createBody.apiKey, "");
+  assert.equal(JSON.stringify(created?.body).includes(secret), false);
+  assert.equal(saved[0].apiKey, secret);
+
+  // Leader proxy routes custom endpoints
+  assert.equal(isProviderLeaderRoute("POST", "/providers/custom"), true);
+  assert.equal(isProviderLeaderRoute("POST", "/providers/custom/delete"), true);
+
+  // Delete requires confirmation and returns { deleted: true, providerId }
+  const unconfirmed = await dispatchProviderRoute("POST", "/providers/custom/delete", host, { providerId: "my-custom" });
+  assert.equal(unconfirmed?.status, 400);
+  const removed = await dispatchProviderRoute("POST", "/providers/custom/delete", host, { providerId: "my-custom", confirmed: true });
+  assert.equal(removed?.status, 200);
+  assert.deepEqual(removed?.body, { deleted: true, providerId: "my-custom" });
+  assert.deepEqual(deleted, ["my-custom"]);
+  const missing = await dispatchProviderRoute("POST", "/providers/custom/delete", host, { providerId: "my-custom", confirmed: true });
+  assert.equal(missing?.status, 404);
+
+  // 501 early return still clears body.apiKey
+  const unsupportedBody = {
+    providerId: "my-custom",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1" }],
+    apiKey: "sk-must-be-cleared-on-501",
+  };
+  const unsupported = await dispatchProviderRoute("POST", "/providers/custom", {}, unsupportedBody);
+  assert.equal(unsupported?.status, 501);
+  assert.equal(unsupportedBody.apiKey, "");
+});
+
+test("HostCredentialsController persists custom providers safely, rolls back on key failure, and rejects corrupt models.json", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-custom-providers-"));
+  const makeController = () => new HostCredentialsController({
+    options: { agentDir: dir, store: {} } as any,
+    runtime: { observedRemoteLeader: false } as any,
+    agentDir: dir,
+    sessions: new Map(),
+    isStopped: () => false,
+    getIncarnationEpoch: () => 0,
+    report: () => {},
+  });
+
+  try {
+    // 1. Cold-start saveCustomProvider writes models.json without plaintext apiKey and stores apiKey in auth.json
+    const ctrl = makeController();
+    const secret = "sk-local-custom-secret";
+    await ctrl.saveCustomProvider({
+      providerId: "local-vllm",
+      name: "Local vLLM",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8000/v1",
+      models: [{ id: "qwen-2.5", name: "Qwen 2.5" }],
+      apiKey: secret,
+    });
+    const rawModels = await readFile(join(dir, "models.json"), "utf8");
+    assert.equal(rawModels.includes(secret), false);
+    const parsedModels = JSON.parse(rawModels);
+    assert.equal(parsedModels.providers["local-vllm"].baseUrl, "http://127.0.0.1:8000/v1");
+    assert.equal(parsedModels.providers["local-vllm"].apiKey, undefined);
+
+    const listed = await ctrl.listCustomProviders();
+    assert.equal(listed.length, 1);
+    assert.equal(listed[0].providerId, "local-vllm");
+    assert.equal(listed[0].name, "Local vLLM");
+    assert.deepEqual(listed[0].models, [{ id: "qwen-2.5", name: "Qwen 2.5" }]);
+
+    const creds = await ctrl.listCredentialInfo();
+    assert.equal(creds.some((c) => c.providerId === "local-vllm" && c.type === "api_key"), true);
+
+    // Prototype key rejected by setApiKey / deleteCredential
+    await assert.rejects(() => ctrl.setApiKey("toString", "sk-proto"), /provider_not_supported/);
+    await assert.rejects(() => ctrl.deleteCredential("toString"), /provider_not_supported/);
+
+    // 2. Rollback models.json if auth.json has an OAuth credential for the target custom provider
+    await writeFile(join(dir, "auth.json"), JSON.stringify({
+      "oauth-custom": { type: "oauth", access: "tok", refresh: "ref", expires: Date.now() + 60_000 },
+    }), "utf8");
+    const ctrlRollback = makeController();
+    await assert.rejects(
+      () => ctrlRollback.saveCustomProvider({
+        providerId: "oauth-custom",
+        api: "openai-completions",
+        baseUrl: "https://api.example.com/v1",
+        models: [{ id: "m1" }],
+        apiKey: "sk-should-rollback",
+      }),
+      /provider_credentials_oauth_present/,
+    );
+    const afterRollback = JSON.parse(await readFile(join(dir, "models.json"), "utf8"));
+    assert.equal(afterRollback.providers["oauth-custom"], undefined);
+    assert.ok(afterRollback.providers["local-vllm"]);
+
+    // 3. listCustomProviders excludes built-in overlay and omits apiKey/headers
+    afterRollback.providers["openai-codex"] = { baseUrl: "https://overlay.example.com", apiKey: "leaked", headers: { Authorization: "Bearer x" } };
+    await writeFile(join(dir, "models.json"), JSON.stringify(afterRollback), "utf8");
+    const filteredList = await ctrl.listCustomProviders();
+    assert.deepEqual(filteredList.map((p) => p.providerId), ["local-vllm"]);
+
+    // 4. deleteCustomProvider removes entry from models.json and stored api_key
+    assert.equal(await ctrl.deleteCustomProvider("local-vllm"), "deleted");
+    assert.equal(await ctrl.deleteCustomProvider("local-vllm"), "missing");
+    const afterDeleteModels = JSON.parse(await readFile(join(dir, "models.json"), "utf8"));
+    assert.equal(afterDeleteModels.providers["local-vllm"], undefined);
+
+    // 5. Corrupt models.json (invalid JSON) fails closed with models_config_corrupt on cold start
+    await writeFile(join(dir, "models.json"), "{corrupt-json", "utf8");
+    const ctrlCorruptJson = makeController();
+    await assert.rejects(
+      () => ctrlCorruptJson.saveCustomProvider({
+        providerId: "new-one",
+        api: "openai-completions",
+        baseUrl: "https://api.example.com/v1",
+        models: [{ id: "m1" }],
+      }),
+      /models_config_corrupt/,
+    );
+    await assert.rejects(() => ctrlCorruptJson.deleteCustomProvider("new-one"), /models_config_corrupt/);
+
+    // 6. Non-object provider entry in models.json fails closed with models_config_corrupt
+    await writeFile(join(dir, "models.json"), JSON.stringify({ providers: { bad: ["not-an-object"] } }), "utf8");
+    const ctrlCorruptEntry = makeController();
+    await assert.rejects(
+      () => ctrlCorruptEntry.saveCustomProvider({
+        providerId: "new-one",
+        api: "openai-completions",
+        baseUrl: "https://api.example.com/v1",
+        models: [{ id: "m1" }],
+      }),
+      /models_config_corrupt/,
+    );
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildDiscoveryModelsUrl and discoverProviderModels normalize endpoints, sanitize models, and enforce bounds", async () => {
+  assert.equal(
+    buildDiscoveryModelsUrl("openai-completions", "https://api.example.com/v1///?api-version=2024#frag"),
+    "https://api.example.com/v1/models?api-version=2024",
+  );
+  assert.equal(
+    buildDiscoveryModelsUrl("openai-completions", "https://api.example.com/v1/models"),
+    "https://api.example.com/v1/models",
+  );
+  assert.equal(
+    buildDiscoveryModelsUrl("anthropic-messages", "https://api.anthropic.com"),
+    "https://api.anthropic.com/v1/models",
+  );
+  assert.equal(
+    buildDiscoveryModelsUrl("anthropic-messages", "https://proxy.example.com/v1"),
+    "https://proxy.example.com/v1/models",
+  );
+  assert.equal(
+    buildDiscoveryModelsUrl("google-generative-ai", "https://generativelanguage.googleapis.com/v1beta"),
+    "https://generativelanguage.googleapis.com/v1beta/models",
+  );
+
+  // OpenAI-compatible discovery with Bearer auth + prototype filtering + truncation at MAX_CUSTOM_MODELS
+  let seenAuth = "";
+  const openaiRes = await discoverProviderModels({
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    apiKey: "sk-discover-test",
+    fetchFn: async (_url, init) => {
+      seenAuth = String((init?.headers as Record<string, string>)?.authorization ?? "");
+      const data = [
+        { id: "__proto__" },
+        { id: "constructor" },
+        ...Array.from({ length: MAX_CUSTOM_MODELS + 5 }, (_, i) => ({ id: `model-${i}`, name: `Model ${i}` })),
+      ];
+      return new Response(JSON.stringify({ data }), { status: 200, headers: { "content-type": "application/json" } });
+    },
+  });
+  assert.equal(seenAuth, "Bearer sk-discover-test");
+  assert.equal(openaiRes.models.length, MAX_CUSTOM_MODELS);
+  assert.equal(openaiRes.truncated, true);
+  assert.equal(openaiRes.models.some((m) => m.id === "__proto__" || m.id === "constructor"), false);
+
+  // Anthropic headers & display_name
+  let seenAnthropicKey = "";
+  let seenAnthropicVersion = "";
+  const anthropicRes = await discoverProviderModels({
+    api: "anthropic-messages",
+    baseUrl: "https://api.anthropic.com",
+    apiKey: "sk-ant-key",
+    fetchFn: async (_url, init) => {
+      const hdrs = init?.headers as Record<string, string>;
+      seenAnthropicKey = hdrs["x-api-key"] ?? "";
+      seenAnthropicVersion = hdrs["anthropic-version"] ?? "";
+      return new Response(JSON.stringify({ data: [{ id: "claude-sonnet-4", display_name: "Claude Sonnet 4" }] }), { status: 200 });
+    },
+  });
+  assert.equal(seenAnthropicKey, "sk-ant-key");
+  assert.equal(seenAnthropicVersion, "2023-06-01");
+  assert.deepEqual(anthropicRes.models, [{ id: "claude-sonnet-4", name: "Claude Sonnet 4" }]);
+
+  // Google strips models/ prefix and sends key in x-goog-api-key header (never query param)
+  let seenGoogleUrl = "";
+  let seenGoogleKey = "";
+  const googleRes = await discoverProviderModels({
+    api: "google-generative-ai",
+    baseUrl: "https://generativelanguage.googleapis.com/v1beta",
+    apiKey: "goog-secret",
+    fetchFn: async (url, init) => {
+      seenGoogleUrl = String(url);
+      seenGoogleKey = String((init?.headers as Record<string, string>)["x-goog-api-key"] ?? "");
+      return new Response(JSON.stringify({ models: [{ name: "models/gemini-2.5-pro", displayName: "Gemini 2.5 Pro" }] }), { status: 200 });
+    },
+  });
+  assert.equal(seenGoogleUrl.includes("goog-secret"), false);
+  assert.equal(seenGoogleKey, "goog-secret");
+  assert.deepEqual(googleRes.models, [{ id: "gemini-2.5-pro", name: "Gemini 2.5 Pro" }]);
+
+  // Unsupported API, 401 -> unauthorized, empty, oversized Content-Length
+  await assert.rejects(
+    () => discoverProviderModels({ api: "bedrock-converse-stream", baseUrl: "https://bedrock.example.com" }),
+    /provider_models_not_supported/,
+  );
+  await assert.rejects(
+    () => discoverProviderModels({
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+      fetchFn: async () => new Response("nope", { status: 401 }),
+    }),
+    /provider_models_unauthorized/,
+  );
+  await assert.rejects(
+    () => discoverProviderModels({
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+      fetchFn: async () => new Response(JSON.stringify({ data: [] }), { status: 200 }),
+    }),
+    /provider_models_empty/,
+  );
+  await assert.rejects(
+    () => discoverProviderModels({
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+      fetchFn: async () => new Response("{}", { status: 200, headers: { "content-length": String(3 * 1024 * 1024) } }),
+    }),
+    /provider_models_response_too_large/,
+  );
+});
+
+test("dispatchProviderRoute and HostCredentialsController handle auto-discovery on create, /models validation, and 3-phase /refresh", async () => {
+  assert.equal(isProviderLeaderRoute("POST", "/providers/custom/models"), true);
+  assert.equal(isProviderLeaderRoute("POST", "/providers/custom/refresh"), true);
+
+  // Mixed providerId + baseUrl rejected and apiKey cleared
+  const mixedBody = { providerId: "my-custom", baseUrl: "https://evil.example.com/v1", apiKey: "sk-leak" };
+  const mixed = await dispatchProviderRoute("POST", "/providers/custom/models", {
+    discoverCustomProviderModels: async () => ({ models: [{ id: "m1" }] }),
+  }, mixedBody);
+  assert.equal(mixed?.status, 400);
+  assert.deepEqual(mixed?.body, { error: "invalid_discovery_request" });
+  assert.equal(mixedBody.apiKey, "");
+
+  // Upstream unauthorized maps to HTTP 502 (never 401) so Brain auth isn't tripped
+  const unauth = await dispatchProviderRoute("POST", "/providers/custom/models", {
+    discoverCustomProviderModels: async () => { throw new Error("provider_models_unauthorized"); },
+  }, { api: "openai-completions", baseUrl: "https://api.example.com/v1" });
+  assert.equal(unauth?.status, 502);
+  assert.deepEqual(unauth?.body, { error: "provider_models_unauthorized" });
+
+  // Auto-discovery on POST /providers/custom when models is omitted
+  const autoCreate = await dispatchProviderRoute("POST", "/providers/custom", {
+    saveCustomProvider: async (input) => {
+      assert.deepEqual(input.models, []);
+      return { models: [{ id: "auto-1" }, { id: "auto-2" }] };
+    },
+  }, { providerId: "auto-prov", api: "openai-completions", baseUrl: "https://api.example.com/v1" });
+  assert.equal(autoCreate?.status, 200);
+  assert.equal((autoCreate?.body as any).provider.modelCount, 2);
+
+  // HostCredentialsController auto-discover on save + 3-phase refresh + TOCTOU protection
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-discover-refresh-"));
+  const ctrl = new HostCredentialsController({
+    options: { agentDir: dir, store: {} } as any,
+    runtime: { observedRemoteLeader: false } as any,
+    agentDir: dir,
+    sessions: new Map(),
+    isStopped: () => false,
+    getIncarnationEpoch: () => 0,
+    report: () => {},
+  });
+  try {
+    const saved = await ctrl.saveCustomProvider(
+      {
+        providerId: "auto-local",
+        name: "Auto Local",
+        api: "openai-completions",
+        baseUrl: "http://127.0.0.1:8000/v1",
+        models: [],
+        apiKey: "sk-local-key",
+      },
+      undefined,
+      async () => new Response(JSON.stringify({ data: [{ id: "m-initial" }] }), { status: 200 }),
+    );
+    assert.deepEqual(saved.models, [{ id: "m-initial" }]);
+
+    // Refresh preserves name and updates models using stored key
+    let refreshAuth = "";
+    const refreshed = await ctrl.refreshCustomProviderModels(
+      "auto-local",
+      undefined,
+      async (_url, init) => {
+        refreshAuth = String((init?.headers as Record<string, string>)?.authorization ?? "");
+        return new Response(JSON.stringify({ data: [{ id: "m-v2" }, { id: "m-v3" }] }), { status: 200 });
+      },
+    );
+    assert.equal(refreshAuth, "Bearer sk-local-key");
+    assert.deepEqual(refreshed.models, [{ id: "m-v2" }, { id: "m-v3" }]);
+    const afterRefresh = await ctrl.listCustomProviders();
+    assert.equal(afterRefresh[0].name, "Auto Local");
+    assert.deepEqual(afterRefresh[0].models, [{ id: "m-v2" }, { id: "m-v3" }]);
+
+    // Concurrent endpoint change during refresh fails closed with custom_provider_changed
+    await assert.rejects(
+      () => ctrl.refreshCustomProviderModels("auto-local", undefined, async () => {
+        await ctrl.saveCustomProvider({
+          providerId: "auto-local",
+          name: "Auto Local",
+          api: "openai-completions",
+          baseUrl: "http://127.0.0.1:9000/v1",
+          models: [{ id: "m-new-endpoint" }],
+        });
+        return new Response(JSON.stringify({ data: [{ id: "m-stale" }] }), { status: 200 });
+      }),
+      /custom_provider_changed/,
+    );
+
+    // Concurrent delete during refresh fails closed with custom_provider_not_found (no resurrection)
+    await assert.rejects(
+      () => ctrl.refreshCustomProviderModels("auto-local", undefined, async () => {
+        await ctrl.deleteCustomProvider("auto-local");
+        return new Response(JSON.stringify({ data: [{ id: "m-zombie" }] }), { status: 200 });
+      }),
+      /custom_provider_not_found/,
+    );
+    assert.deepEqual(await ctrl.listCustomProviders(), []);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
 });

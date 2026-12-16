@@ -1,3 +1,5 @@
+import { randomBytes } from "node:crypto";
+import { mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Credential, CredentialInfo, CredentialStore } from "@earendil-works/pi-ai";
 import type { BrainLeadership, ReplicatedCredentialsRegistry } from "./http-stage-store.ts";
@@ -12,6 +14,17 @@ import {
   createPiAiLlmProvider,
   type LlmProvider,
 } from "./llm-provider.ts";
+import {
+  discoverProviderModels,
+  getBuiltinProviderManagementInfo,
+  isValidProviderId,
+  validateBaseUrl,
+  type CustomProviderDiscoveryInput,
+  type CustomProviderDiscoveryResult,
+  type CustomProviderInput,
+  type CustomProviderModelInput,
+  type CustomProviderSummary,
+} from "./provider-management.ts";
 import type { ReplicaRuntime } from "./replica-runtime.ts";
 import type { BrainHostOptions, HostedSession } from "./host.ts";
 
@@ -40,6 +53,8 @@ export class HostCredentialsController {
   private observedRemoteLeader = false;
   private capabilitiesRetryTimer?: ReturnType<typeof setTimeout>;
   private capabilitiesRetryAttempts = 0;
+  private modelsQueue: Promise<void> = Promise.resolve();
+  private modelsGeneration = 0;
 
   constructor(private readonly ctx: HostCredentialsContext) {}
 
@@ -81,8 +96,152 @@ export class HostCredentialsController {
       : "provider_credentials_cluster_key_required";
   }
 
-  async setApiKey(providerId: string, apiKey: string, signal?: AbortSignal): Promise<void> {
-    await this.resolveLlmProvider();
+  private enqueueModels<T>(fn: () => Promise<T>): Promise<T> {
+    const run = this.modelsQueue.then(fn, fn);
+    this.modelsQueue = run.then(() => undefined, () => undefined);
+    return run;
+  }
+
+  private modelsFilePath(): string {
+    return join(this.ctx.agentDir, "models.json");
+  }
+
+  private async readModelsFile(): Promise<{
+    exists: boolean;
+    rawText?: string;
+    root: Record<string, unknown>;
+    providers: Record<string, Record<string, unknown>>;
+  }> {
+    const path = this.modelsFilePath();
+    let rawText: string;
+    try {
+      rawText = await readFile(path, "utf8");
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === "ENOENT") {
+        return { exists: false, root: {}, providers: Object.create(null) };
+      }
+      throw new Error("models_config_corrupt");
+    }
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      throw new Error("models_config_corrupt");
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      throw new Error("models_config_corrupt");
+    }
+    const root = { ...(parsed as Record<string, unknown>) };
+    const providersObj: Record<string, Record<string, unknown>> = Object.create(null);
+    if (root.providers !== undefined) {
+      if (!root.providers || typeof root.providers !== "object" || Array.isArray(root.providers)) {
+        throw new Error("models_config_corrupt");
+      }
+      for (const [key, value] of Object.entries(root.providers as Record<string, unknown>)) {
+        if (!value || typeof value !== "object" || Array.isArray(value)) {
+          throw new Error("models_config_corrupt");
+        }
+        providersObj[key] = value as Record<string, unknown>;
+      }
+    }
+    return { exists: true, rawText, root, providers: providersObj };
+  }
+
+  private async writeModelsFileAtomic(root: Record<string, unknown>): Promise<void> {
+    await mkdir(this.ctx.agentDir, { recursive: true, mode: 0o700 });
+    const target = this.modelsFilePath();
+    const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`;
+    const serialized = `${JSON.stringify(root, null, 2)}\n`;
+    try {
+      await writeFile(tmp, serialized, { encoding: "utf8", mode: 0o600 });
+      await rename(tmp, target);
+    } catch (error) {
+      await unlink(tmp).catch(() => {});
+      throw error;
+    }
+  }
+
+  private async restoreModelsFileSnapshot(exists: boolean, rawText: string | undefined): Promise<void> {
+    const target = this.modelsFilePath();
+    if (!exists) {
+      await unlink(target).catch(() => {});
+      return;
+    }
+    if (rawText === undefined) return;
+    await mkdir(this.ctx.agentDir, { recursive: true, mode: 0o700 });
+    const tmp = `${target}.${process.pid}.${randomBytes(6).toString("hex")}.rollback.tmp`;
+    try {
+      await writeFile(tmp, rawText, { encoding: "utf8", mode: 0o600 });
+      await rename(tmp, target);
+    } catch {
+      await unlink(tmp).catch(() => {});
+    }
+  }
+
+  async listCustomProviders(): Promise<CustomProviderSummary[]> {
+    let providers: Record<string, Record<string, unknown>>;
+    try {
+      ({ providers } = await this.readModelsFile());
+    } catch {
+      return [];
+    }
+    const out: CustomProviderSummary[] = [];
+    for (const providerId of Object.keys(providers)) {
+      if (!Object.hasOwn(providers, providerId)) continue;
+      if (!isValidProviderId(providerId) || getBuiltinProviderManagementInfo(providerId)) continue;
+      const cfg = providers[providerId];
+      const models: CustomProviderModelInput[] = [];
+      if (Array.isArray(cfg.models)) {
+        for (const item of cfg.models) {
+          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
+          const id = typeof (item as Record<string, unknown>).id === "string"
+            ? ((item as Record<string, unknown>).id as string).trim()
+            : "";
+          if (!id) continue;
+          const rawName = (item as Record<string, unknown>).name;
+          const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : undefined;
+          models.push(name ? { id, name } : { id });
+        }
+      }
+      const name = typeof cfg.name === "string" && cfg.name.trim() ? cfg.name.trim() : undefined;
+      const api = typeof cfg.api === "string" && cfg.api.trim() ? cfg.api.trim() : undefined;
+      const baseUrl = typeof cfg.baseUrl === "string" && cfg.baseUrl.trim() ? cfg.baseUrl.trim() : undefined;
+      out.push({
+        providerId,
+        ...(name ? { name } : {}),
+        ...(api ? { api } : {}),
+        ...(baseUrl ? { baseUrl } : {}),
+        models,
+      });
+    }
+    return out;
+  }
+
+  private async reloadLocalLlmProviderLocked(): Promise<void> {
+    if (!this.credentialStore || this.llmProviderMode !== "local-file") return;
+    const epoch = this.ctx.getIncarnationEpoch();
+    const token = this.ctx.runtime.ownerToken;
+    const gen = ++this.modelsGeneration;
+    const nextProvider = await createPiAiLlmProvider({
+      agentDir: this.ctx.agentDir,
+      credentials: this.credentialStore,
+    });
+    if (
+      this.ctx.isStopped() ||
+      epoch !== this.ctx.getIncarnationEpoch() ||
+      this.ctx.runtime.ownerToken !== token ||
+      this.llmProviderMode !== "local-file" ||
+      gen !== this.modelsGeneration
+    ) {
+      return;
+    }
+    this.llmProvider = nextProvider;
+    for (const hosted of this.ctx.sessions.values()) {
+      hosted.session.setLlmProvider(nextProvider);
+    }
+  }
+
+  private async setApiKeyUnlocked(providerId: string, apiKey: string, signal?: AbortSignal): Promise<void> {
     if (!this.credentialStore || (this.llmProviderMode !== "local-file" && this.llmProviderMode !== "raft")) {
       throw new Error(this.readonlyClusterErrorCode());
     }
@@ -92,8 +251,7 @@ export class HostCredentialsController {
     }, { signal });
   }
 
-  async deleteCredential(providerId: string, signal?: AbortSignal): Promise<"deleted" | "missing" | "wrong_type"> {
-    await this.resolveLlmProvider();
+  private async deleteCredentialUnlocked(providerId: string, signal?: AbortSignal): Promise<"deleted" | "missing" | "wrong_type"> {
     if (!this.credentialStore || (this.llmProviderMode !== "local-file" && this.llmProviderMode !== "raft")) {
       throw new Error(this.readonlyClusterErrorCode());
     }
@@ -108,6 +266,233 @@ export class HostCredentialsController {
     if (current.type !== "api_key") return "wrong_type";
     await this.credentialStore.delete(providerId, { signal });
     return "deleted";
+  }
+
+  private async resolveLlmProviderOrCorruptModels(): Promise<LlmProvider> {
+    try {
+      return await this.resolveLlmProvider();
+    } catch (error) {
+      await this.readModelsFile();
+      throw error;
+    }
+  }
+
+  async setApiKey(providerId: string, apiKey: string, signal?: AbortSignal): Promise<void> {
+    if (getBuiltinProviderManagementInfo(providerId)) {
+      await this.resolveLlmProvider();
+      await this.setApiKeyUnlocked(providerId, apiKey, signal);
+      return;
+    }
+    await this.enqueueModels(async () => {
+      await this.resolveLlmProviderOrCorruptModels();
+      const { providers } = await this.readModelsFile();
+      if (!Object.hasOwn(providers, providerId)) {
+        throw new Error("provider_not_supported");
+      }
+      await this.setApiKeyUnlocked(providerId, apiKey, signal);
+    });
+  }
+
+  async deleteCredential(providerId: string, signal?: AbortSignal): Promise<"deleted" | "missing" | "wrong_type"> {
+    if (getBuiltinProviderManagementInfo(providerId)) {
+      await this.resolveLlmProvider();
+      return this.deleteCredentialUnlocked(providerId, signal);
+    }
+    return this.enqueueModels(async () => {
+      await this.resolveLlmProviderOrCorruptModels();
+      const { providers } = await this.readModelsFile();
+      if (!Object.hasOwn(providers, providerId)) {
+        throw new Error("provider_not_supported");
+      }
+      return this.deleteCredentialUnlocked(providerId, signal);
+    });
+  }
+
+  private async readCustomProviderDiscoveryTarget(
+    providerId: string,
+    signal?: AbortSignal,
+  ): Promise<{ api: string; baseUrl: string; apiKey?: string }> {
+    if (getBuiltinProviderManagementInfo(providerId)) {
+      throw new Error("provider_not_supported");
+    }
+    await this.resolveLlmProviderOrCorruptModels();
+    if (this.llmProviderMode !== "local-file") {
+      throw new Error("custom_providers_local_only");
+    }
+    const snapshot = await this.readModelsFile();
+    if (!Object.hasOwn(snapshot.providers, providerId)) {
+      throw new Error("custom_provider_not_found");
+    }
+    const entry = snapshot.providers[providerId];
+    const api = typeof entry.api === "string" ? entry.api.trim() : "";
+    const baseUrl = validateBaseUrl(entry.baseUrl);
+    if (!api) throw new Error("unsupported_api");
+    if (!baseUrl) throw new Error("invalid_base_url");
+    let apiKey: string | undefined;
+    const stored = await this.credentialStore?.read(providerId, { signal });
+    if (stored && stored.type === "api_key" && typeof stored.key === "string" && stored.key.trim()) {
+      apiKey = stored.key.trim();
+    }
+    return { api, baseUrl, ...(apiKey ? { apiKey } : {}) };
+  }
+
+  async discoverCustomProviderModels(
+    input: CustomProviderDiscoveryInput,
+    signal?: AbortSignal,
+    fetchFn?: typeof fetch,
+  ): Promise<CustomProviderDiscoveryResult> {
+    if ("providerId" in input) {
+      const target = await this.readCustomProviderDiscoveryTarget(input.providerId, signal);
+      return discoverProviderModels({ ...target, signal, fetchFn });
+    }
+    await this.resolveLlmProviderOrCorruptModels();
+    if (this.llmProviderMode !== "local-file") {
+      throw new Error("custom_providers_local_only");
+    }
+    return discoverProviderModels({
+      api: input.api,
+      baseUrl: input.baseUrl,
+      apiKey: input.apiKey,
+      signal,
+      fetchFn,
+    });
+  }
+
+  async saveCustomProvider(
+    input: CustomProviderInput,
+    signal?: AbortSignal,
+    fetchFn?: typeof fetch,
+  ): Promise<CustomProviderDiscoveryResult> {
+    if (getBuiltinProviderManagementInfo(input.providerId)) {
+      throw new Error("provider_id_reserved");
+    }
+    let resolvedModels = input.models;
+    let truncated: boolean | undefined;
+    if (resolvedModels.length === 0) {
+      // Fail-fast checks + upstream model discovery happen outside modelsQueue so slow I/O never blocks other writes.
+      await this.resolveLlmProviderOrCorruptModels();
+      if (this.llmProviderMode !== "local-file") {
+        throw new Error("custom_providers_local_only");
+      }
+      const discovered = await discoverProviderModels({
+        api: input.api,
+        baseUrl: input.baseUrl,
+        apiKey: input.apiKey,
+        signal,
+        fetchFn,
+      });
+      resolvedModels = discovered.models;
+      truncated = discovered.truncated;
+    }
+    await this.enqueueModels(async () => {
+      await this.resolveLlmProviderOrCorruptModels();
+      if (this.llmProviderMode !== "local-file") {
+        throw new Error("custom_providers_local_only");
+      }
+      const snapshot = await this.readModelsFile();
+      const nextProviders: Record<string, unknown> = Object.create(null);
+      for (const [k, v] of Object.entries(snapshot.providers)) {
+        if (Object.hasOwn(snapshot.providers, k)) nextProviders[k] = v;
+      }
+      nextProviders[input.providerId] = {
+        ...(input.name ? { name: input.name } : {}),
+        api: input.api,
+        baseUrl: input.baseUrl,
+        models: resolvedModels.map((m) => (m.name ? { id: m.id, name: m.name } : { id: m.id })),
+      };
+      const nextRoot: Record<string, unknown> = {
+        ...snapshot.root,
+        providers: Object.fromEntries(Object.entries(nextProviders)),
+      };
+      await this.writeModelsFileAtomic(nextRoot);
+      if (input.apiKey) {
+        try {
+          await this.setApiKeyUnlocked(input.providerId, input.apiKey, signal);
+        } catch (error) {
+          await this.restoreModelsFileSnapshot(snapshot.exists, snapshot.rawText);
+          throw error;
+        }
+      }
+      await this.reloadLocalLlmProviderLocked();
+    });
+    return truncated ? { models: resolvedModels, truncated: true } : { models: resolvedModels };
+  }
+
+  async refreshCustomProviderModels(
+    providerId: string,
+    signal?: AbortSignal,
+    fetchFn?: typeof fetch,
+  ): Promise<CustomProviderDiscoveryResult> {
+    // Phase 1 & 2 (outside modelsQueue): read current target + stored key and fetch upstream models.
+    const target = await this.readCustomProviderDiscoveryTarget(providerId, signal);
+    const discovered = await discoverProviderModels({ ...target, signal, fetchFn });
+
+    // Phase 3 (inside modelsQueue): re-verify provider still exists and endpoint did not change, then commit.
+    await this.enqueueModels(async () => {
+      await this.resolveLlmProviderOrCorruptModels();
+      if (this.llmProviderMode !== "local-file") {
+        throw new Error("custom_providers_local_only");
+      }
+      const snapshot = await this.readModelsFile();
+      if (!Object.hasOwn(snapshot.providers, providerId)) {
+        throw new Error("custom_provider_not_found");
+      }
+      const current = snapshot.providers[providerId];
+      const currentApi = typeof current.api === "string" ? current.api.trim() : "";
+      const currentBaseUrl = validateBaseUrl(current.baseUrl);
+      if (currentApi !== target.api || currentBaseUrl !== target.baseUrl) {
+        throw new Error("custom_provider_changed");
+      }
+      const nextProviders: Record<string, unknown> = Object.create(null);
+      for (const [k, v] of Object.entries(snapshot.providers)) {
+        if (Object.hasOwn(snapshot.providers, k)) nextProviders[k] = v;
+      }
+      nextProviders[providerId] = {
+        ...current,
+        models: discovered.models.map((m) => (m.name ? { id: m.id, name: m.name } : { id: m.id })),
+      };
+      const nextRoot: Record<string, unknown> = {
+        ...snapshot.root,
+        providers: Object.fromEntries(Object.entries(nextProviders)),
+      };
+      await this.writeModelsFileAtomic(nextRoot);
+      await this.reloadLocalLlmProviderLocked();
+    });
+    return discovered;
+  }
+
+  async deleteCustomProvider(providerId: string, signal?: AbortSignal): Promise<"deleted" | "missing"> {
+    if (getBuiltinProviderManagementInfo(providerId)) {
+      throw new Error("provider_not_supported");
+    }
+    return this.enqueueModels(async () => {
+      await this.resolveLlmProviderOrCorruptModels();
+      if (this.llmProviderMode !== "local-file") {
+        throw new Error("custom_providers_local_only");
+      }
+      const snapshot = await this.readModelsFile();
+      if (!Object.hasOwn(snapshot.providers, providerId)) {
+        return "missing";
+      }
+      const nextProviders: Record<string, unknown> = Object.create(null);
+      for (const [k, v] of Object.entries(snapshot.providers)) {
+        if (Object.hasOwn(snapshot.providers, k) && k !== providerId) {
+          nextProviders[k] = v;
+        }
+      }
+      const nextRoot: Record<string, unknown> = {
+        ...snapshot.root,
+        providers: Object.fromEntries(Object.entries(nextProviders)),
+      };
+      await this.writeModelsFileAtomic(nextRoot);
+      try {
+        await this.deleteCredentialUnlocked(providerId, signal);
+      } catch {
+        // Provider definition is already removed; best-effort cleanup of stored API key.
+      }
+      await this.reloadLocalLlmProviderLocked();
+      return "deleted";
+    });
   }
 
   applyCredentialsRegistry(reg: ReplicatedCredentialsRegistry, index: number): void {
@@ -276,10 +661,12 @@ export class HostCredentialsController {
     }
     const epoch = this.ctx.getIncarnationEpoch();
     const token = this.ctx.runtime.ownerToken;
-    const isStillCurrent = () =>
+    const startModelsGen = this.modelsGeneration;
+    const isIncarnationCurrent = () =>
       !this.ctx.isStopped() &&
       epoch === this.ctx.getIncarnationEpoch() &&
       this.ctx.runtime.ownerToken === token;
+    const isStillCurrent = () => isIncarnationCurrent() && startModelsGen === this.modelsGeneration;
     const masterKey = this.ensureCredentialsKeyLoaded();
     const caps = leadershipInfo?.capabilities;
     const supportsRaftCreds = Boolean(
@@ -323,7 +710,9 @@ export class HostCredentialsController {
         credentials: this.raftCredentialStore,
       });
       nextCredentialStore = this.raftCredentialStore;
-      if (!isStillCurrent()) return nextProvider;
+      if (!isStillCurrent()) {
+      return isIncarnationCurrent() && this.llmProvider ? this.llmProvider : nextProvider;
+    }
       if (this.ctx.runtime.executable) {
         await this.hydrateRaftCredentialsOnce();
       }
@@ -338,7 +727,9 @@ export class HostCredentialsController {
       nextCredentialStore = new FileCredentialStore(authPath);
       nextProvider = await createPiAiLlmProvider({ agentDir: this.ctx.agentDir, credentials: nextCredentialStore });
     }
-    if (!isStillCurrent()) return nextProvider;
+    if (!isStillCurrent()) {
+      return isIncarnationCurrent() && this.llmProvider ? this.llmProvider : nextProvider;
+    }
     this.llmProvider = nextProvider;
     this.llmProviderMode = desiredMode;
     this.credentialStore = nextCredentialStore;

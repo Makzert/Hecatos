@@ -76,6 +76,8 @@ const LAZY_APIS: Record<KnownApi, () => ProviderStreams> = {
   "pi-messages": piMessagesApi,
 };
 
+export const SUPPORTED_CUSTOM_APIS: readonly KnownApi[] = Object.keys(LAZY_APIS) as KnownApi[];
+
 function resolveLazyApi(api: Api): ProviderStreams {
   const factory = (LAZY_APIS as Partial<Record<Api, () => ProviderStreams>>)[api];
   if (!factory) {
