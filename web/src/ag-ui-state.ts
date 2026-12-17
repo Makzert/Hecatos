@@ -18,15 +18,24 @@ export interface BgWatcherEventMeta {
   runningMs?: number;
 }
 
+export interface BgStepPayload {
+  customType: "node-bg-result" | "node-watcher-progress";
+  text: string;
+  meta?: BgWatcherEventMeta;
+}
+
 export interface HecatosUiMessage {
   id: string;
   role: "user" | "assistant" | "system";
   createdAt?: number;
   text: string;
+  textIsInterruption?: boolean;
   thinking?: string;
   customType?: string;
   prunedMessages?: number;
   bgEvent?: BgWatcherEventMeta;
+  bgStep?: BgStepPayload;
+  turnSteps?: readonly HecatosUiMessage[];
   toolCalls: ToolCallView[];
   streaming?: boolean;
   interruption?: { reason: "error" | "cancelled" | "length"; message: string };
@@ -199,6 +208,7 @@ export interface SessionUiState {
   model?: { provider: string; id: string; name?: string };
   thinkingLevel: string;
   committed: any[];
+  committedMessageIds: Record<number, string>;
   streamingMessage?: HecatosUiMessage;
   liveToolPartials: Record<string, string>;
   lastError?: string;
@@ -312,6 +322,7 @@ export function createInitialSessionState(sessionId: string): SessionUiState {
     recovering: false,
     thinkingLevel: "off",
     committed: [],
+    committedMessageIds: {},
     userQueue: snapshotUserQueue(undefined, 0),
     liveToolPartials: {},
     seenMessageIds: new Set<string>(),
@@ -416,6 +427,7 @@ export function applyAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
       model: model?.provider && model?.id ? { provider: model.provider, id: model.id, name: model.name } : undefined,
       thinkingLevel: runtime.thinkingLevel ?? cfg.thinkingLevel ?? "off",
       committed: Array.isArray(snap.history?.entries) ? [...snap.history.entries] : [],
+      committedMessageIds: {},
       userQueue: snapshotUserQueue(snap.queue, nextIndex),
       streamingMessage: undefined,
       liveToolPartials: {},
@@ -436,6 +448,24 @@ export function applyAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
   const live = applyLiveAgUiEvent(state, ev);
   const updated = withObservedIndex(live, ev.index);
   return live !== state && !updated.hydrated ? { ...updated, hydrated: true } : updated;
+}
+
+function allocateStreamingMessageId(state: SessionUiState, candidate: unknown): string {
+  const used = new Set(Object.values(state.committedMessageIds));
+  if (
+    typeof candidate === "string" &&
+    candidate.length > 0 &&
+    !candidate.startsWith("committed-") &&
+    !used.has(candidate)
+  ) {
+    return candidate;
+  }
+  let seq = 0;
+  while (true) {
+    const fallback = `stream-${state.committed.length}-${seq}`;
+    if (!used.has(fallback)) return fallback;
+    seq += 1;
+  }
 }
 
 function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
@@ -496,7 +526,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
 
   if (ev.type === "THINKING_TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
     const cur = state.streamingMessage ?? {
-      id: ev.messageId || `stream-${Date.now()}`,
+      id: allocateStreamingMessageId(state, ev.messageId),
       role: "assistant" as const,
       text: "",
       thinking: "",
@@ -512,7 +542,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
 
   if (ev.type === "TEXT_MESSAGE_START") {
     const cur = state.streamingMessage ?? {
-      id: ev.messageId || `stream-${Date.now()}`,
+      id: allocateStreamingMessageId(state, ev.messageId),
       role: "assistant" as const,
       text: "",
       toolCalls: [],
@@ -523,7 +553,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
 
   if (ev.type === "TEXT_MESSAGE_CONTENT" && typeof ev.delta === "string") {
     const cur = state.streamingMessage ?? {
-      id: ev.messageId || `stream-${Date.now()}`,
+      id: allocateStreamingMessageId(state, ev.messageId),
       role: "assistant" as const,
       text: "",
       toolCalls: [],
@@ -541,7 +571,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
       return state;
     }
     const cur = state.streamingMessage ?? {
-      id: ev.parentMessageId || `stream-${Date.now()}`,
+      id: allocateStreamingMessageId(state, ev.parentMessageId),
       role: "assistant" as const,
       text: "",
       toolCalls: [],
@@ -647,6 +677,16 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
       recordSeenMessageId(nextSeen, messageId);
     }
     const clearStreaming = msg.role === "assistant";
+    const committedIdx = state.committed.length;
+    const streamId = clearStreaming ? state.streamingMessage?.id : undefined;
+    const preserveStreamId =
+      typeof streamId === "string" &&
+      streamId.length > 0 &&
+      !streamId.startsWith("committed-") &&
+      !Object.values(state.committedMessageIds).includes(streamId);
+    const nextCommittedMessageIds = preserveStreamId
+      ? { ...state.committedMessageIds, [committedIdx]: streamId }
+      : state.committedMessageIds;
     const committedItemId = typeof val.itemId === "string" && val.itemId.length > 0 ? val.itemId : undefined;
     const hasQueuedItem =
       committedItemId !== undefined &&
@@ -666,6 +706,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
           ? Math.max(state.index, val.index)
           : state.index,
       committed: [...state.committed, msg],
+      committedMessageIds: nextCommittedMessageIds,
       userQueue: nextUserQueue,
       streamingMessage: clearStreaming ? undefined : state.streamingMessage,
       lastError: clearStreaming ? undefined : state.lastError,
@@ -675,10 +716,24 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
   }
 
   if (ev.type === "RUN_ERROR") {
+    const errorMessage = String(ev.message ?? "Unknown Brain error");
     return {
       ...state,
       isRunning: false,
-      lastError: String(ev.message ?? "Unknown Brain error"),
+      lastError: errorMessage,
+      liveToolPartials: {},
+      ...(state.streamingMessage
+        ? {
+            streamingMessage: {
+              ...state.streamingMessage,
+              streaming: false,
+              interruption: state.streamingMessage.interruption ?? {
+                reason: "error",
+                message: errorMessage,
+              },
+            },
+          }
+        : {}),
     };
   }
 
@@ -736,14 +791,16 @@ export function buildUiMessages(state: SessionUiState): HecatosUiMessage[] {
       }
       const extractedText = extractTextContent(raw.content);
       const interruption = assistantInterruption(raw);
-      const displayText = !extractedText && interruption
+      const textIsInterruption = !extractedText && Boolean(interruption);
+      const displayText = textIsInterruption && interruption
         ? (interruption.reason === "cancelled" ? interruption.message : `[Error] ${interruption.message}`)
         : extractedText;
       out.push({
-        id: `committed-${i}`,
+        id: state.committedMessageIds[i] ?? `committed-${i}`,
         role: "assistant",
         createdAt: typeof raw.timestamp === "number" ? raw.timestamp : undefined,
         text: displayText,
+        ...(textIsInterruption ? { textIsInterruption: true } : {}),
         interruption,
         thinking: extractThinkingContent(raw.content) || undefined,
         toolCalls,
@@ -814,6 +871,167 @@ export function buildUiMessages(state: SessionUiState): HecatosUiMessage[] {
   return out;
 }
 
+function isIntermediateAssistantMessage(msg: HecatosUiMessage): boolean {
+  return msg.role === "assistant" && msg.toolCalls.length > 0;
+}
+
+function isBgWatcherSystemMessage(
+  msg: HecatosUiMessage,
+): msg is HecatosUiMessage & { customType: "node-bg-result" | "node-watcher-progress" } {
+  return (
+    msg.role === "system" &&
+    (msg.customType === "node-bg-result" || msg.customType === "node-watcher-progress")
+  );
+}
+
+type ThreadMessageLikePart = Exclude<ThreadMessageLike["content"], string>[number];
+
+/**
+ * Project raw UI messages for thread rendering by coalescing each continuous tool-using
+ * assistant run (consecutive intermediate assistant turns, mid-turn background watcher
+ * events, and the optional closing assistant turn) into a single assistant message so
+ * `useExternalStoreRuntime` (which converts 1-to-1) renders one unified row with one
+ * collapsible process trace above the final answer. Preserves object identity for all
+ * untouched messages and returns `messages` directly when nothing merges.
+ */
+export function projectThreadMessages(
+  messages: readonly HecatosUiMessage[],
+  isRunning: boolean,
+): readonly HecatosUiMessage[] {
+  let out: HecatosUiMessage[] | null = null;
+  let i = 0;
+
+  while (i < messages.length) {
+    const msg = messages[i];
+    if (msg.role !== "assistant" || msg.interruption || !isIntermediateAssistantMessage(msg)) {
+      if (out !== null) out.push(msg);
+      i += 1;
+      continue;
+    }
+
+    const run: HecatosUiMessage[] = [msg];
+    let k = i + 1;
+
+    while (k < messages.length) {
+      const next = messages[k];
+      if (next.role === "assistant") {
+        run.push(next);
+        k += 1;
+        if (next.interruption || !isIntermediateAssistantMessage(next)) {
+          break;
+        }
+        continue;
+      }
+
+      if (isBgWatcherSystemMessage(next)) {
+        let j = k;
+        while (j < messages.length && isBgWatcherSystemMessage(messages[j])) {
+          j += 1;
+        }
+        const hasFollowingAssistant = j < messages.length && messages[j].role === "assistant";
+        const isTailWhileRunning = j === messages.length && isRunning;
+        if (hasFollowingAssistant || isTailWhileRunning) {
+          for (let b = k; b < j; b += 1) {
+            const bgMsg = messages[b] as HecatosUiMessage & {
+              customType: "node-bg-result" | "node-watcher-progress";
+            };
+            run.push({
+              id: bgMsg.id,
+              role: "assistant",
+              createdAt: bgMsg.createdAt,
+              text: "",
+              toolCalls: [],
+              streaming: !hasFollowingAssistant && isRunning && b === j - 1,
+              bgStep: {
+                customType: bgMsg.customType,
+                text: bgMsg.text,
+                ...(bgMsg.bgEvent ? { meta: bgMsg.bgEvent } : {}),
+              },
+            });
+          }
+          k = j;
+          if (!hasFollowingAssistant) break;
+          continue;
+        }
+      }
+
+      break;
+    }
+
+    if (run.length === 1) {
+      if (out !== null) out.push(msg);
+      i = k;
+      continue;
+    }
+
+    if (out === null) {
+      out = messages.slice(0, i);
+    }
+
+    const first = run[0];
+    const last = run[run.length - 1];
+    const mergedToolCalls: ToolCallView[] = [];
+    for (const step of run) {
+      for (const tc of step.toolCalls) {
+        mergedToolCalls.push(tc);
+      }
+    }
+    const lastIsTerminalText = !last.bgStep && !isIntermediateAssistantMessage(last);
+    const finalText = lastIsTerminalText ? last.text : "";
+
+    out.push({
+      id: first.id,
+      role: "assistant",
+      createdAt: first.createdAt,
+      text: finalText,
+      ...(lastIsTerminalText && last.textIsInterruption ? { textIsInterruption: true } : {}),
+      ...(last.interruption ? { interruption: last.interruption } : {}),
+      toolCalls: mergedToolCalls,
+      ...(last.streaming ? { streaming: true } : {}),
+      turnSteps: run,
+    });
+    i = k;
+  }
+
+  return out ?? messages;
+}
+
+function appendAssistantStepParts(step: HecatosUiMessage, parts: ThreadMessageLikePart[]): void {
+  if (step.bgStep) {
+    parts.push({
+      type: "data-bg-event",
+      id: step.id,
+      data: step.bgStep,
+    });
+    return;
+  }
+
+  const isIntermediate = isIntermediateAssistantMessage(step);
+  if (step.thinking && step.thinking.trim().length > 0) {
+    parts.push({ type: "reasoning", text: step.thinking });
+  }
+  if (isIntermediate && !step.textIsInterruption && step.text.trim().length > 0) {
+    parts.push({ type: "data-step-note", data: { text: step.text } });
+  }
+  for (const tc of step.toolCalls) {
+    parts.push({
+      type: "tool-call",
+      toolCallId: tc.toolCallId,
+      toolName: tc.toolName,
+      args: tc.args as any,
+      ...(tc.argsText !== undefined ? { argsText: tc.argsText } : {}),
+      ...(tc.result !== undefined
+        ? { result: tc.result, isError: tc.isError }
+        : tc.partialText
+          ? { artifact: { partialText: tc.partialText } }
+          : {}),
+    });
+  }
+  if (!isIntermediate && step.text) {
+    parts.push({ type: "text", text: step.text });
+  }
+}
+
 export function toThreadMessageLike(msg: HecatosUiMessage): ThreadMessageLike {
   if (msg.role === "user") {
     return {
@@ -837,30 +1055,24 @@ export function toThreadMessageLike(msg: HecatosUiMessage): ThreadMessageLike {
     };
   }
 
-  const parts: Exclude<ThreadMessageLike["content"], string>[number][] = [];
-  if (msg.thinking) {
-    parts.push({ type: "reasoning", text: msg.thinking });
-  }
-  if (msg.text) {
-    parts.push({ type: "text", text: msg.text });
-  }
-  for (const tc of msg.toolCalls) {
-    parts.push({
-      type: "tool-call",
-      toolCallId: tc.toolCallId,
-      toolName: tc.toolName,
-      args: tc.args as any,
-      ...(tc.argsText !== undefined ? { argsText: tc.argsText } : {}),
-      ...(tc.result !== undefined
-        ? { result: tc.result, isError: tc.isError }
-        : tc.partialText
-          ? { artifact: { partialText: tc.partialText } }
-          : {}),
-    });
+  const steps = msg.turnSteps && msg.turnSteps.length > 0 ? msg.turnSteps : [msg];
+  const parts: ThreadMessageLikePart[] = [];
+  for (const step of steps) {
+    appendAssistantStepParts(step, parts);
   }
   if (parts.length === 0) {
     parts.push({ type: "text", text: "" });
   }
+
+  const lastStep = steps[steps.length - 1];
+  const visibleText =
+    !lastStep.bgStep && !isIntermediateAssistantMessage(lastStep) ? lastStep.text : "";
+  const interruptionBanner =
+    msg.interruption &&
+    visibleText !== msg.interruption.message &&
+    visibleText !== `[Error] ${msg.interruption.message}`
+      ? msg.interruption.message
+      : undefined;
 
   return {
     id: msg.id,
@@ -871,9 +1083,7 @@ export function toThreadMessageLike(msg: HecatosUiMessage): ThreadMessageLike {
       : msg.interruption
         ? { type: "incomplete", reason: msg.interruption.reason, error: msg.interruption.message }
         : { type: "complete", reason: "stop" },
-    ...(msg.interruption && msg.text !== msg.interruption.message && msg.text !== `[Error] ${msg.interruption.message}`
-      ? { metadata: { custom: { interruption: msg.interruption.message } } }
-      : {}),
+    metadata: { custom: { interruption: interruptionBanner } },
     content: parts,
   };
 }

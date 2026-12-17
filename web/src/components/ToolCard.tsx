@@ -1,7 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type PropsWithChildren } from "react";
+import { createContext, useContext, useEffect, useMemo, useState, type PropsWithChildren } from "react";
 import { useAuiState, type ToolCallMessagePartProps } from "@assistant-ui/react";
 import {
   Activity,
+  AlertCircle,
   Check,
   CheckCircle2,
   ChevronDown,
@@ -11,43 +12,29 @@ import {
   Image as ImageIcon,
   Layers,
   Loader2,
+  Sparkles,
   Terminal,
   Video as VideoIcon,
   Wrench,
   XCircle,
 } from "lucide-react";
+import { parseBgWatcherEventDisplay, type BgWatcherEventMeta } from "../ag-ui-state.ts";
 import type { WebBrainClient } from "../brain-api.ts";
 import {
+  extractMediaDetails,
   extractToolResultText,
   formatDurationMs,
+  getProcessGroupOrdinal,
+  parseBgStepPayload,
+  parseStepNoteText,
   parseSubagentBatchDisplay,
-  summarizeToolGroup,
+  summarizeProcessGroup,
+  type MediaDetails,
   type SubagentBatchDisplay,
   type SubagentTaskDisplay,
 } from "../tool-display.ts";
+import { MarkdownText } from "./MarkdownText.tsx";
 import { useCopyFeedback } from "./useCopyFeedback.ts";
-
-interface MediaDetails {
-  node: string;
-  path: string;
-  mediaType: "image" | "video";
-  mimeType?: string;
-  bytes?: number;
-}
-
-function extractMediaDetails(result: any): MediaDetails | undefined {
-  const details = result?.details;
-  if (
-    details &&
-    typeof details === "object" &&
-    typeof details.node === "string" &&
-    typeof details.path === "string" &&
-    (details.mediaType === "image" || details.mediaType === "video")
-  ) {
-    return details as MediaDetails;
-  }
-  return undefined;
-}
 
 function InlineMediaPreview({
   client,
@@ -136,16 +123,10 @@ function InlineMediaPreview({
 }
 
 function SubagentTaskCard({ task }: { task: SubagentTaskDisplay }) {
-  const isFailed = task.status !== "succeeded" && task.status !== "running";
-  const userToggledRef = useRef(false);
-  const [open, setOpen] = useState(isFailed);
+  const isUnfinished = task.status === "unknown_outcome";
+  const isFailed = task.status !== "succeeded" && task.status !== "running" && !isUnfinished;
+  const [open, setOpen] = useState(false);
   const hasDetail = Boolean(task.output || task.taskPrompt || task.error);
-
-  useEffect(() => {
-    if (!userToggledRef.current && isFailed) {
-      setOpen(true);
-    }
-  }, [isFailed]);
 
   const durationLabel = formatDurationMs(task.durationMs);
   const statusClass =
@@ -153,19 +134,23 @@ function SubagentTaskCard({ task }: { task: SubagentTaskDisplay }) {
       ? "pill-state-running"
       : task.status === "succeeded"
         ? "pill-state-ok"
-        : "pill-state-error";
+        : isUnfinished
+          ? "pill-state-unfinished"
+          : "pill-state-error";
   const statusLabel =
     task.status === "running"
       ? "Running"
       : task.status === "succeeded"
         ? "Done"
-        : task.status === "timed_out"
-          ? "Timeout"
-          : task.status === "canceled"
-            ? "Canceled"
-            : task.status === "interrupted"
-              ? "Interrupted"
-              : "Failed";
+        : isUnfinished
+          ? "Unfinished"
+          : task.status === "timed_out"
+            ? "Timeout"
+            : task.status === "canceled"
+              ? "Canceled"
+              : task.status === "interrupted"
+                ? "Interrupted"
+                : "Failed";
 
   return (
     <div className={`subagent-task-card ${isFailed ? "subagent-task-card-error" : ""}`}>
@@ -175,7 +160,6 @@ function SubagentTaskCard({ task }: { task: SubagentTaskDisplay }) {
         aria-expanded={hasDetail ? open : undefined}
         disabled={!hasDetail}
         onClick={() => {
-          userToggledRef.current = true;
           setOpen((v) => !v);
         }}
       >
@@ -193,6 +177,8 @@ function SubagentTaskCard({ task }: { task: SubagentTaskDisplay }) {
               <Loader2 size={11} className="spin" aria-hidden="true" />
             ) : task.status === "succeeded" ? (
               <CheckCircle2 size={11} aria-hidden="true" />
+            ) : isUnfinished ? (
+              <AlertCircle size={11} aria-hidden="true" />
             ) : (
               <XCircle size={11} aria-hidden="true" />
             )}
@@ -293,81 +279,217 @@ function SubagentBatchPanel({
   );
 }
 
-export function HecatosToolGroup({
-  startIndex,
-  endIndex,
-  children,
-}: PropsWithChildren<{ startIndex: number; endIndex: number }>) {
-  const parts = useAuiState((s) => s.message.parts);
-  const summary = useMemo(
-    () => summarizeToolGroup(parts, startIndex, endIndex),
-    [parts, startIndex, endIndex],
+const ProcessReasoningDirectContext = createContext(false);
+
+export function BgWatcherCard({
+  customType,
+  text,
+  meta,
+}: {
+  customType: string;
+  text: string;
+  meta?: BgWatcherEventMeta;
+}) {
+  const [open, setOpen] = useState(false);
+  const parsed = useMemo(
+    () => parseBgWatcherEventDisplay(customType, text, meta),
+    [customType, text, meta],
   );
-  const isSingle = endIndex - startIndex < 1 || summary.total <= 1;
-  const userToggledRef = useRef(false);
-  const [expanded, setExpanded] = useState(() => summary.shouldAutoExpand);
-  const [hasExpanded, setHasExpanded] = useState(() => isSingle || summary.shouldAutoExpand);
-
-  useEffect(() => {
-    if (isSingle) {
-      setHasExpanded(true);
-      return;
-    }
-    if (!userToggledRef.current && (summary.errorCount > 0 || summary.hasMedia)) {
-      setExpanded(true);
-      setHasExpanded(true);
-    }
-  }, [isSingle, summary.errorCount, summary.hasMedia]);
-
-  const toggleGroup = () => {
-    userToggledRef.current = true;
-    setExpanded((prev) => {
-      const next = !prev;
-      if (next) setHasExpanded(true);
-      return next;
-    });
-  };
-
-  const statusText =
-    summary.runningCount > 0
-      ? `Running ${summary.completedCount + summary.errorCount}/${summary.total} steps…`
-      : summary.errorCount > 0
-        ? `${summary.total} steps · ${summary.errorCount} failed`
-        : `${summary.total} steps completed`;
-
-  const shouldRenderBody = isSingle || expanded || hasExpanded;
+  const title = parsed.kind === "progress" ? "Background task running" : "Background task result";
+  const statusLabel = parsed.kind === "progress"
+    ? (parsed.status ?? "watching")
+    : parsed.exitCode !== undefined
+      ? `exit ${parsed.exitCode}`
+      : (parsed.status ?? "done");
+  const pillClass = parsed.kind === "progress"
+    ? "bg-pill-warn"
+    : parsed.isError
+      ? "bg-pill-err"
+      : "bg-pill-ok";
 
   return (
-    <div
-      className={
-        isSingle
-          ? "tool-group-single"
-          : `tool-group ${summary.errorCount > 0 ? "tool-group-error" : ""} ${summary.runningCount > 0 ? "tool-group-running" : ""}`
-      }
-    >
-      {!isSingle && (
-        <button
-          type="button"
-          className="tool-group-header"
-          aria-expanded={expanded}
-          onClick={toggleGroup}
-        >
-          <span className="tool-group-left">
-            <span className="tool-chevron" aria-hidden="true">
-              {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+    <div className="bg-event-card">
+      <button
+        type="button"
+        className="bg-event-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <span className="compaction-chevron" aria-hidden="true">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+        <Terminal size={13} className="bg-event-icon" aria-hidden="true" />
+        <span className="bg-event-title">{title}</span>
+        {parsed.node && <span className="bg-event-node" title={parsed.node}>{parsed.node}</span>}
+        {parsed.durationText && <span className="bg-event-meta">{parsed.durationText}</span>}
+        <span className={`bg-event-pill ${pillClass}`}>{statusLabel}</span>
+      </button>
+      {open && (
+        <pre className="bg-event-body">{parsed.body || "(empty)"}</pre>
+      )}
+    </div>
+  );
+}
+
+export function ProcessReasoningItem({
+  text,
+  isStreaming,
+}: {
+  text: string;
+  isStreaming: boolean;
+}) {
+  const directMode = useContext(ProcessReasoningDirectContext);
+  const threadRunning = useAuiState((s) => s.thread.isRunning);
+  const isLast = useAuiState((s) => s.message.isLast);
+  const messageStatusType = useAuiState((s) => s.message.status?.type);
+  const [open, setOpen] = useState(directMode);
+  if (!text.trim()) return null;
+
+  if (directMode) {
+    return <div className="process-reasoning-direct">{text}</div>;
+  }
+
+  const isLiveStreaming =
+    isStreaming && isLast && threadRunning && messageStatusType !== "incomplete";
+  const normalized = text.replace(/\s+/g, " ").trim();
+  const preview = normalized.slice(0, 90);
+  return (
+    <div className="reasoning-block">
+      <button
+        type="button"
+        className="reasoning-toggle"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <Sparkles size={13} className="reasoning-icon" aria-hidden="true" />
+        <span className="reasoning-label">{isLiveStreaming ? "Thinking…" : "Reasoning"}</span>
+        {!open && preview && (
+          <span className="reasoning-preview">
+            {preview}
+            {normalized.length > 90 ? "…" : ""}
+          </span>
+        )}
+        <span className="reasoning-chevron" aria-hidden="true">
+          {open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+        </span>
+      </button>
+      {open && <div className="reasoning-body">{text}</div>}
+    </div>
+  );
+}
+
+export function ProcessStepNote({ data }: { data: unknown }) {
+  const text = parseStepNoteText(data);
+  if (!text) return null;
+  return (
+    <div className="process-step-note">
+      <MarkdownText text={text} />
+    </div>
+  );
+}
+
+export function ProcessBgEventItem({ data }: { data: unknown }) {
+  const payload = parseBgStepPayload(data);
+  if (!payload) return null;
+  return (
+    <BgWatcherCard
+      customType={payload.customType}
+      text={payload.text}
+      meta={payload.meta}
+    />
+  );
+}
+
+export function ProcessGroup({
+  indices,
+  expandedGroups,
+  openedGroups,
+  onToggleGroup,
+  children,
+}: PropsWithChildren<{
+  indices: readonly number[];
+  expandedGroups: Record<number, boolean>;
+  openedGroups: Record<number, boolean>;
+  onToggleGroup: (ordinal: number) => void;
+}>) {
+  const parts = useAuiState((s) => s.message.parts);
+  const threadRunning = useAuiState((s) => s.thread.isRunning);
+  const isLast = useAuiState((s) => s.message.isLast);
+  const messageStatusType = useAuiState((s) => s.message.status?.type);
+
+  const isMessageRunning = isLast && threadRunning && messageStatusType !== "incomplete";
+  const isTailActive =
+    isMessageRunning && indices.length > 0 && indices[indices.length - 1] === parts.length - 1;
+
+  const ordinal = useMemo(
+    () => (indices.length > 0 ? getProcessGroupOrdinal(parts, indices[0]) : 0),
+    [parts, indices],
+  );
+  const summary = useMemo(
+    () => summarizeProcessGroup(parts, indices, { isRunning: isMessageRunning, isTailActive }),
+    [parts, indices, isMessageRunning, isTailActive],
+  );
+
+  if (
+    summary.reasoningCount === 0 &&
+    summary.noteCount === 0 &&
+    summary.toolCount === 0 &&
+    summary.bgEventCount === 0
+  ) {
+    return null;
+  }
+
+  const expanded = Boolean(expandedGroups[ordinal]);
+  const hasExpanded = Boolean(openedGroups[ordinal]);
+  const shouldRenderBody = expanded || hasExpanded;
+
+  const stateClass = summary.isActive
+    ? "process-group-active"
+    : summary.errorCount > 0
+      ? "process-group-error"
+      : summary.pendingToolCount > 0
+        ? "process-group-unfinished"
+        : "";
+
+  return (
+    <div className={`process-group ${stateClass}`}>
+      <button
+        type="button"
+        className="process-group-header"
+        aria-expanded={expanded}
+        onClick={() => onToggleGroup(ordinal)}
+      >
+        <span className="process-group-main">
+          <span className="tool-chevron" aria-hidden="true">
+            {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+          </span>
+          <span className="process-group-status-icon" aria-hidden="true">
+            {summary.isActive ? (
+              <Loader2 size={13} className="spin process-icon-active" />
+            ) : summary.reasoningOnly ? (
+              <Sparkles size={13} className="process-icon-reasoning" />
+            ) : summary.errorCount > 0 ? (
+              <XCircle size={13} className="process-icon-error" />
+            ) : summary.pendingToolCount > 0 ? (
+              <AlertCircle size={13} className="process-icon-unfinished" />
+            ) : (
+              <CheckCircle2 size={13} className="process-icon-ok" />
+            )}
+          </span>
+          <span className="process-group-label">{summary.label}</span>
+          {!expanded && summary.preview && (
+            <span className="process-group-preview" title={summary.preview}>
+              {summary.preview}
             </span>
-            <span className="tool-group-status-icon" aria-hidden="true">
-              {summary.runningCount > 0 ? (
-                <Loader2 size={13} className="spin tool-group-icon-running" />
-              ) : summary.errorCount > 0 ? (
-                <XCircle size={13} className="tool-group-icon-error" />
-              ) : (
-                <CheckCircle2 size={13} className="tool-group-icon-ok" />
-              )}
-            </span>
-            <span className="tool-group-label">{statusText}</span>
-            {summary.runningCount > 0 && summary.errorCount > 0 && (
-              <span className="tool-group-error-pill">{summary.errorCount} failed</span>
+          )}
+        </span>
+        {(summary.errorCount > 0 || summary.hasMedia || summary.nodes.length > 0) && (
+          <span className="process-group-pills">
+            {summary.errorCount > 0 && (
+              <span className="process-pill-error">{summary.errorCount} failed</span>
+            )}
+            {summary.hasMedia && (
+              <span className="process-pill-media">Media</span>
             )}
             {summary.nodes.map((node) => (
               <span key={node} className="tool-badge tool-badge-trunc" title={node}>{node}</span>
@@ -376,15 +498,16 @@ export function HecatosToolGroup({
               <span className="tool-badge">+{summary.extraNodeCount}</span>
             )}
           </span>
-        </button>
-      )}
+        )}
+      </button>
       {shouldRenderBody && (
-        <div
-          className={isSingle ? "tool-group-single-body" : "tool-group-body"}
-          hidden={!isSingle && !expanded}
-        >
-          {children}
-        </div>
+        <ProcessReasoningDirectContext.Provider value={summary.reasoningOnly}>
+          <div className="process-group-body" hidden={!expanded}>
+            <div className={summary.reasoningOnly ? "process-group-direct" : "process-group-timeline"}>
+              {children}
+            </div>
+          </div>
+        </ProcessReasoningDirectContext.Provider>
       )}
     </div>
   );
@@ -393,7 +516,12 @@ export function HecatosToolGroup({
 export function createHecatosToolFallback(client: WebBrainClient, sessionId: string) {
   return function HecatosToolCard(props: ToolCallMessagePartProps) {
     const { toolName, args, result, isError, status, artifact } = props;
-    const isRunning = status.type === "running" || result === undefined;
+    const threadRunning = useAuiState((s) => s.thread.isRunning);
+    const isLast = useAuiState((s) => s.message.isLast);
+    const hasResult = result !== undefined;
+    const isRunning =
+      !hasResult && isLast && threadRunning && status.type !== "incomplete";
+    const isUnfinished = !hasResult && !isRunning;
     const isExec = toolName === "node_exec" || toolName === "node_bg" || toolName === "node_session";
     const isFile = ["node_read", "node_write", "node_edit", "node_list", "node_fs"].includes(toolName);
     const isSubagent = toolName === "subagent";
@@ -408,33 +536,31 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
     const hasSubagentErrors = Boolean(subagentBatch && subagentBatch.failed > 0);
     const effectiveError = Boolean(isError) || hasSubagentErrors;
 
-    const userToggledRef = useRef(false);
-    const [expanded, setExpanded] = useState(
-      isMedia || effectiveError || (isExec && isRunning) || (isSubagent && (isRunning || hasSubagentErrors)),
-    );
+    const [expanded, setExpanded] = useState(false);
     const { copied, copy } = useCopyFeedback(1500);
-
-    useEffect(() => {
-      if (!userToggledRef.current && effectiveError) {
-        setExpanded(true);
-      }
-    }, [effectiveError]);
 
     const nodeLabel = typeof argsObj.node === "string" ? argsObj.node : undefined;
     const cmdLabel =
       isSubagent && subagentBatch
-        ? isRunning
+        ? isRunning || isUnfinished
           ? `${subagentBatch.total} task${subagentBatch.total === 1 ? "" : "s"}`
           : `${subagentBatch.succeeded}/${subagentBatch.total} succeeded`
-        : typeof argsObj.command === "string"
-          ? argsObj.command
-          : typeof argsObj.path === "string"
-            ? argsObj.path
-            : Array.isArray(argsObj.tasks)
-              ? `${argsObj.tasks.length} subagent task(s)`
-              : typeof argsObj.task === "string"
-                ? argsObj.task
-                : undefined;
+        : typeof argsObj.command === "string" && argsObj.command.trim()
+          ? argsObj.command.trim()
+          : typeof argsObj.program === "string" && argsObj.program.trim()
+            ? [
+                argsObj.program.trim(),
+                ...(Array.isArray(argsObj.args)
+                  ? argsObj.args.filter((a): a is string => typeof a === "string")
+                  : []),
+              ].join(" ")
+            : typeof argsObj.path === "string" && argsObj.path.trim()
+              ? argsObj.path.trim()
+              : Array.isArray(argsObj.tasks)
+                ? `${argsObj.tasks.length} subagent task(s)`
+                : typeof argsObj.task === "string" && argsObj.task.trim()
+                  ? argsObj.task.trim()
+                  : undefined;
     const partialText =
       typeof (artifact as any)?.partialText === "string" ? ((artifact as any).partialText as string) : undefined;
     const resultText = extractToolResultText(result);
@@ -477,7 +603,6 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
           className="tool-card-header"
           aria-expanded={expanded}
           onClick={() => {
-            userToggledRef.current = true;
             setExpanded((v) => !v);
           }}
         >
@@ -495,6 +620,10 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
             {isRunning ? (
               <span className="tool-state-pill pill-state-running">
                 <Loader2 size={12} className="spin" /> Running
+              </span>
+            ) : isUnfinished ? (
+              <span className="tool-state-pill pill-state-unfinished">
+                <AlertCircle size={12} /> {status.type === "incomplete" && status.reason === "cancelled" ? "Canceled" : "Unfinished"}
               </span>
             ) : effectiveError ? (
               <span className="tool-state-pill pill-state-error">

@@ -6,7 +6,6 @@ import {
   ThreadPrimitive,
   useAuiState,
   useExternalStoreRuntime,
-  type ReasoningMessagePartProps,
   type TextMessagePartProps,
 } from "@assistant-ui/react";
 import {
@@ -17,7 +16,6 @@ import {
   Copy,
   ImagePlus,
   SendHorizontal,
-  Sparkles,
   Square,
   Terminal,
   Trash2,
@@ -25,8 +23,8 @@ import {
 } from "lucide-react";
 import {
   buildUiMessages,
-  parseBgWatcherEventDisplay,
   parseContextCompactionDisplay,
+  projectThreadMessages,
   toThreadMessageLike,
   type BgWatcherEventMeta,
   type SessionUiState,
@@ -42,10 +40,18 @@ import {
   type SlashCommandId,
 } from "../composer-commands.ts";
 import { INPUT_IMAGE_TYPES, type SessionInputs } from "../session-inputs.ts";
+import { groupAssistantParts } from "../tool-display.ts";
 import { ComposerModelPicker } from "./ComposerModelPicker.tsx";
 import { HecatosLogo } from "./HecatosLogo.tsx";
 import { MarkdownText } from "./MarkdownText.tsx";
-import { createHecatosToolFallback, HecatosToolGroup } from "./ToolCard.tsx";
+import {
+  BgWatcherCard,
+  createHecatosToolFallback,
+  ProcessBgEventItem,
+  ProcessGroup,
+  ProcessReasoningItem,
+  ProcessStepNote,
+} from "./ToolCard.tsx";
 
 const STARTER_PROMPTS = [
   { label: "Check node health", prompt: "Use node_status to check the health and uptime of all configured nodes." },
@@ -55,25 +61,7 @@ const STARTER_PROMPTS = [
 
 const MAX_WELCOME_NODES = 5;
 
-function ReasoningBlock({ text, status }: ReasoningMessagePartProps) {
-  const isStreaming = status.type === "running";
-  const [open, setOpen] = useState(false);
-  if (!text) return null;
-  const preview = text.replace(/\s+/g, " ").trim().slice(0, 90);
-  return (
-    <div className="reasoning-block">
-      <button type="button" className="reasoning-toggle" onClick={() => setOpen((v) => !v)}>
-        <Sparkles size={13} className="reasoning-icon" />
-        <span className="reasoning-label">{isStreaming ? "Thinking..." : "Reasoning"}</span>
-        {!open && preview && <span className="reasoning-preview">{preview}{text.length > 90 ? "…" : ""}</span>}
-        <span className="reasoning-chevron">{open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
-      </button>
-      {open && <div className="reasoning-body">{text}</div>}
-    </div>
-  );
-}
-
-function AssistantTextPart({ text }: TextMessagePartProps) {
+function AssistantTextPart({ text }: { text: string }) {
   if (!text) return null;
   return <MarkdownText text={text} />;
 }
@@ -145,43 +133,12 @@ function BgWatcherTextPart({ text }: TextMessagePartProps) {
   const customMeta = useAuiState((s) => s.message.metadata.custom) as
     | { customType?: string; bgEvent?: BgWatcherEventMeta }
     | undefined;
-  const [open, setOpen] = useState(false);
-  const customType = customMeta?.customType ?? "node-bg-result";
-  const parsed = useMemo(
-    () => parseBgWatcherEventDisplay(customType, text, customMeta?.bgEvent),
-    [customType, text, customMeta?.bgEvent],
-  );
-  const title = parsed.kind === "progress" ? "Background task running" : "Background task result";
-  const statusLabel = parsed.kind === "progress"
-    ? (parsed.status ?? "watching")
-    : parsed.exitCode !== undefined
-      ? `exit ${parsed.exitCode}`
-      : (parsed.status ?? "done");
-  const pillClass = parsed.kind === "progress"
-    ? "bg-pill-warn"
-    : parsed.isError
-      ? "bg-pill-err"
-      : "bg-pill-ok";
-
   return (
-    <div className="bg-event-card">
-      <button
-        type="button"
-        className="bg-event-toggle"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        <span className="compaction-chevron">{open ? <ChevronDown size={13} /> : <ChevronRight size={13} />}</span>
-        <Terminal size={13} className="bg-event-icon" />
-        <span className="bg-event-title">{title}</span>
-        {parsed.node && <span className="bg-event-node">{parsed.node}</span>}
-        {parsed.durationText && <span className="bg-event-meta">{parsed.durationText}</span>}
-        <span className={`bg-event-pill ${pillClass}`}>{statusLabel}</span>
-      </button>
-      {open && (
-        <pre className="bg-event-body">{parsed.body || "(empty)"}</pre>
-      )}
-    </div>
+    <BgWatcherCard
+      customType={customMeta?.customType ?? "node-bg-result"}
+      text={text}
+      meta={customMeta?.bgEvent}
+    />
   );
 }
 
@@ -279,18 +236,18 @@ export function HecatosThread({
   const hasDraft = Boolean(input.draft.text.trim() || input.draft.images.length);
   const queuedCount = state.userQueue.steer.length + state.userQueue.followUp.length;
   const hasQueue = queuedCount > 0;
-  const isWelcomeMode = state.hydrated && messages.length === 0 && !state.isRunning && !hasQueue && input.pending.length === 0;
+  const isWelcomeMode = state.hydrated && rawMessages.length === 0 && !state.isRunning && !hasQueue && input.pending.length === 0;
   const hasActiveTool = useMemo(() => {
     if (!state.isRunning) return false;
-    for (let i = messages.length - 1; i >= 0; i--) {
-      const msg = messages[i];
+    for (let i = rawMessages.length - 1; i >= 0; i--) {
+      const msg = rawMessages[i];
       if (msg.role === "user") break;
       if (msg.role === "assistant" && !msg.interruption && msg.toolCalls.some((tc) => tc.result === undefined)) {
         return true;
       }
     }
     return false;
-  }, [state.isRunning, messages]);
+  }, [state.isRunning, rawMessages]);
   const imagePicker = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
@@ -328,6 +285,7 @@ export function HecatosThread({
     sessionIdRef.current = sessionId;
     abortSeqRef.current += 1;
     abortingRef.current = false;
+    setConfirmingDismissRecovery(false);
     setAborting(false);
   }, [sessionId]);
 
@@ -605,6 +563,24 @@ export function HecatosThread({
   const AssistantMessage = useCallback(
     function AssistantMessage() {
       const interruption = useAuiState((s) => s.message.metadata.custom.interruption);
+      const [groupToggleState, setGroupToggleState] = useState<{
+        expanded: Record<number, boolean>;
+        opened: Record<number, boolean>;
+      }>({ expanded: {}, opened: {} });
+
+      const onToggleGroup = useCallback((ordinal: number) => {
+        setGroupToggleState((prev) => {
+          const nextExpanded = !prev.expanded[ordinal];
+          return {
+            expanded: { ...prev.expanded, [ordinal]: nextExpanded },
+            opened:
+              nextExpanded && !prev.opened[ordinal]
+                ? { ...prev.opened, [ordinal]: true }
+                : prev.opened,
+          };
+        });
+      }, []);
+
       return (
       <MessagePrimitive.Root className="msg-row msg-row-assistant">
         <div className="msg-avatar" aria-hidden="true">
@@ -612,23 +588,55 @@ export function HecatosThread({
         </div>
         <div className="msg-assistant-col">
           <div className="msg-assistant-body">
-            <MessagePrimitive.Parts
-              components={{
-                Text: AssistantTextPart,
-                Reasoning: ReasoningBlock,
-                ToolGroup: HecatosToolGroup,
-                tools: { Fallback: ToolFallback },
+            <MessagePrimitive.GroupedParts groupBy={groupAssistantParts} indicator="never">
+              {({ part, children }) => {
+                switch (part.type) {
+                  case "group-process":
+                    return (
+                      <ProcessGroup
+                        indices={part.indices}
+                        expandedGroups={groupToggleState.expanded}
+                        openedGroups={groupToggleState.opened}
+                        onToggleGroup={onToggleGroup}
+                      >
+                        {children}
+                      </ProcessGroup>
+                    );
+                  case "text":
+                    return <AssistantTextPart text={part.text} />;
+                  case "reasoning":
+                    return (
+                      <ProcessReasoningItem
+                        text={part.text}
+                        isStreaming={part.status.type === "running"}
+                      />
+                    );
+                  case "tool-call":
+                    return <ToolFallback {...part} />;
+                  case "data":
+                    if (part.name === "step-note") {
+                      return <ProcessStepNote data={part.data} />;
+                    }
+                    if (part.name === "bg-event") {
+                      return <ProcessBgEventItem data={part.data} />;
+                    }
+                    return null;
+                  default:
+                    return null;
+                }
               }}
-            />
+            </MessagePrimitive.GroupedParts>
             {typeof interruption === "string" && <div className="reply-interruption">{interruption}</div>}
           </div>
-          <ActionBarPrimitive.Root hideWhenRunning autohide="not-last" className="msg-action-bar">
-            <ActionBarPrimitive.Copy className="msg-action-btn" title="Copy reply">
-              <Copy size={13} className="icon-default" />
-              <Check size={13} className="icon-copied" />
-              <span>Copy</span>
-            </ActionBarPrimitive.Copy>
-          </ActionBarPrimitive.Root>
+          <div className="msg-action-slot">
+            <ActionBarPrimitive.Root hideWhenRunning className="msg-action-bar">
+              <ActionBarPrimitive.Copy className="msg-action-btn" title="Copy reply">
+                <Copy size={13} className="icon-default" />
+                <Check size={13} className="icon-copied" />
+                <span>Copy</span>
+              </ActionBarPrimitive.Copy>
+            </ActionBarPrimitive.Root>
+          </div>
         </div>
       </MessagePrimitive.Root>
       );

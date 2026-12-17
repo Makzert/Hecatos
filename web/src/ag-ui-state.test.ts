@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { fromThreadMessageLike, getThreadMessageText } from "@assistant-ui/core/internal";
 import {
   applyAgUiEvent,
   buildUiMessages,
@@ -8,6 +9,7 @@ import {
   MAX_SEEN_MESSAGE_IDS,
   parseBgWatcherEventDisplay,
   parseContextCompactionDisplay,
+  projectThreadMessages,
   recordSeenMessageId,
   toThreadMessageLike,
 } from "./ag-ui-state.ts";
@@ -69,7 +71,7 @@ test("applyAgUiEvent reconciles STATE_SNAPSHOT and merges toolResult into assist
   const like = toThreadMessageLike(msgs[1]);
   assert.equal(like.role, "assistant");
   assert.ok(Array.isArray(like.content));
-  assert.equal(like.content.length, 3); // reasoning + text + tool-call
+  assert.equal(like.content.length, 3); // reasoning + data-step-note + tool-call
 });
 
 test("applyAgUiEvent streams deltas, deduplicates message_committed, and resets cleanly on failover snapshot", () => {
@@ -658,3 +660,443 @@ test("applyAgUiEvent updates recovering cleanly on operation_unknown, recovery_s
   assert.equal(state.recovering, false);
 });
 
+test("toThreadMessageLike folds tool-calling assistant narration into data-step-note, preserves final text, and handles interruptions cleanly", () => {
+  let state = createInitialSessionState("s-fold-parts");
+  state = applyAgUiEvent(state, {
+    type: "STATE_SNAPSHOT",
+    snapshot: {
+      sessionId: "s-fold-parts",
+      index: 10,
+      runtime: { isStreaming: false },
+      config: {},
+      history: {
+        entries: [
+          { role: "user", content: [{ type: "text", text: "Check cluster" }] },
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Need node status first" },
+              { type: "text", text: "Let me check all nodes." },
+              { type: "toolCall", id: "tc-1", name: "node_status", arguments: {} },
+            ],
+            stopReason: "toolUse",
+          },
+          {
+            role: "toolResult",
+            toolCallId: "tc-1",
+            content: [{ type: "text", text: "3/3 online" }],
+            isError: false,
+          },
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "   \n  " },
+              { type: "text", text: "Checking bogon uptime..." },
+              { type: "toolCall", id: "tc-2", name: "node_exec", arguments: { node: "bogon", command: "uptime" } },
+            ],
+            stopReason: "error",
+            errorMessage: "upstream reset",
+          },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "   \n  " },
+              { type: "toolCall", id: "tc-2b", name: "node_exec", arguments: { node: "bogon", command: "df" } },
+            ],
+            stopReason: "error",
+            errorMessage: "socket closed",
+          },
+          {
+            role: "assistant",
+            content: [
+              { type: "toolCall", id: "tc-3", name: "node_read", arguments: { node: "bogon", path: "/tmp/a" } },
+            ],
+            stopReason: "aborted",
+          },
+          {
+            // Malformed stopReason=toolUse with NO toolCalls must keep its sole text visible
+            role: "assistant",
+            content: [{ type: "text", text: "Sole reply text." }],
+            stopReason: "toolUse",
+          },
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Summarize findings" },
+              { type: "text", text: "All nodes are healthy." },
+            ],
+            stopReason: "stop",
+          },
+        ],
+      },
+    },
+  });
+
+  const msgs = buildUiMessages(state);
+  assert.equal(msgs.length, 7); // user + 6 assistant turns
+
+  // Turn 1: narration becomes data-step-note (no id, not text), keeping reasoning + note + tool-call
+  const like1 = toThreadMessageLike(msgs[1]);
+  assert.ok(Array.isArray(like1.content));
+  assert.deepEqual(
+    like1.content.map((p: any) => p.type),
+    ["reasoning", "data-step-note", "tool-call"],
+  );
+  assert.equal((like1.content[1] as any).id, undefined);
+  assert.deepEqual((like1.content[1] as any).data, { text: "Let me check all nodes." });
+  assert.equal(like1.metadata?.custom?.interruption, undefined);
+
+  // Turn 2: whitespace-only thinking omitted; non-empty narration becomes data-step-note AND interruption stays in metadata
+  const like2 = toThreadMessageLike(msgs[2]);
+  assert.ok(Array.isArray(like2.content));
+  assert.deepEqual(
+    like2.content.map((p: any) => p.type),
+    ["data-step-note", "tool-call"],
+  );
+  assert.deepEqual((like2.content[0] as any).data, { text: "Checking bogon uptime..." });
+  assert.equal(like2.metadata?.custom?.interruption, "upstream reset");
+
+  // Turn 2b: whitespace-only narration omitted; interruption surfaced via metadata without polluting text
+  const like2b = toThreadMessageLike(msgs[3]);
+  assert.ok(Array.isArray(like2b.content));
+  assert.deepEqual(
+    like2b.content.map((p: any) => p.type),
+    ["tool-call"],
+  );
+  assert.equal(like2b.metadata?.custom?.interruption, "socket closed");
+
+  // Turn 3: empty-text tool-calling turn with stopReason=aborted surfaces interruption via metadata only (no text part)
+  const like3 = toThreadMessageLike(msgs[4]);
+  assert.ok(Array.isArray(like3.content));
+  assert.deepEqual(
+    like3.content.map((p: any) => p.type),
+    ["tool-call"],
+  );
+  assert.equal(like3.metadata?.custom?.interruption, "Response cancelled");
+
+  // Turn 4: stopReason=toolUse with 0 toolCalls keeps sole text visible
+  const likeToolUseNoCalls = toThreadMessageLike(msgs[5]);
+  assert.ok(Array.isArray(likeToolUseNoCalls.content));
+  assert.deepEqual(likeToolUseNoCalls.content.map((p: any) => p.type), ["text"]);
+  assert.equal((likeToolUseNoCalls.content[0] as any).text, "Sole reply text.");
+
+  // Turn 5: clean final answer keeps reasoning + visible text and explicitly clears metadata.custom.interruption
+  const like5 = toThreadMessageLike(msgs[6]);
+  assert.ok(Array.isArray(like5.content));
+  assert.deepEqual(
+    like5.content.map((p: any) => p.type),
+    ["reasoning", "text"],
+  );
+  assert.equal((like5.content[1] as any).text, "All nodes are healthy.");
+  assert.ok(like5.metadata?.custom && "interruption" in like5.metadata.custom);
+  assert.equal(like5.metadata.custom.interruption, undefined);
+});
+
+test("streaming assistant transitions text to data-step-note on TOOL_CALL_START, avoids mid-stream id collisions, and clears streaming on RUN_ERROR/RUN_STARTED", () => {
+  let state = createInitialSessionState("s-stream-fold");
+  state = applyAgUiEvent(state, { type: "RUN_STARTED" });
+  state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_START", messageId: "stream-turn-1" });
+  state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_CONTENT", messageId: "stream-turn-1", delta: "Checking bogon..." });
+
+  // Before TOOL_CALL_START, streaming text renders visibly as text
+  let msgs = buildUiMessages(state);
+  let like = toThreadMessageLike(msgs[0]);
+  assert.equal(msgs[0].id, "stream-turn-1");
+  assert.ok(Array.isArray(like.content));
+  assert.deepEqual(like.content.map((p: any) => p.type), ["text"]);
+
+  // Once TOOL_CALL_START arrives, text folds seamlessly into data-step-note
+  state = applyAgUiEvent(state, { type: "TOOL_CALL_START", toolCallId: "tc-live", toolCallName: "node_exec", parentMessageId: "stream-turn-1" });
+  msgs = buildUiMessages(state);
+  like = toThreadMessageLike(msgs[0]);
+  assert.ok(Array.isArray(like.content));
+  assert.deepEqual(like.content.map((p: any) => p.type), ["data-step-note", "tool-call"]);
+
+  // Committing Turn 1 preserves "stream-turn-1" so React row stays mounted
+  state = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "message_committed",
+    value: {
+      messageId: "raft-1",
+      index: 1,
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: "Checking bogon..." },
+          { type: "toolCall", id: "tc-live", name: "node_exec", arguments: { node: "bogon", command: "uptime" } },
+        ],
+      },
+    },
+  });
+  msgs = buildUiMessages(state);
+  assert.equal(msgs[0].id, "stream-turn-1");
+
+  // Reused streaming id or "committed-*" synthetic id must NOT collide even WHILE streaming (before message_committed)
+  state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_START", messageId: "stream-turn-1" });
+  msgs = buildUiMessages(state);
+  assert.equal(msgs.length, 2);
+  assert.notEqual(msgs[1].id, "stream-turn-1");
+  assert.equal(msgs[1].id.startsWith("committed-"), false);
+  const turn2LiveId = msgs[1].id;
+  state = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "message_committed",
+    value: {
+      messageId: "raft-2",
+      index: 2,
+      message: { role: "assistant", content: [{ type: "text", text: "Done." }] },
+    },
+  });
+  msgs = buildUiMessages(state);
+  assert.equal(msgs[1].id, turn2LiveId);
+
+  state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_START", messageId: "committed-0" });
+  msgs = buildUiMessages(state);
+  assert.equal(msgs.length, 3);
+  assert.equal(msgs[2].id.startsWith("committed-"), false);
+  assert.equal(new Set(msgs.map((m) => m.id)).size, 3);
+  state = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "message_committed",
+    value: {
+      messageId: "raft-3",
+      index: 3,
+      message: { role: "assistant", content: [{ type: "text", text: "Second." }] },
+    },
+  });
+  msgs = buildUiMessages(state);
+  assert.equal(new Set(msgs.map((m) => m.id)).size, 3);
+
+  // Mid-stream RUN_ERROR clears streaming=false, liveToolPartials, and marks interruption; subsequent RUN_STARTED clears stale streamingMessage
+  state = applyAgUiEvent(state, { type: "RUN_STARTED" });
+  state = applyAgUiEvent(state, { type: "TOOL_CALL_START", toolCallId: "tc-err", toolCallName: "node_exec" });
+  state = applyAgUiEvent(state, {
+    type: "CUSTOM",
+    name: "tool_execution_update",
+    value: { toolCallId: "tc-err", partialResult: { content: [{ type: "text", text: "partial..." }] } },
+  });
+  state = applyAgUiEvent(state, { type: "RUN_ERROR", message: "host crashed" });
+  assert.equal(state.isRunning, false);
+  assert.equal(state.streamingMessage?.streaming, false);
+  assert.deepEqual(state.liveToolPartials, {});
+  assert.equal(state.streamingMessage?.interruption?.message, "host crashed");
+  const errLike = toThreadMessageLike(buildUiMessages(state).at(-1)!);
+  assert.equal(errLike.status?.type, "incomplete");
+  assert.equal(errLike.metadata?.custom?.interruption, "host crashed");
+
+  state = applyAgUiEvent(state, { type: "RUN_STARTED" });
+  assert.equal(state.isRunning, true);
+  assert.equal(state.streamingMessage, undefined);
+  assert.deepEqual(state.liveToolPartials, {});
+
+  // STATE_SNAPSHOT resets committedMessageIds cleanly
+  state = applyAgUiEvent(state, {
+    type: "STATE_SNAPSHOT",
+    snapshot: {
+      sessionId: "s-stream-fold",
+      index: 5,
+      history: {
+        entries: [{ role: "assistant", content: [{ type: "text", text: "Fresh snapshot" }] }],
+      },
+    },
+  });
+  assert.deepEqual(state.committedMessageIds, {});
+  assert.equal(buildUiMessages(state)[0].id, "committed-0");
+});
+
+test("projectThreadMessages coalesces multi-turn tool runs + mid-turn bg events into one unified assistant ThreadMessage without clobbering reused toolCallIds", () => {
+  let state = createInitialSessionState("s-multi-turn");
+  state = applyAgUiEvent(state, {
+    type: "STATE_SNAPSHOT",
+    snapshot: {
+      sessionId: "s-multi-turn",
+      index: 25,
+      runtime: { isStreaming: false },
+      config: {},
+      history: {
+        entries: [
+          // Index 0 standalone bg event -> must NOT fold
+          { role: "custom", customType: "node-bg-result", content: "orphan bg", timestamp: 1 },
+          { role: "user", content: [{ type: "text", text: "Run build and inspect" }], timestamp: 2 },
+          // Continuous multi-turn run: Turn 1 (toolCall tc-99) + watcher progress + bg result + Turn 2 (reused tc-99!) + Turn 3 (final answer)
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Start build on bogon" },
+              { type: "text", text: "Starting the build now." },
+              { type: "toolCall", id: "tc-99", name: "node_exec", arguments: { node: "bogon", command: "make" } },
+            ],
+            stopReason: "toolUse",
+            timestamp: 3,
+          },
+          { role: "toolResult", toolCallId: "tc-99", content: [{ type: "text", text: "backgrounded" }], isError: false },
+          {
+            role: "custom",
+            customType: "node-watcher-progress",
+            content: "still running",
+            details: { node: "bogon", bgId: "bg-1", state: "running" },
+            timestamp: 4,
+          },
+          {
+            role: "custom",
+            customType: "node-bg-result",
+            content: "node: bogon\nstatus: done\nexitCode: 0\nstdout:\nok",
+            details: { node: "bogon", bgId: "bg-1", state: "done", result: { status: "done", exitCode: 0 } },
+            timestamp: 5,
+          },
+          {
+            role: "assistant",
+            content: [
+              { type: "text", text: "Reading build artifact." },
+              { type: "toolCall", id: "tc-99", name: "node_read", arguments: { node: "bogon", path: "/tmp/out.log" } },
+            ],
+            stopReason: "toolUse",
+            timestamp: 6,
+          },
+          { role: "toolResult", toolCallId: "tc-99", content: [{ type: "text", text: "all tests passed" }], isError: false },
+          {
+            role: "assistant",
+            content: [
+              { type: "thinking", thinking: "Compose concise answer" },
+              { type: "text", text: "Build succeeded and all tests passed." },
+            ],
+            stopReason: "stop",
+            timestamp: 7,
+          },
+          // Bg event AFTER completed final text reply -> must NOT fold into previous reply
+          { role: "custom", customType: "node-bg-result", content: "later bg", timestamp: 8 },
+          { role: "assistant", content: [{ type: "text", text: "Follow-up." }], timestamp: 9 },
+          // Bg event followed by user message -> must NOT fold
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "tc-before-user", name: "node_exec", arguments: {} }],
+            timestamp: 10,
+          },
+          { role: "toolResult", toolCallId: "tc-before-user", content: [{ type: "text", text: "bg" }], isError: false },
+          { role: "custom", customType: "node-bg-result", content: "bg before user", timestamp: 11 },
+          { role: "user", content: [{ type: "text", text: "Next prompt" }], timestamp: 12 },
+          // context-compaction and brain-takeover between tool turns -> must NEVER fold
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "tc-2", name: "node_status", arguments: {} }],
+            timestamp: 13,
+          },
+          { role: "toolResult", toolCallId: "tc-2", content: [{ type: "text", text: "ok" }], isError: false },
+          { role: "custom", customType: "context-compaction", content: "summary", timestamp: 14 },
+          { role: "custom", customType: "brain-takeover", content: "takeover", timestamp: 15 },
+          { role: "assistant", content: [{ type: "text", text: "After system boundaries." }], timestamp: 16 },
+          // Interrupted tool turn followed by bg event + assistant -> must NOT fold
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "tc-3", name: "node_exec", arguments: {} }],
+            stopReason: "aborted",
+            timestamp: 17,
+          },
+          { role: "custom", customType: "node-bg-result", content: "after abort", timestamp: 18 },
+          { role: "assistant", content: [{ type: "text", text: "Recovered." }], timestamp: 19 },
+          // Trailing tool turn + bg event: stays separate when idle, coalesces with streaming=true when isRunning=true
+          {
+            role: "assistant",
+            content: [{ type: "toolCall", id: "tc-4", name: "node_exec", arguments: {} }],
+            timestamp: 20,
+          },
+          { role: "toolResult", toolCallId: "tc-4", content: [{ type: "text", text: "bg" }], isError: false },
+          { role: "custom", customType: "node-bg-result", content: "tail bg", timestamp: 21 },
+        ],
+      },
+    },
+  });
+
+  const raw = buildUiMessages(state);
+  const idle = projectThreadMessages(raw, false);
+  const running = projectThreadMessages(raw, true);
+
+  // 1) Index 0 (orphan bg) & 1 (user) preserved with identical references
+  assert.equal(idle[0], raw[0]);
+  assert.equal(idle[0].role, "system");
+  assert.equal(idle[1], raw[1]);
+  assert.equal(idle[1].role, "user");
+
+  // 2) Turn 1 + progress + bg-result + Turn 2 (reused tc-99) + Turn 3 collapsed into ONE unified assistant row at idle[2]
+  const unified = idle[2];
+  assert.equal(unified.role, "assistant");
+  assert.equal(unified.id, raw[2].id);
+  assert.equal(unified.text, "Build succeeded and all tests passed.");
+  assert.equal(unified.toolCalls.length, 2);
+  assert.equal(unified.turnSteps?.length, 5);
+
+  // End-to-end verification through real @assistant-ui/core fromThreadMessageLike + getThreadMessageText!
+  const unifiedLike = toThreadMessageLike(unified);
+  const threadMsg = fromThreadMessageLike(unifiedLike, "fallback", { type: "complete", reason: "stop" });
+  assert.equal(threadMsg.role, "assistant");
+  assert.deepEqual(
+    threadMsg.content.map((p: any) => (p.type === "data" ? `data:${p.name}` : p.type)),
+    [
+      "reasoning",
+      "data:step-note",
+      "tool-call",
+      "data:bg-event",
+      "data:bg-event",
+      "data:step-note",
+      "tool-call",
+      "reasoning",
+      "text",
+    ],
+  );
+  // Both reused tc-99 tool calls survive intact with their own distinct results!
+  const toolParts = threadMsg.content.filter((p: any) => p.type === "tool-call") as any[];
+  assert.equal(toolParts.length, 2);
+  assert.equal(toolParts[0].toolName, "node_exec");
+  assert.equal(toolParts[0].result.content[0].text, "backgrounded");
+  assert.equal(toolParts[1].toolName, "node_read");
+  assert.equal(toolParts[1].result.content[0].text, "all tests passed");
+  // ActionBarPrimitive.Copy (getThreadMessageText) copies ONLY the final answer, NEVER intermediate narration!
+  assert.equal(getThreadMessageText(threadMsg), "Build succeeded and all tests passed.");
+
+  // 3) Bg event after completed text-only reply stays standalone system row
+  assert.equal(idle[3].role, "system");
+  assert.equal(idle[3].customType, "node-bg-result");
+  assert.equal(idle[4].role, "assistant");
+  assert.equal(idle[4].text, "Follow-up.");
+
+  // 4) Bg event followed by user message stays standalone system row (does not fold into preceding tool turn)
+  assert.equal(idle[5].role, "assistant");
+  assert.equal(idle[6].role, "system");
+  assert.equal(idle[6].customType, "node-bg-result");
+  assert.equal(idle[7].role, "user");
+
+  // 5) context-compaction and brain-takeover never fold
+  assert.equal(idle[8].role, "assistant");
+  assert.equal(idle[9].role, "system");
+  assert.equal(idle[9].customType, "context-compaction");
+  assert.equal(idle[10].role, "system");
+  assert.equal(idle[10].customType, "brain-takeover");
+  assert.equal(idle[11].role, "assistant");
+
+  // 6) Interrupted tool turn does not absorb following bg event or recovery reply
+  assert.equal(idle[12].role, "assistant");
+  assert.equal(idle[12].interruption?.reason, "cancelled");
+  assert.equal(idle[13].role, "system");
+  assert.equal(idle[14].role, "assistant");
+
+  // 7) Trailing tool turn + bg event: separate when idle, unified with streaming=true -> running status when isRunning=true
+  assert.equal(idle.at(-2)?.role, "assistant");
+  assert.equal(idle.at(-1)?.role, "system");
+  const runningTail = running.at(-1)!;
+  assert.equal(runningTail.role, "assistant");
+  assert.equal(runningTail.streaming, true);
+  assert.equal(runningTail.turnSteps?.length, 2);
+  const runningTailLike = toThreadMessageLike(runningTail);
+  assert.deepEqual(runningTailLike.status, { type: "running" });
+  const runningTailMsg = fromThreadMessageLike(runningTailLike, "fallback", { type: "running" });
+  assert.deepEqual(
+    runningTailMsg.content.map((p: any) => (p.type === "data" ? `data:${p.name}` : p.type)),
+    ["tool-call", "data:bg-event"],
+  );
+  // Copy text is empty while no final text has been produced yet
+  assert.equal(getThreadMessageText(runningTailMsg), "");
+
+  // 8) When nothing merges or folds, projectThreadMessages returns the exact original array reference
+  const plain = [raw[1], raw[8]];
+  assert.equal(projectThreadMessages(plain, false), plain);
+});
