@@ -1464,3 +1464,99 @@ test("WebBrainClient.setDefaultModel posts to /models/default and enforces stric
     globalThis.fetch = originalFetch;
   }
 });
+
+test("WebBrainClient.subscribeSession cancels stalled SSE reader on activationId change even if fetch ignores AbortSignal", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+
+  let fakeTimerId = 980000;
+  let monitorCb: (() => void) | undefined;
+  let activationId = "act-1";
+  let sseConnections = 0;
+  let canceledCount = 0;
+  const received: any[] = [];
+
+  globalThis.setInterval = ((cb: (...args: any[]) => void, ms?: number, ...args: any[]) => {
+    if (ms === 1500) {
+      const id = ++fakeTimerId;
+      monitorCb = () => cb(...args);
+      return id as unknown as ReturnType<typeof globalThis.setInterval>;
+    }
+    return originalSetInterval(cb, ms, ...args);
+  }) as typeof globalThis.setInterval;
+
+  globalThis.clearInterval = ((id: ReturnType<typeof globalThis.setInterval>) => {
+    if ((id as unknown as number) >= 980000) {
+      monitorCb = undefined;
+      return;
+    }
+    originalClearInterval(id);
+  }) as typeof globalThis.clearInterval;
+
+  globalThis.fetch = (async (input: string | URL | Request) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    if (url.endsWith("/health")) {
+      return new Response(JSON.stringify({ executable: true, activationId }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.includes("/sessions/s1/events")) {
+      const connNo = ++sseConnections;
+      const curAct = activationId;
+      // Intentionally ignore init.signal to reproduce undici/WebKit streams that do not wake reader.read() on abort.
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            new TextEncoder().encode(
+              `data: ${JSON.stringify({ type: "STATE_SNAPSHOT", conn: connNo, activationId: curAct })}\n\n`,
+            ),
+          );
+        },
+        cancel() {
+          canceledCount += 1;
+        },
+      });
+      return new Response(stream, {
+        status: 200,
+        headers: { "content-type": "text/event-stream" },
+      });
+    }
+    throw new Error(`unexpected fetch to ${url}`);
+  }) as typeof fetch;
+
+  let stop: (() => void) | undefined;
+  try {
+    const client = new WebBrainClient({ baseUrl: "http://brain.local:9080", token: "tok" });
+    await new Promise<void>((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        stop?.();
+        reject(new Error(`timed out waiting for reconnect (received=${JSON.stringify(received)})`));
+      }, 3000);
+      stop = client.subscribeSession("s1", {
+        onStatus: () => {},
+        onEvent: (ev) => {
+          received.push(ev);
+          if (received.length === 1) {
+            activationId = "act-2";
+            queueMicrotask(() => monitorCb?.());
+          } else if (received.length >= 2) {
+            clearTimeout(timeout);
+            stop?.();
+            resolve();
+          }
+        },
+      });
+    });
+
+    assert.equal(received[0].activationId, "act-1");
+    assert.equal(received[1].activationId, "act-2");
+    assert.ok(canceledCount >= 1, "expected reader.cancel() to wake the stalled SSE stream");
+  } finally {
+    stop?.();
+    globalThis.fetch = originalFetch;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});

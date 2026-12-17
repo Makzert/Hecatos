@@ -875,6 +875,13 @@ export class WebBrainClient {
           reportedConnectErr = null;
           callbacks.onStatus("connected", health);
           const reader = res.body.getReader();
+          const cancelReaderOnAbort = () => {
+            void reader.cancel().catch(() => {});
+          };
+          conn.signal.addEventListener("abort", cancelReaderOnAbort, { once: true });
+          if (conn.signal.aborted || lifetime.signal.aborted) {
+            cancelReaderOnAbort();
+          }
 
           monitor = globalThis.setInterval(() => {
             if (checking || conn.signal.aborted || lifetime.signal.aborted) return;
@@ -944,7 +951,15 @@ export class WebBrainClient {
               if (done) break;
             }
           } finally {
-            await reader.cancel().catch(() => {});
+            conn.signal.removeEventListener("abort", cancelReaderOnAbort);
+            let cancelTimer: ReturnType<typeof globalThis.setTimeout> | undefined;
+            await Promise.race([
+              reader.cancel().catch(() => {}),
+              new Promise<void>((resolve) => {
+                cancelTimer = globalThis.setTimeout(resolve, 100);
+              }),
+            ]);
+            if (cancelTimer !== undefined) globalThis.clearTimeout(cancelTimer);
           }
 
           if (authFailedError !== null) {
