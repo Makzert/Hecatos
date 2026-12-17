@@ -837,7 +837,9 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 
 func TestReadGrepPaginationAndBudgetRollback(t *testing.T) {
 	dir := t.TempDir()
-	srv := handler(&config{token: "tok", roots: []string{dir}}, time.Now())
+	cfg := &config{token: "tok", roots: []string{dir}}
+	defer cfg.closeRoots()
+	srv := handler(cfg, time.Now())
 
 	// 1. Single-file 450 matches -> exact 3-page pagination via matchOffset (200 + 200 + 50).
 	bigPath := filepath.Join(dir, "big.log")
@@ -1004,7 +1006,9 @@ func TestReadGrepPaginationAndBudgetRollback(t *testing.T) {
 
 func TestReadSliceTruncatedSemantics(t *testing.T) {
 	dir := t.TempDir()
-	srv := handler(&config{token: "tok", roots: []string{dir}}, time.Now())
+	cfg := &config{token: "tok", roots: []string{dir}}
+	defer cfg.closeRoots()
+	srv := handler(cfg, time.Now())
 
 	// 1. Line range returning all requested lines intact -> hasMore=true, truncated=false.
 	linesPath := filepath.Join(dir, "fifty.txt")
