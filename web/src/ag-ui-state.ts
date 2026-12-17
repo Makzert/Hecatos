@@ -313,14 +313,34 @@ export function clearSessionUserQueue(
   };
 }
 
-export function createInitialSessionState(sessionId: string): SessionUiState {
+export interface InitialSessionSeed {
+  model?: { provider: string; id: string; name?: string };
+  thinkingLevel?: string;
+}
+
+export function createInitialSessionState(sessionId: string, seed?: InitialSessionSeed): SessionUiState {
+  const model =
+    seed?.model &&
+    typeof seed.model.provider === "string" &&
+    seed.model.provider.length > 0 &&
+    typeof seed.model.id === "string" &&
+    seed.model.id.length > 0
+      ? {
+          provider: seed.model.provider,
+          id: seed.model.id,
+          ...(typeof seed.model.name === "string" && seed.model.name.length > 0 ? { name: seed.model.name } : {}),
+        }
+      : undefined;
+  const thinkingLevel =
+    typeof seed?.thinkingLevel === "string" && seed.thinkingLevel.length > 0 ? seed.thinkingLevel : "off";
   return {
     sessionId,
     hydrated: false,
     index: 0,
     isRunning: false,
     recovering: false,
-    thinkingLevel: "off",
+    ...(model ? { model } : {}),
+    thinkingLevel,
     committed: [],
     committedMessageIds: {},
     userQueue: snapshotUserQueue(undefined, 0),

@@ -168,6 +168,13 @@ function SystemMessageRow() {
   );
 }
 
+export interface ScrollMemory {
+  scrollTop: number;
+  stickToBottom: boolean;
+}
+
+const SCROLL_BOTTOM_THRESHOLD_PX = 48;
+
 export function HecatosThread({
   client,
   sessionId,
@@ -184,6 +191,10 @@ export function HecatosThread({
   nodesLoaded,
   nodesLoading,
   nodesError,
+  initialScrollMemory,
+  onSaveScrollMemory,
+  focusComposerSignal,
+  previewEmpty,
   onEnsureNodesLoaded,
   onRetryNodes,
   onSelectModel,
@@ -209,6 +220,10 @@ export function HecatosThread({
   nodesLoaded: boolean;
   nodesLoading: boolean;
   nodesError: string | null;
+  initialScrollMemory?: ScrollMemory;
+  onSaveScrollMemory?: (sessionId: string, pos: ScrollMemory) => void;
+  focusComposerSignal?: number;
+  previewEmpty?: boolean;
   onEnsureNodesLoaded: () => void;
   onRetryNodes: () => void;
   onSelectModel: (modelKey: string) => void;
@@ -236,7 +251,7 @@ export function HecatosThread({
   const hasDraft = Boolean(input.draft.text.trim() || input.draft.images.length);
   const queuedCount = state.userQueue.steer.length + state.userQueue.followUp.length;
   const hasQueue = queuedCount > 0;
-  const isWelcomeMode = state.hydrated && rawMessages.length === 0 && !state.isRunning && !hasQueue && input.pending.length === 0;
+  const isWelcomeMode = (state.hydrated || Boolean(previewEmpty)) && rawMessages.length === 0 && !state.isRunning && !hasQueue && input.pending.length === 0;
   const hasActiveTool = useMemo(() => {
     if (!state.isRunning) return false;
     for (let i = rawMessages.length - 1; i >= 0; i--) {
@@ -250,8 +265,19 @@ export function HecatosThread({
   }, [state.isRunning, rawMessages]);
   const imagePicker = useRef<HTMLInputElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const viewportRef = useRef<HTMLDivElement>(null);
   const popoverRef = useRef<HTMLDivElement>(null);
   const cursorRafRef = useRef<number | null>(null);
+  const initialScrollMemoryRef = useRef(initialScrollMemory);
+  const shouldRestoreScroll = Boolean(
+    initialScrollMemoryRef.current && !initialScrollMemoryRef.current.stickToBottom,
+  );
+  const [allowAutoScroll, setAllowAutoScroll] = useState(!shouldRestoreScroll);
+  const hydratedRef = useRef(state.hydrated);
+  hydratedRef.current = state.hydrated;
+  const restoredRef = useRef(false);
+  const onSaveScrollMemoryRef = useRef(onSaveScrollMemory);
+  onSaveScrollMemoryRef.current = onSaveScrollMemory;
   const listboxId = useId();
   const welcomeNodesLabelId = useId();
   const welcomeStartersLabelId = useId();
@@ -299,6 +325,57 @@ export function HecatosThread({
       }
     };
   }, []);
+
+  useLayoutEffect(() => {
+    if (!state.hydrated || restoredRef.current) return;
+    restoredRef.current = true;
+    const saved = initialScrollMemoryRef.current;
+    const el = viewportRef.current;
+    if (!saved || saved.stickToBottom || !el) return;
+    const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+    if (maxScroll === 0) {
+      setAllowAutoScroll(true);
+      onSaveScrollMemoryRef.current?.(sessionId, { scrollTop: 0, stickToBottom: true });
+      return;
+    }
+    el.scrollTop = Math.min(Math.max(0, saved.scrollTop), maxScroll);
+  }, [state.hydrated, sessionId]);
+
+  useLayoutEffect(() => {
+    const el = viewportRef.current;
+    if (!el) return;
+    const recordScroll = (isCleanup = false) => {
+      if (!hydratedRef.current || !restoredRef.current || !el.isConnected) return;
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      const stickToBottom = maxScroll === 0 || maxScroll - el.scrollTop <= SCROLL_BOTTOM_THRESHOLD_PX;
+      if (!isCleanup && stickToBottom) {
+        setAllowAutoScroll(true);
+      }
+      onSaveScrollMemoryRef.current?.(sessionId, { scrollTop: el.scrollTop, stickToBottom });
+    };
+    const onScroll = () => recordScroll(false);
+    el.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      el.removeEventListener("scroll", onScroll);
+      recordScroll(true);
+    };
+  }, [sessionId]);
+
+  useEffect(() => {
+    if (!focusComposerSignal) return;
+    const raf = requestAnimationFrame(() => {
+      if (document.querySelector("dialog[open], .composer-model-controls [role='dialog']")) return;
+      const active = document.activeElement;
+      if (
+        active instanceof Element &&
+        active.closest(".composer-model-controls, [role='dialog'], [role='menu'], [role='listbox'], .sidebar-open, .nodes-drawer")
+      ) {
+        return;
+      }
+      textareaRef.current?.focus({ preventScroll: true });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [focusComposerSignal]);
 
   useEffect(() => {
     if (cursorRafRef.current !== null) {
@@ -524,6 +601,7 @@ export function HecatosThread({
       return;
     }
     setSlashNotice(null);
+    setAllowAutoScroll(true);
     void inputs.submit(sessionId);
   }, [
     isCommandPopoverOpen,
@@ -544,6 +622,7 @@ export function HecatosThread({
     convertMessage: toThreadMessageLike,
     onNew: async (message) => {
       const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
+      setAllowAutoScroll(true);
       await inputs.submit(sessionId, { starter: text });
     },
     onCancel,
@@ -552,8 +631,19 @@ export function HecatosThread({
   const UserMessage = useCallback(
     () => (
       <MessagePrimitive.Root className="msg-row msg-row-user">
-        <div className="msg-bubble msg-bubble-user">
-          <MessagePrimitive.Parts components={{ Text: UserTextPart }} />
+        <div className="msg-user-col">
+          <div className="msg-bubble msg-bubble-user">
+            <MessagePrimitive.Parts components={{ Text: UserTextPart }} />
+          </div>
+          <div className="msg-action-slot msg-action-slot-user">
+            <ActionBarPrimitive.Root className="msg-action-bar">
+              <ActionBarPrimitive.Copy className="msg-action-btn" title="Copy message">
+                <Copy size={13} className="icon-default" aria-hidden="true" />
+                <Check size={13} className="icon-copied" aria-hidden="true" />
+                <span>Copy</span>
+              </ActionBarPrimitive.Copy>
+            </ActionBarPrimitive.Root>
+          </div>
         </div>
       </MessagePrimitive.Root>
     ),
@@ -685,7 +775,12 @@ export function HecatosThread({
             </g>
           </svg>
         </div>
-        <ThreadPrimitive.Viewport className="thread-viewport">
+        <ThreadPrimitive.Viewport
+          ref={viewportRef}
+          className="thread-viewport"
+          scrollToBottomOnInitialize={!shouldRestoreScroll}
+          autoScroll={allowAutoScroll}
+        >
           {isWelcomeMode && (
             <div className="welcome-hero">
               <div className="welcome-brand-row">
@@ -743,7 +838,11 @@ export function HecatosThread({
             }}
           />
 
-          <ThreadPrimitive.ScrollToBottom className="scroll-bottom-btn" title="Scroll to bottom">
+          <ThreadPrimitive.ScrollToBottom
+            className="scroll-bottom-btn"
+            title="Scroll to bottom"
+            onClick={() => setAllowAutoScroll(true)}
+          >
             <ArrowDown size={15} />
           </ThreadPrimitive.ScrollToBottom>
         </ThreadPrimitive.Viewport>
@@ -1244,6 +1343,7 @@ export function HecatosThread({
                     title={item.prompt}
                     onClick={() => {
                       setSlashNotice(null);
+                      setAllowAutoScroll(true);
                       void inputs.submit(sessionId, { starter: item.prompt });
                     }}
                   >

@@ -1560,3 +1560,104 @@ test("WebBrainClient.subscribeSession cancels stalled SSE reader on activationId
     globalThis.clearInterval = originalClearInterval;
   }
 });
+
+test("WebBrainClient.subscribeSession appends ?watchSessions=1, stops on confirmed 404 unknown session, retries non-unknown 404, and exits cleanly on CUSTOM session_deleted", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  globalThis.setInterval = (() => 1) as unknown as typeof setInterval;
+  globalThis.clearInterval = (() => {}) as typeof clearInterval;
+
+  const flush = async () => {
+    for (let i = 0; i < 8; i++) await new Promise((r) => setTimeout(r, 10));
+  };
+
+  try {
+    // 1. Confirmed 404 unknown session -> stops reconnecting and fires onSessionNotFound(id, "not_found") once
+    const requestedUrls: string[] = [];
+    const notFoundCalls: Array<{ id: string; reason: string }> = [];
+    const statuses: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-1" }), { status: 200 });
+      }
+      return new Response(JSON.stringify({ error: "unknown session" }), { status: 404 });
+    }) as typeof fetch;
+
+    const client = new WebBrainClient({ baseUrl: "http://brain.local:9080", token: "tok" });
+    const stop1 = client.subscribeSession("s-gone", {
+      onStatus: (s) => statuses.push(s),
+      onEvent: () => {},
+      onSessionNotFound: (id, reason) => notFoundCalls.push({ id, reason }),
+    });
+    await flush();
+    stop1();
+    assert.ok(requestedUrls.some((u) => u.endsWith("/sessions/s-gone/events?watchSessions=1")));
+    assert.deepEqual(notFoundCalls, [{ id: "s-gone", reason: "not_found" }]);
+    assert.equal(statuses.includes("offline"), false);
+    assert.equal(requestedUrls.filter((u) => u.includes("/events")).length, 1);
+
+    // 2. Legacy/proxy 404 without "unknown session" error code -> must NOT trigger onSessionNotFound; retries instead
+    const legacyNotFound: string[] = [];
+    let legacyEventFetches = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-1" }), { status: 200 });
+      }
+      legacyEventFetches += 1;
+      return new Response(JSON.stringify({ error: "stage service HTTP 503: leader unavailable" }), { status: 404 });
+    }) as typeof fetch;
+
+    const stop2 = client.subscribeSession("s-transient", {
+      onStatus: () => {},
+      onEvent: () => {},
+      onSessionNotFound: (id) => legacyNotFound.push(id),
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    stop2();
+    assert.deepEqual(legacyNotFound, []);
+    assert.ok(legacyEventFetches >= 2, `expected retry on non-unknown 404, got ${legacyEventFetches}`);
+
+    // 3. CUSTOM session_deleted frame -> skips onEvent, aborts stream, stops reconnect loop, fires onSessionNotFound(id, "deleted") once
+    const deletedNotFound: Array<{ id: string; reason: string }> = [];
+    const forwardedEvents: any[] = [];
+    let deletedEventFetches = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-1" }), { status: 200 });
+      }
+      deletedEventFetches += 1;
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "CUSTOM", name: "session_deleted", sessionId: "s-del", value: { sessionId: "s-del" } })}\n\n`,
+            ),
+          );
+          // Keep stream open intentionally to prove reader abort exits nested loops without waiting for server EOF
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const stop3 = client.subscribeSession("s-del", {
+      onStatus: () => {},
+      onEvent: (ev) => forwardedEvents.push(ev),
+      onSessionNotFound: (id, reason) => deletedNotFound.push({ id, reason }),
+    });
+    await new Promise((r) => setTimeout(r, 400));
+    stop3();
+    assert.deepEqual(deletedNotFound, [{ id: "s-del", reason: "deleted" }]);
+    assert.deepEqual(forwardedEvents, []);
+    assert.equal(deletedEventFetches, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});

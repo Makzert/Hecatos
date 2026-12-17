@@ -26,7 +26,17 @@ export interface BrainSessionSummary {
   branchId: string;
   config?: Record<string, any>;
   runtime?: { isStreaming?: boolean; recovering?: boolean };
-  summary?: { messageCount?: number; firstMessage?: string; created?: number; modified?: number };
+  summary?: {
+    messageCount?: number;
+    firstMessage?: string;
+    created?: number;
+    modified?: number;
+    hasPendingQueue?: boolean;
+    hasOpenToolCall?: boolean;
+    needsContinuation?: boolean;
+    hasActiveBgWatcher?: boolean;
+    hasActiveHold?: boolean;
+  };
 }
 
 export interface BrainModelInfo {
@@ -230,6 +240,11 @@ export interface SubscribeCallbacks {
   onEvent: (event: any) => void;
   onAuthError?: (err: WebBrainAuthError) => void;
   onConnectError?: (err: WebBrainConnectError) => void;
+  onSessionNotFound?: (sessionId: string, reason: "deleted" | "not_found") => void;
+}
+
+export interface SubscribeSessionOptions {
+  watchSessions?: boolean;
 }
 
 const MAX_LOCATE_PEERS = 16;
@@ -815,11 +830,23 @@ export class WebBrainClient {
    * Subscribe to the session's AG-UI SSE stream with automatic leader
    * discovery, activation monitoring, and failover reconnection.
    */
-  subscribeSession(sessionId: string, callbacks: SubscribeCallbacks): () => void {
+  subscribeSession(
+    sessionId: string,
+    callbacks: SubscribeCallbacks,
+    options: SubscribeSessionOptions = {},
+  ): () => void {
     const lifetime = new AbortController();
+    const watchSessions = options.watchSessions !== false;
 
     let backoffMs = SSE_BACKOFF_INITIAL_MS;
     let reportedConnectErr: string | null = null;
+    let reportedNotFound = false;
+
+    const emitSessionNotFoundOnce = (reason: "deleted" | "not_found") => {
+      if (reportedNotFound || lifetime.signal.aborted) return;
+      reportedNotFound = true;
+      callbacks.onSessionNotFound?.(sessionId, reason);
+    };
 
     void (async () => {
       while (!lifetime.signal.aborted) {
@@ -849,7 +876,7 @@ export class WebBrainClient {
           const activationId = health.activationId;
           const base = this.baseUrl;
 
-          const eventsUrl = `${base}/sessions/${encodeURIComponent(sessionId)}/events`;
+          const eventsUrl = `${base}/sessions/${encodeURIComponent(sessionId)}/events${watchSessions ? "?watchSessions=1" : ""}`;
           let res: Response;
           try {
             res = await fetch(eventsUrl, {
@@ -862,6 +889,16 @@ export class WebBrainClient {
           }
           if (isAuthStatus(res.status)) {
             throw await parseAuthErrorFromResponse(res);
+          }
+          if (res.status === 404) {
+            const parsed = (await res.json().catch(() => null)) as { error?: unknown } | null;
+            const errCode = typeof parsed?.error === "string" ? parsed.error.trim() : "";
+            if (/^unknown session(?::|$)/i.test(errCode)) {
+              stopReconnectLoop = true;
+              emitSessionNotFoundOnce("not_found");
+              break;
+            }
+            throw new Error(`SSE HTTP 404`);
           }
           if (!res.ok || !res.body) {
             await res.body?.cancel().catch(() => {});
@@ -939,16 +976,28 @@ export class WebBrainClient {
                 const line = pending.slice(0, nl);
                 pending = pending.slice(nl + 1);
                 if (!line.startsWith("data: ")) continue;
+                let parsed: any;
                 try {
-                  const parsed = JSON.parse(line.slice(6));
-                  backoffMs = SSE_BACKOFF_INITIAL_MS;
-                  consecutiveHealthFailures = 0;
-                  callbacks.onEvent(parsed);
+                  parsed = JSON.parse(line.slice(6));
                 } catch {
                   // Ignore malformed frame
+                  continue;
                 }
+                backoffMs = SSE_BACKOFF_INITIAL_MS;
+                consecutiveHealthFailures = 0;
+                if (
+                  parsed?.type === "CUSTOM" &&
+                  parsed.name === "session_deleted" &&
+                  (parsed.sessionId === sessionId || parsed.value?.sessionId === sessionId)
+                ) {
+                  stopReconnectLoop = true;
+                  conn.abort();
+                  emitSessionNotFoundOnce("deleted");
+                  break;
+                }
+                callbacks.onEvent(parsed);
               }
-              if (done) break;
+              if (done || stopReconnectLoop) break;
             }
           } finally {
             conn.signal.removeEventListener("abort", cancelReaderOnAbort);

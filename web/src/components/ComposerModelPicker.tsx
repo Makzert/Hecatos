@@ -17,6 +17,23 @@ export interface ComposerModelPickerProps {
 type OpenMenu = "model" | "thinking" | null;
 const EMPTY_MODELS: NonNullable<BrainCatalog["modelList"]> = [];
 
+function scrollOptionIntoList(listEl: HTMLElement | null, optionEl: HTMLElement | null): void {
+  if (!listEl || !optionEl) return;
+  const listRect = listEl.getBoundingClientRect();
+  const optionRect = optionEl.getBoundingClientRect();
+  const topInset =
+    typeof window !== "undefined" && typeof window.getComputedStyle === "function"
+      ? Number.parseFloat(window.getComputedStyle(listEl).scrollPaddingTop) || 0
+      : 0;
+  const visibleTop = listRect.top + topInset;
+  const visibleBottom = listRect.bottom;
+  if (optionRect.top < visibleTop) {
+    listEl.scrollTop = Math.max(0, listEl.scrollTop + (optionRect.top - visibleTop));
+  } else if (optionRect.bottom > visibleBottom) {
+    listEl.scrollTop += optionRect.bottom - visibleBottom;
+  }
+}
+
 export function ComposerModelPicker({
   catalog,
   currentModel,
@@ -96,13 +113,13 @@ export function ComposerModelPicker({
       const targetIdx = currentIdx >= 0 ? currentIdx : 0;
       pendingScrollIndexRef.current = targetIdx;
       setActiveModelIndex(targetIdx);
-      searchRef.current?.focus();
+      searchRef.current?.focus({ preventScroll: true });
     } else if (openMenu === "thinking") {
       const currentIdx = supportedThinking.indexOf(thinkingLevel);
       const targetIdx = currentIdx >= 0 ? currentIdx : 0;
       pendingScrollIndexRef.current = targetIdx;
       setActiveThinkingIndex(targetIdx);
-      thinkingListRef.current?.focus();
+      thinkingListRef.current?.focus({ preventScroll: true });
     }
 
     const handlePointerDown = (event: PointerEvent) => {
@@ -116,7 +133,7 @@ export function ComposerModelPicker({
       event.preventDefault();
       const trigger = openMenu === "thinking" ? thinkingTriggerRef.current : modelTriggerRef.current;
       setOpenMenu(null);
-      trigger?.focus();
+      trigger?.focus({ preventScroll: true });
     };
 
     document.addEventListener("pointerdown", handlePointerDown);
@@ -132,15 +149,17 @@ export function ComposerModelPicker({
   useEffect(() => {
     if (openMenu !== "model" || !activeModelOptionId || pendingScrollIndexRef.current !== safeActiveModelIndex) return;
     pendingScrollIndexRef.current = null;
-    const activeEl = modelListRef.current?.querySelector<HTMLElement>(`#${CSS.escape(activeModelOptionId)}`);
-    activeEl?.scrollIntoView?.({ block: "nearest" });
+    const listEl = modelListRef.current;
+    const activeEl = listEl?.querySelector<HTMLElement>(`#${CSS.escape(activeModelOptionId)}`) ?? null;
+    scrollOptionIntoList(listEl, activeEl);
   }, [openMenu, activeModelOptionId, safeActiveModelIndex]);
 
   useEffect(() => {
     if (openMenu !== "thinking" || !activeThinkingOptionId || pendingScrollIndexRef.current !== safeActiveThinkingIndex) return;
     pendingScrollIndexRef.current = null;
-    const activeEl = thinkingListRef.current?.querySelector<HTMLElement>(`#${CSS.escape(activeThinkingOptionId)}`);
-    activeEl?.scrollIntoView?.({ block: "nearest" });
+    const listEl = thinkingListRef.current;
+    const activeEl = listEl?.querySelector<HTMLElement>(`#${CSS.escape(activeThinkingOptionId)}`) ?? null;
+    scrollOptionIntoList(listEl, activeEl);
   }, [openMenu, activeThinkingOptionId, safeActiveThinkingIndex]);
 
   const flatIndexByKey = useMemo(() => {
@@ -213,7 +232,7 @@ export function ComposerModelPicker({
                     const selected = entry.key === currentModelKey;
                     if (!selected && configLockReason !== null) return;
                     setOpenMenu(null);
-                    modelTriggerRef.current?.focus();
+                    modelTriggerRef.current?.focus({ preventScroll: true });
                     if (!selected) onSelectModel(entry.key);
                   }
                 }}
@@ -269,7 +288,7 @@ export function ComposerModelPicker({
                             }}
                             onClick={() => {
                               setOpenMenu(null);
-                              modelTriggerRef.current?.focus();
+                              modelTriggerRef.current?.focus({ preventScroll: true });
                               if (!selected) onSelectModel(key);
                             }}
                           >
@@ -345,7 +364,7 @@ export function ComposerModelPicker({
                     const selected = lvl === thinkingLevel;
                     if (!selected && configLockReason !== null) return;
                     setOpenMenu(null);
-                    thinkingTriggerRef.current?.focus();
+                    thinkingTriggerRef.current?.focus({ preventScroll: true });
                     if (!selected) onSelectThinking(lvl);
                   }
                 }}
@@ -370,7 +389,7 @@ export function ComposerModelPicker({
                       }}
                       onClick={() => {
                         setOpenMenu(null);
-                        thinkingTriggerRef.current?.focus();
+                        thinkingTriggerRef.current?.focus({ preventScroll: true });
                         if (!selected) onSelectThinking(lvl);
                       }}
                     >

@@ -51,8 +51,6 @@ export interface SessionGroupStore {
   groups: SessionGroup[];
   /** sessionId -> groupId */
   assignments: Record<string, string>;
-  /** Optional custom display order of sessionIds (unordered sessions follow in server order). */
-  order?: string[];
 }
 
 export interface SessionGroupBucket {
@@ -60,6 +58,8 @@ export interface SessionGroupBucket {
   sessions: BrainSessionSummary[];
   hasActive: boolean;
   hasStreaming: boolean;
+  hasRecovering: boolean;
+  hasUnread: boolean;
 }
 
 export interface GroupedSessionsView {
@@ -152,7 +152,7 @@ export function loadSessionGroupStore(
     return EMPTY_SESSION_GROUP_STORE;
   }
 
-  const record = parsed as { groups?: unknown; assignments?: unknown; order?: unknown };
+  const record = parsed as { groups?: unknown; assignments?: unknown };
   const rawGroups = Array.isArray(record.groups) ? record.groups : [];
   const groups: SessionGroup[] = [];
   const seenIds = new Set<string>();
@@ -189,23 +189,9 @@ export function loadSessionGroupStore(
     }
   }
 
-  const order: string[] = [];
-  if (Array.isArray(record.order)) {
-    const seenOrder = new Set<string>();
-    for (const item of record.order) {
-      if (order.length >= MAX_SESSION_ASSIGNMENTS) break;
-      if (typeof item !== "string") continue;
-      const id = item.trim();
-      if (!isSafeRecordKey(id) || seenOrder.has(id)) continue;
-      seenOrder.add(id);
-      order.push(id);
-    }
-  }
-
   return {
     groups,
     assignments: capAssignments(assignmentEntries),
-    ...(order.length > 0 ? { order } : {}),
   };
 }
 
@@ -271,7 +257,6 @@ export function deleteSessionGroup(
   return {
     groups: nextGroups,
     assignments: nextAssignments,
-    ...(store.order?.length ? { order: store.order } : {}),
   };
 }
 
@@ -292,31 +277,37 @@ export function toggleSessionGroupCollapsed(
   };
 }
 
+export function setAllSessionGroupsCollapsed(
+  store: SessionGroupStore,
+  collapsed: boolean,
+): SessionGroupStore {
+  if (store.groups.length === 0) return store;
+  const alreadyMatches = store.groups.every((g) => Boolean(g.collapsed) === collapsed);
+  if (alreadyMatches) return store;
+  const nextGroups = store.groups.map((g) =>
+    collapsed ? { id: g.id, name: g.name, collapsed: true } : { id: g.id, name: g.name },
+  );
+  return {
+    ...store,
+    groups: nextGroups,
+  };
+}
+
 export function removeSessionFromGroupStore(
   store: SessionGroupStore,
   sessionId: string,
 ): SessionGroupStore {
   if (!isSafeRecordKey(sessionId)) return store;
-  const hasAssignment = Object.hasOwn(store.assignments, sessionId);
-  const hasInOrder = Array.isArray(store.order) && store.order.includes(sessionId);
-  if (!hasAssignment && !hasInOrder) return store;
+  if (!Object.hasOwn(store.assignments, sessionId)) return store;
 
-  let nextAssignments = store.assignments;
-  if (hasAssignment) {
-    nextAssignments = {};
-    for (const [sid, gid] of Object.entries(store.assignments)) {
-      if (sid !== sessionId) nextAssignments[sid] = gid;
-    }
+  const nextAssignments: Record<string, string> = {};
+  for (const [sid, gid] of Object.entries(store.assignments)) {
+    if (sid !== sessionId) nextAssignments[sid] = gid;
   }
-
-  const nextOrder = hasInOrder
-    ? (store.order ?? []).filter((id) => id !== sessionId)
-    : store.order;
 
   return {
     groups: store.groups,
     assignments: nextAssignments,
-    ...(nextOrder && nextOrder.length > 0 ? { order: nextOrder } : {}),
   };
 }
 
@@ -360,122 +351,12 @@ export function getAssignedGroupId(
   return Object.hasOwn(store.assignments, sessionId) ? store.assignments[sessionId] : null;
 }
 
-function orderSessionsByStore(
-  sessions: readonly BrainSessionSummary[],
-  order: readonly string[] | undefined,
-): BrainSessionSummary[] {
-  if (!order || order.length === 0) return [...sessions];
-  const rank = new Map<string, number>();
-  for (let i = 0; i < order.length; i += 1) {
-    const id = order[i];
-    if (isSafeRecordKey(id) && !rank.has(id)) {
-      rank.set(id, i);
-    }
-  }
-  if (rank.size === 0) return [...sessions];
-  return sessions
-    .map((item, idx) => ({ item, idx, pos: rank.get(item.sessionId) }))
-    .sort((a, b) => {
-      if (a.pos !== undefined && b.pos !== undefined) return a.pos - b.pos;
-      if (a.pos !== undefined) return -1;
-      if (b.pos !== undefined) return 1;
-      return a.idx - b.idx;
-    })
-    .map((entry) => entry.item);
-}
-
-export function reorderSession(
-  store: SessionGroupStore,
-  sessions: readonly BrainSessionSummary[],
-  draggedSessionId: string,
-  targetGroupId: string | null,
-  beforeSessionId: string | null,
-): SessionGroupStore {
-  if (!isSafeRecordKey(draggedSessionId)) return store;
-  if (beforeSessionId === draggedSessionId) return store;
-  if (targetGroupId !== null && !store.groups.some((g) => g.id === targetGroupId)) return store;
-  if (!sessions.some((s) => s.sessionId === draggedSessionId)) return store;
-
-  const currentGroupId = getAssignedGroupId(store, draggedSessionId);
-  const currentOrdered = orderSessionsByStore(sessions, store.order);
-  const beforeBucketIds = currentOrdered
-    .filter((s) => getAssignedGroupId(store, s.sessionId) === targetGroupId)
-    .map((s) => s.sessionId);
-
-  const nextAssignedStore = assignSessionToGroup(store, draggedSessionId, targetGroupId);
-
-  // Deduplicate and sanitize visible session IDs in current effective order
-  const visibleIds: string[] = [];
-  const visibleSet = new Set<string>();
-  for (const s of currentOrdered) {
-    if (isSafeRecordKey(s.sessionId) && !visibleSet.has(s.sessionId)) {
-      visibleSet.add(s.sessionId);
-      visibleIds.push(s.sessionId);
-    }
-  }
-
-  const withoutDragged = visibleIds.filter((id) => id !== draggedSessionId);
-
-  // Only honor beforeSessionId when it is a visible session assigned to targetGroupId
-  let insertIdx = -1;
-  if (
-    beforeSessionId !== null &&
-    isSafeRecordKey(beforeSessionId) &&
-    getAssignedGroupId(nextAssignedStore, beforeSessionId) === targetGroupId
-  ) {
-    insertIdx = withoutDragged.indexOf(beforeSessionId);
-  }
-
-  if (insertIdx < 0) {
-    // Fallback: insert right after the last visible session in targetGroupId, or at end if empty
-    let lastInTarget = -1;
-    for (let i = 0; i < withoutDragged.length; i += 1) {
-      if (getAssignedGroupId(nextAssignedStore, withoutDragged[i]) === targetGroupId) {
-        lastInTarget = i;
-      }
-    }
-    insertIdx = lastInTarget >= 0 ? lastInTarget + 1 : withoutDragged.length;
-  }
-
-  const nextVisible = [
-    ...withoutDragged.slice(0, insertIdx),
-    draggedSessionId,
-    ...withoutDragged.slice(insertIdx),
-  ];
-
-  const afterBucketIds = nextVisible.filter(
-    (id) => getAssignedGroupId(nextAssignedStore, id) === targetGroupId,
-  );
-  const sameBucketOrder =
-    currentGroupId === targetGroupId &&
-    beforeBucketIds.length === afterBucketIds.length &&
-    beforeBucketIds.every((id, idx) => id === afterBucketIds[idx]);
-  if (sameBucketOrder) return store;
-
-  // Preserve non-visible IDs from prior store.order at the tail, head-retaining up to MAX_SESSION_ASSIGNMENTS
-  const combined: string[] = [...nextVisible];
-  const seen = new Set<string>(nextVisible);
-  for (const id of store.order ?? []) {
-    if (combined.length >= MAX_SESSION_ASSIGNMENTS) break;
-    if (isSafeRecordKey(id) && !seen.has(id)) {
-      seen.add(id);
-      combined.push(id);
-    }
-  }
-  const capped = combined.slice(0, MAX_SESSION_ASSIGNMENTS);
-
-  return {
-    ...nextAssignedStore,
-    ...(capped.length > 0 ? { order: capped } : {}),
-  };
-}
-
 export function buildGroupedSessions(
   sessions: readonly BrainSessionSummary[],
   store: SessionGroupStore,
   activeSessionId: string | null,
+  unreadSessionIds?: ReadonlySet<string>,
 ): GroupedSessionsView {
-  const ordered = orderSessionsByStore(sessions, store.order);
   const bucketMap = new Map<string, SessionGroupBucket>();
   const grouped: SessionGroupBucket[] = [];
 
@@ -485,19 +366,25 @@ export function buildGroupedSessions(
       sessions: [],
       hasActive: false,
       hasStreaming: false,
+      hasRecovering: false,
+      hasUnread: false,
     };
     bucketMap.set(group.id, bucket);
     grouped.push(bucket);
   }
 
   const ungrouped: BrainSessionSummary[] = [];
-  for (const item of ordered) {
+  for (const item of sessions) {
     const assignedId = getAssignedGroupId(store, item.sessionId);
     const bucket = assignedId ? bucketMap.get(assignedId) : undefined;
     if (bucket) {
       bucket.sessions.push(item);
       if (item.sessionId === activeSessionId) bucket.hasActive = true;
       if (item.runtime?.isStreaming) bucket.hasStreaming = true;
+      if (item.runtime?.recovering) bucket.hasRecovering = true;
+      if (unreadSessionIds?.has(item.sessionId) && item.sessionId !== activeSessionId && !item.runtime?.isStreaming) {
+        bucket.hasUnread = true;
+      }
     } else {
       ungrouped.push(item);
     }

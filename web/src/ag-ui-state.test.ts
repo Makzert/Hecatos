@@ -1099,4 +1099,39 @@ test("projectThreadMessages coalesces multi-turn tool runs + mid-turn bg events 
   // 8) When nothing merges or folds, projectThreadMessages returns the exact original array reference
   const plain = [raw[1], raw[8]];
   assert.equal(projectThreadMessages(plain, false), plain);
+
+  // 9) User message exposes exact copyable text via ActionBarPrimitive.Copy (getThreadMessageText)
+  const userLike = toThreadMessageLike({
+    id: "u-copy",
+    role: "user",
+    text: "line 1\nline 2",
+    toolCalls: [],
+  });
+  const userThreadMsg = fromThreadMessageLike(userLike, "u-copy", { type: "complete", reason: "stop" });
+  assert.equal(getThreadMessageText(userThreadMsg), "line 1\nline 2");
+  const emptyUserLike = toThreadMessageLike({
+    id: "u-empty",
+    role: "user",
+    text: "",
+    toolCalls: [],
+  });
+  const emptyUserThreadMsg = fromThreadMessageLike(emptyUserLike, "u-empty", { type: "complete", reason: "stop" });
+  assert.equal(getThreadMessageText(emptyUserThreadMsg), "");
+
+  // 10) createInitialSessionState applies valid seed metadata while staying unhydrated
+  const seeded = createInitialSessionState("s-seed", {
+    model: { provider: "openai", id: "gpt-5.4", name: "GPT-5.4" },
+    thinkingLevel: "high",
+  });
+  assert.equal(seeded.hydrated, false);
+  assert.deepEqual(seeded.model, { provider: "openai", id: "gpt-5.4", name: "GPT-5.4" });
+  assert.equal(seeded.thinkingLevel, "high");
+
+  const invalidSeeded = createInitialSessionState("s-bad-seed", {
+    model: { provider: "", id: "gpt-5.4" },
+    thinkingLevel: "",
+  });
+  assert.equal(invalidSeeded.hydrated, false);
+  assert.equal(invalidSeeded.model, undefined);
+  assert.equal(invalidSeeded.thinkingLevel, "off");
 });

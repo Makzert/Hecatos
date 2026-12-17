@@ -84,23 +84,53 @@ export interface SessionQueueStamp {
   activationId?: string;
 }
 
+export interface SessionInputMeta {
+  readonly hasDraft: boolean;
+  readonly hasSendError: boolean;
+}
+
 export interface SessionInputsOptions {
   getQueueStamp?: (sessionId: string) => SessionQueueStamp | undefined;
   onQueueCleared?: (sessionId: string, expected?: SessionQueueStamp) => void;
+}
+
+function computeInputMeta(state: SessionInputState): SessionInputMeta | null {
+  const hasDraft = Boolean(state.draft.text.trim() || state.draft.images.length > 0);
+  const hasSendError = state.pending.some((p) => p.status === "rejected" || p.status === "unknown");
+  return hasDraft || hasSendError ? { hasDraft, hasSendError } : null;
 }
 
 /** One in-memory input state per session for the lifetime of a connection. */
 export class SessionInputs {
   private readonly sessions = new Map<string, SessionInputState>();
   private readonly listeners = new Set<() => void>();
+  private metaSnapshot: ReadonlyMap<string, SessionInputMeta> = new Map();
+  private readonly client: Pick<WebBrainClient, "sendInput" | "hasInputReceipt" | "clearQueue">;
+  private readonly options: SessionInputsOptions;
 
   constructor(
-    private readonly client: Pick<WebBrainClient, "sendInput" | "hasInputReceipt" | "clearQueue">,
-    private readonly options: SessionInputsOptions = {},
-  ) {}
+    client: Pick<WebBrainClient, "sendInput" | "hasInputReceipt" | "clearQueue">,
+    options: SessionInputsOptions = {},
+  ) {
+    this.client = client;
+    this.options = options;
+  }
 
   get(sessionId: string): SessionInputState {
     return this.sessions.get(sessionId) ?? INITIAL_STATE;
+  }
+
+  getMetaSnapshot = (): ReadonlyMap<string, SessionInputMeta> => this.metaSnapshot;
+
+  hasLocalInput(sessionId: string): boolean {
+    const state = this.sessions.get(sessionId);
+    if (!state) return false;
+    return Boolean(
+      state.draft.text.trim() ||
+        state.draft.images.length > 0 ||
+        state.pending.length > 0 ||
+        state.readingImages,
+    );
   }
 
   subscribe = (listener: () => void) => {
@@ -108,11 +138,40 @@ export class SessionInputs {
     return () => { this.listeners.delete(listener); };
   };
 
+  private syncMetaSnapshot(sessionId: string, nextMeta: SessionInputMeta | null): void {
+    const prevMeta = this.metaSnapshot.get(sessionId) ?? null;
+    if (
+      prevMeta === null && nextMeta === null ||
+      (prevMeta !== null &&
+        nextMeta !== null &&
+        prevMeta.hasDraft === nextMeta.hasDraft &&
+        prevMeta.hasSendError === nextMeta.hasSendError)
+    ) {
+      return;
+    }
+    const next = new Map(this.metaSnapshot);
+    if (nextMeta === null) next.delete(sessionId);
+    else next.set(sessionId, nextMeta);
+    this.metaSnapshot = next;
+  }
+
+  deleteSession(sessionId: string): void {
+    const hadSession = this.sessions.delete(sessionId);
+    const hadMeta = this.metaSnapshot.has(sessionId);
+    if (hadMeta) {
+      this.syncMetaSnapshot(sessionId, null);
+    }
+    if (hadSession || hadMeta) {
+      for (const listener of this.listeners) listener();
+    }
+  }
+
   private update(sessionId: string, transform: (state: SessionInputState) => SessionInputState) {
     const previous = this.get(sessionId);
     const state = transform(previous);
     if (state === previous) return;
     this.sessions.set(sessionId, state);
+    this.syncMetaSnapshot(sessionId, computeInputMeta(state));
     for (const listener of this.listeners) listener();
   }
 
@@ -133,11 +192,19 @@ export class SessionInputs {
     this.update(sessionId, (previous) => ({ ...previous, readingImages: true }));
     try {
       const images = await Promise.all(files.map(readImage));
-      this.update(sessionId, (previous) => ({ ...previous, readingImages: false,
-        draft: { ...previous.draft, images: [...previous.draft.images, ...images] },
-      }));
+      this.update(sessionId, (previous) => {
+        if (!previous.readingImages) return previous;
+        return {
+          ...previous,
+          readingImages: false,
+          draft: { ...previous.draft, images: [...previous.draft.images, ...images] },
+        };
+      });
     } catch (error) {
-      this.update(sessionId, (previous) => ({ ...previous, readingImages: false, feedback: errorMessage(error) }));
+      this.update(sessionId, (previous) => {
+        if (!previous.readingImages) return previous;
+        return { ...previous, readingImages: false, feedback: errorMessage(error) };
+      });
     }
   }
 
@@ -232,6 +299,9 @@ export class SessionInputs {
     } catch (error) {
       feedback = `Could not confirm queue clear. ${errorMessage(error)}`;
     }
-    this.update(sessionId, (state) => ({ ...state, clearing: false, feedback }));
+    this.update(sessionId, (state) => {
+      if (!state.clearing) return state;
+      return { ...state, clearing: false, feedback };
+    });
   }
 }

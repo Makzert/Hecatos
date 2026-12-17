@@ -33,6 +33,7 @@ export interface ConnectionDraft {
 export interface SessionConfigLockInput {
   activeSessionId: string | null;
   hasSessionState: boolean;
+  hydrated?: boolean;
   isRunning: boolean;
   recovering: boolean;
   isUpdatingConfig: boolean;
@@ -94,6 +95,7 @@ export function normalizeConnectionDraft(draft: ConnectionDraft): ConnectionDraf
 
 export function getSessionConfigLockReason(input: SessionConfigLockInput): string | null {
   if (!input.activeSessionId || !input.hasSessionState) return "No active session";
+  if (input.hydrated === false) return "Loading session…";
   if (input.isRunning) return "Turn in progress";
   if (input.isUpdatingConfig || input.isRecoveryActionPending) return "Updating…";
   return null;

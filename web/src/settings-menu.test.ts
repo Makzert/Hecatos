@@ -260,6 +260,28 @@ test("getSessionConfigLockReason gates missing session, running, and in-flight c
     getSessionConfigLockReason({
       activeSessionId: "s1",
       hasSessionState: true,
+      hydrated: false,
+      isRunning: false,
+      recovering: false,
+      isUpdatingConfig: false,
+    }),
+    "Loading session…",
+  );
+  assert.equal(
+    getSessionConfigLockReason({
+      activeSessionId: "s1",
+      hasSessionState: true,
+      hydrated: true,
+      isRunning: false,
+      recovering: false,
+      isUpdatingConfig: false,
+    }),
+    null,
+  );
+  assert.equal(
+    getSessionConfigLockReason({
+      activeSessionId: "s1",
+      hasSessionState: true,
       isRunning: false,
       recovering: false,
       isUpdatingConfig: false,

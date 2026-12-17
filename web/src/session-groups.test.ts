@@ -22,9 +22,9 @@ import {
   normalizeSessionTitle,
   removeSessionFromGroupStore,
   renameSessionGroup,
-  reorderSession,
   saveSessionGroupStore,
   SESSION_GROUPS_STORAGE_KEY,
+  setAllSessionGroupsCollapsed,
   toggleSessionGroupCollapsed,
 } from "./session-groups.ts";
 
@@ -205,89 +205,69 @@ test("enforces MAX_SESSION_GROUPS and MAX_SESSION_ASSIGNMENTS bounds and generat
   assert.notEqual(id1, id2);
 });
 
-test("reorderSession reorders within groups, moves across groups, enforces bucket no-op, guards foreign anchors, and head-retains order cap", () => {
-  const sessions = [makeSession("s1"), makeSession("s2"), makeSession("s3"), makeSession("s4")];
+test("setAllSessionGroupsCollapsed updates all groups, omits collapsed on expand, and keeps same-ref no-ops", () => {
+  // Empty store is a same-ref no-op
+  assert.equal(setAllSessionGroupsCollapsed(EMPTY_SESSION_GROUP_STORE, true), EMPTY_SESSION_GROUP_STORE);
+  assert.equal(setAllSessionGroupsCollapsed(EMPTY_SESSION_GROUP_STORE, false), EMPTY_SESSION_GROUP_STORE);
+
   let store = createSessionGroup(EMPTY_SESSION_GROUP_STORE, "Work", "g1");
   store = createSessionGroup(store, "Ops", "g2");
-  store = assignSessionToGroup(store, "s1", "g1");
-  store = assignSessionToGroup(store, "s3", "g1");
-  store = assignSessionToGroup(store, "s2", "g2");
-  store = assignSessionToGroup(store, "s4", "g2");
+  // Already all expanded -> same-ref no-op
+  assert.equal(setAllSessionGroupsCollapsed(store, false), store);
 
-  // Interleaved no-op: dropping s1 before s3 (already [s1, s3] in g1) or s3 at end of g1 returns same-ref store
-  assert.equal(reorderSession(store, sessions, "s1", "g1", "s3"), store);
-  assert.equal(reorderSession(store, sessions, "s3", "g1", null), store);
-  assert.equal(reorderSession(store, sessions, "s1", "g1", "s1"), store);
+  // Collapse all
+  const allCollapsed = setAllSessionGroupsCollapsed(store, true);
+  assert.notEqual(allCollapsed, store);
+  assert.deepEqual(allCollapsed.groups, [
+    { id: "g1", name: "Work", collapsed: true },
+    { id: "g2", name: "Ops", collapsed: true },
+  ]);
+  // Already all collapsed -> same-ref no-op
+  assert.equal(setAllSessionGroupsCollapsed(allCollapsed, true), allCollapsed);
 
-  // Absent draggedSessionId, unsafe key, or unknown targetGroupId is a same-ref no-op
-  assert.equal(reorderSession(store, sessions, "missing", "g1", null), store);
-  assert.equal(reorderSession(store, [...sessions, makeSession("__proto__")], "__proto__", "g1", null), store);
-  assert.equal(reorderSession(store, sessions, "s1", "no-such-group", null), store);
+  // Partial collapse -> collapsing all updates remaining groups; expanding all omits collapsed property
+  const partial = toggleSessionGroupCollapsed(allCollapsed, "g1");
+  const collapsedAgain = setAllSessionGroupsCollapsed(partial, true);
+  assert.equal(collapsedAgain.groups.every((g) => g.collapsed === true), true);
 
-  // Reorder within g1: move s3 before s1 -> g1 becomes [s3, s1], g2 stays [s2, s4]
-  store = reorderSession(store, sessions, "s3", "g1", "s1");
-  const frozenSessions = Object.freeze([...sessions]);
-  let view = buildGroupedSessions(frozenSessions, store, null);
-  assert.deepEqual(view.grouped[0].sessions.map((s) => s.sessionId), ["s3", "s1"]);
-  assert.deepEqual(view.grouped[1].sessions.map((s) => s.sessionId), ["s2", "s4"]);
+  const expanded = setAllSessionGroupsCollapsed(collapsedAgain, false);
+  assert.deepEqual(expanded.groups, [
+    { id: "g1", name: "Work" },
+    { id: "g2", name: "Ops" },
+  ]);
+  assert.equal(Object.hasOwn(expanded.groups[0], "collapsed"), false);
+  assert.equal(Object.hasOwn(expanded.groups[1], "collapsed"), false);
+});
 
-  // Foreign anchor guard: moving s2 into g1 with beforeSessionId="s4" (in g2) ignores foreign anchor and appends to g1
-  store = reorderSession(store, sessions, "s2", "g1", "s4");
-  view = buildGroupedSessions(sessions, store, null);
-  assert.deepEqual(view.grouped[0].sessions.map((s) => s.sessionId), ["s3", "s1", "s2"]);
-  assert.deepEqual(view.grouped[1].sessions.map((s) => s.sessionId), ["s4"]);
-
-  // Move s1 out to Ungrouped
-  store = reorderSession(store, sessions, "s1", null, null);
-  view = buildGroupedSessions(sessions, store, null);
-  assert.deepEqual(view.grouped[0].sessions.map((s) => s.sessionId), ["s3", "s2"]);
-  assert.deepEqual(view.ungrouped.map((s) => s.sessionId), ["s1"]);
-
-  // Single-item group no-op (s4 is alone in g2)
-  assert.equal(reorderSession(store, sessions, "s4", "g2", null), store);
-
-  // deleteSessionGroup preserves non-empty order and omits empty/absent order
-  const afterDeleteWithOrder = deleteSessionGroup(store, "g2");
-  assert.deepEqual(afterDeleteWithOrder.order, store.order);
-  const storeEmptyOrder = createSessionGroup({ ...EMPTY_SESSION_GROUP_STORE, order: [] }, "Temp", "g-temp");
-  const afterDeleteEmptyOrder = deleteSessionGroup(storeEmptyOrder, "g-temp");
-  assert.equal("order" in afterDeleteEmptyOrder, false);
-
-  // Persistence round-trip & sanitization of order
-  const mem = makeMemoryStorage();
-  saveSessionGroupStore(mem, store);
-  assert.deepEqual(loadSessionGroupStore(mem), store);
-
-  const dirty = JSON.stringify({
-    groups: [{ id: "g1", name: "Work" }],
-    assignments: { s1: "g1" },
-    order: [" s2 ", "__proto__", "constructor", 42, "s2", "s1"],
+test("loadSessionGroupStore strips legacy order key while preserving groups and assignments, and buildGroupedSessions preserves input order", () => {
+  const legacyPayload = JSON.stringify({
+    groups: [
+      { id: "g1", name: "Work" },
+      { id: "g2", name: "Ops", collapsed: true },
+    ],
+    assignments: { s1: "g1", s3: "g1", s2: "g2" },
+    order: ["s3", "s1", "s4", "s2"],
   });
-  const cleaned = loadSessionGroupStore(makeMemoryStorage({ [SESSION_GROUPS_STORAGE_KEY]: dirty }));
-  assert.deepEqual(cleaned.order, ["s2", "s1"]);
+  const mem = makeMemoryStorage({ [SESSION_GROUPS_STORAGE_KEY]: legacyPayload });
+  const loaded = loadSessionGroupStore(mem);
+  assert.deepEqual(loaded.groups, [
+    { id: "g1", name: "Work" },
+    { id: "g2", name: "Ops", collapsed: true },
+  ]);
+  assert.deepEqual(loaded.assignments, { s1: "g1", s3: "g1", s2: "g2" });
+  assert.equal("order" in loaded, false);
 
-  // loadSessionGroupStore omits order when empty/all-invalid and caps at MAX_SESSION_ASSIGNMENTS
-  const allInvalidOrder = loadSessionGroupStore(makeMemoryStorage({
-    [SESSION_GROUPS_STORAGE_KEY]: JSON.stringify({ groups: [], assignments: {}, order: ["", "__proto__", 42] }),
-  }));
-  assert.equal("order" in allInvalidOrder, false);
-  const overCapOrder = loadSessionGroupStore(makeMemoryStorage({
-    [SESSION_GROUPS_STORAGE_KEY]: JSON.stringify({
-      groups: [],
-      assignments: {},
-      order: Array.from({ length: MAX_SESSION_ASSIGNMENTS + 15 }, (_, i) => `id-${i}`),
-    }),
-  }));
-  assert.equal(overCapOrder.order?.length, MAX_SESSION_ASSIGNMENTS);
-  assert.equal(overCapOrder.order?.[0], "id-0");
+  // Next save strips legacy order cleanly
+  saveSessionGroupStore(mem, loaded);
+  const persisted = JSON.parse(mem.getItem(SESSION_GROUPS_STORAGE_KEY) ?? "{}") as Record<string, unknown>;
+  assert.equal("order" in persisted, false);
 
-  // Head-retaining cap: visible sessions stay at head when non-visible history exceeds MAX_SESSION_ASSIGNMENTS
-  const hugeOrder = Array.from({ length: MAX_SESSION_ASSIGNMENTS + 20 }, (_, i) => `old-${i}`);
-  const bigStore = { ...store, order: hugeOrder };
-  const afterCap = reorderSession(bigStore, sessions, "s3", "g1", "s2");
-  assert.equal(afterCap.order?.length, MAX_SESSION_ASSIGNMENTS);
-  assert.equal(afterCap.order?.includes("s3"), true);
-  assert.equal(afterCap.order?.indexOf("s3")! < afterCap.order?.indexOf("s2")!, true);
+  // buildGroupedSessions strictly preserves input order within groups and ungrouped
+  const input = Object.freeze([makeSession("s1"), makeSession("s4"), makeSession("s3"), makeSession("s2")]);
+  const view = buildGroupedSessions(input, loaded, null);
+  assert.deepEqual(view.grouped[0].sessions.map((s) => s.sessionId), ["s1", "s3"]);
+  assert.deepEqual(view.grouped[1].sessions.map((s) => s.sessionId), ["s2"]);
+  assert.deepEqual(view.ungrouped.map((s) => s.sessionId), ["s4"]);
 });
 
 test("session title display, normalization, filtering, and group-store removal", () => {
@@ -330,18 +310,42 @@ test("session title display, normalization, filtering, and group-store removal",
   assert.deepEqual(filterSessionList(list, "11223344").map((s) => s.sessionId), ["112233445566"]);
   assert.deepEqual(filterSessionList(list, "nonexistent"), []);
 
-  // removeSessionFromGroupStore removes assignments + order and omits empty order
+  // removeSessionFromGroupStore removes assignments and keeps same-ref no-op when absent
   let store = createSessionGroup(EMPTY_SESSION_GROUP_STORE, "Ops", "g1");
   store = assignSessionToGroup(store, "s1", "g1");
-  store = { ...store, order: ["s1", "s2"] };
   assert.equal(removeSessionFromGroupStore(store, "__proto__"), store);
   assert.equal(removeSessionFromGroupStore(store, "missing"), store);
 
   const afterS1 = removeSessionFromGroupStore(store, "s1");
   assert.equal("s1" in afterS1.assignments, false);
-  assert.deepEqual(afterS1.order, ["s2"]);
+  assert.deepEqual(afterS1.groups, store.groups);
+  assert.equal(removeSessionFromGroupStore(afterS1, "s1"), afterS1);
+});
 
-  const afterS2 = removeSessionFromGroupStore(afterS1, "s2");
-  assert.equal("order" in afterS2, false);
-  assert.deepEqual(afterS2.groups, store.groups);
+test("buildGroupedSessions computes hasRecovering and canonical hasUnread per bucket", () => {
+  let store = createSessionGroup(EMPTY_SESSION_GROUP_STORE, "Ops", "g1");
+  store = createSessionGroup(store, "Idle", "g2");
+  store = assignSessionToGroup(store, "s1", "g1");
+  store = assignSessionToGroup(store, "s2", "g1");
+  store = assignSessionToGroup(store, "s3", "g2");
+  store = assignSessionToGroup(store, "s4", "g2");
+
+  const sessions: BrainSessionSummary[] = [
+    { sessionId: "s1", branchId: "main", runtime: { isStreaming: true, recovering: false }, summary: { hasOpenToolCall: true } },
+    { sessionId: "s2", branchId: "main", runtime: { isStreaming: false, recovering: true } },
+    { sessionId: "s3", branchId: "main", runtime: { isStreaming: false, recovering: false } },
+    { sessionId: "s4", branchId: "main", runtime: { isStreaming: true, recovering: false } },
+  ];
+
+  // s3 is unread (inactive, not streaming); s4 is streaming so NOT counted as unread
+  const view = buildGroupedSessions(sessions, store, "s1", new Set(["s1", "s3", "s4"]));
+  assert.equal(view.grouped[0].hasActive, true);
+  assert.equal(view.grouped[0].hasStreaming, true);
+  assert.equal(view.grouped[0].hasRecovering, true);
+  assert.equal(view.grouped[0].hasUnread, false);
+
+  assert.equal(view.grouped[1].hasActive, false);
+  assert.equal(view.grouped[1].hasStreaming, true);
+  assert.equal(view.grouped[1].hasRecovering, false);
+  assert.equal(view.grouped[1].hasUnread, true);
 });
