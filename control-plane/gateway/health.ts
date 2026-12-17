@@ -1,3 +1,4 @@
+import { CURRENT_NODE_CAPABILITIES, type NodeVersionAssessment } from "./agent-release.ts";
 import type { NodeConfig } from "./node-client.ts";
 
 function formatUptime(sec: number): string {
@@ -9,30 +10,68 @@ function formatUptime(sec: number): string {
   if (h > 0) return `${h}h${m}m`;
   return `${m}m${s % 60}s`;
 }
-const CORE_V1_CAPABILITIES = [
-  "bg-io-v1",
-  "text-encoding-v1",
-  "persistent-results-v1",
-  "mutation-queue-v1",
-  "exec-argv-v1",
-  "journal-epoch-v1",
-] as const;
 
-export function healthBlock(n: NodeConfig, h: any): string[] {
+function missingCapabilityHint(nodeName: string, h: any, versionStatus?: NodeVersionAssessment): string {
+  if (versionStatus?.unsupportedPlatform) {
+    return `unsupported platform ${h.os ?? "?"}/${h.arch ?? "?"}`;
+  }
+  if (versionStatus?.state === "rebuild_required") {
+    return "rebuild local binary with bash node-agent/build-all.sh before node_update";
+  }
+  if (versionStatus?.upgradeBlockedReason === "node_allowlist_mode") {
+    return "node runs in --allowlist mode; replace binary manually";
+  }
+  if (versionStatus?.upgradeBlockedReason === "missing_update_signature") {
+    return "sign local binary (.sig) before node_update";
+  }
+  if (versionStatus?.upgradeBlockedReason === "local_resources_disabled") {
+    return "local node_update is disabled on this host";
+  }
+  if (versionStatus?.state === "no_local_binary") {
+    return `build ${h.os ?? "?"}/${h.arch ?? "?"} binary with bash node-agent/build-all.sh`;
+  }
+  return `run node_update({ node: "${nodeName}" })`;
+}
+
+export function healthBlock(n: NodeConfig, h: any, versionStatus?: NodeVersionAssessment): string[] {
   const mode = h.mode === "allowlist" ? `allowlist(${h.allowlistCount ?? 0})` : (h.mode ?? "?");
   const warning = n.transport === "legacy-http" || (n.allowInsecureHttp === true && n.transport !== "tailscale")
     ? " ⚠️ legacy 明文 HTTP"
     : "";
+  const buildSeqPart =
+    typeof h.buildSeq === "number" && Number.isSafeInteger(h.buildSeq) && h.buildSeq > 0
+      ? ` #${h.buildSeq}`
+      : "";
   const caps = Array.isArray(h.capabilities) ? h.capabilities.map((c: unknown) => String(c)) : [];
-  const missing = CORE_V1_CAPABILITIES.filter((cap) => !caps.includes(cap));
-  const capSummary = missing.length > 0
-    ? `   ⚠️ missing capabilities: ${missing.join(", ")} (run node_update({ node: "${n.name}" }))`
-    : `   capabilities(${caps.length}): ${caps.join(", ")}`;
+  const missing = versionStatus
+    ? versionStatus.missingCapabilities
+    : CURRENT_NODE_CAPABILITIES.filter((cap) => !caps.includes(cap));
   const lines = [
-    `✅ ${n.name} — ${h.hostname} (v${h.version ?? "?"})`,
+    `✅ ${n.name} — ${h.hostname} (v${h.version ?? "?"}${buildSeqPart})`,
     `   ${h.os ?? "?"}/${h.arch ?? "?"} · ${mode} · up ${formatUptime(h.uptime)} · ${n.url}${warning}`,
-    capSummary,
+    `   capabilities(${caps.length}): ${caps.join(", ")}`,
   ];
+  if (missing.length > 0) {
+    lines.push(`   ⚠️ missing capabilities: ${missing.join(", ")} (${missingCapabilityHint(n.name, h, versionStatus)})`);
+  }
+  if (versionStatus && versionStatus.state !== "up_to_date") {
+    if (versionStatus.state === "ahead_of_controller") {
+      lines.push(`   ℹ️ version: ${versionStatus.reason}`);
+    } else if (versionStatus.state === "outdated") {
+      const actionNote = versionStatus.canUpgrade
+        ? ` — run node_update({ node: "${n.name}" })`
+        : versionStatus.upgradeBlockedReason === "node_allowlist_mode"
+          ? " (blocked: node in --allowlist mode)"
+          : versionStatus.upgradeBlockedReason === "missing_update_signature"
+            ? " (blocked: missing valid .sig sidecar for update-signature-v3)"
+            : versionStatus.upgradeBlockedReason === "local_resources_disabled"
+              ? " (local node_update disabled on this host)"
+              : "";
+      lines.push(`   ⚠️ version: ${versionStatus.reason}${actionNote}`);
+    } else if (versionStatus.state === "rebuild_required" || versionStatus.state === "no_local_binary" || versionStatus.state === "unknown") {
+      lines.push(`   ⚠️ version: ${versionStatus.reason}`);
+    }
+  }
   const lane = h.mutationLane && typeof h.mutationLane === "object" ? h.mutationLane : undefined;
   const runningBgCount = typeof h.runningBgCount === "number" ? h.runningBgCount : undefined;
   if (lane || runningBgCount !== undefined) {

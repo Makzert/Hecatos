@@ -578,3 +578,64 @@ func TestApplyUnixDefaultUTF8Locale(t *testing.T) {
 	}
 }
 
+func TestEmbeddedBaseVersionAndBuildMetadata(t *testing.T) {
+	// Match sign-update.mjs & build-all.sh/deploy.sh: strip at most one optional \r?\n,
+	// rejecting extra blank lines, bare CR, surrounding spaces, or prerelease/build suffixes.
+	base := embeddedBaseVersion
+	if trimmedLF, hadLF := strings.CutSuffix(base, "\n"); hadLF {
+		base = strings.TrimSuffix(trimmedLF, "\r")
+	}
+	if base == "" {
+		t.Fatal("embedded VERSION file must not be empty")
+	}
+	if strings.ContainsAny(base, "-+\r\n \t") {
+		t.Fatalf("embedded VERSION %q must be a strict single-line X.Y.Z base triplet", embeddedBaseVersion)
+	}
+	if _, err := parseSemverTriplet(base); err != nil {
+		t.Fatalf("embedded VERSION %q is not valid semver: %v", base, err)
+	}
+	if version != base {
+		t.Fatalf("default package version = %q, want embedded VERSION %q", version, base)
+	}
+
+	// 1. Empty ldVersion falls back to trimmed embedded VERSION (LF and CRLF).
+	v, seq := resolveBuildMetadata("0.5.1\r\n", "", "0", "")
+	if v != "0.5.1" || seq != "0" {
+		t.Fatalf("empty ldVersion fallback = (%q, %q), want (0.5.1, 0)", v, seq)
+	}
+
+	// 2. Explicit ldVersion wins over embedded VERSION.
+	v, seq = resolveBuildMetadata("0.5.1\n", "0.5.1-abc1234", "42", "")
+	if v != "0.5.1-abc1234" || seq != "42" {
+		t.Fatalf("explicit ldVersion = (%q, %q), want (0.5.1-abc1234, 42)", v, seq)
+	}
+
+	// 3. Valid buildStamp overrides ldVersion/ldBuildSeq.
+	v, seq = resolveBuildMetadata("0.5.1\n", "0.4.0", "1", "hecatos-build-meta|0.6.0-rel|99|end")
+	if v != "0.6.0-rel" || seq != "99" {
+		t.Fatalf("buildStamp override = (%q, %q), want (0.6.0-rel, 99)", v, seq)
+	}
+
+	// 4. Whitespace ldVersion and empty embeddedBase MUST fail closed (never silently fall back to hardcoded string).
+	v, _ = resolveBuildMetadata("0.5.1\n", "   ", "0", "")
+	if v != "   " {
+		t.Fatalf("whitespace ldVersion was silently masked to %q", v)
+	}
+	v, _ = resolveBuildMetadata("   \n", "", "0", "")
+	if v != "" {
+		t.Fatalf("empty embeddedBase was silently masked to %q", v)
+	}
+
+	// 5. handleHealth exposes integer buildSeq (0 on dev builds, positive int when injected).
+	h := handleHealth(&config{}, time.Now())
+	if gotSeq, ok := h["buildSeq"].(int64); !ok || gotSeq != 0 {
+		t.Fatalf("default handleHealth buildSeq = %#v, want int64(0)", h["buildSeq"])
+	}
+	origSeq := buildSeq
+	buildSeq = "1765950000"
+	defer func() { buildSeq = origSeq }()
+	h2 := handleHealth(&config{}, time.Now())
+	if gotSeq, ok := h2["buildSeq"].(int64); !ok || gotSeq != 1765950000 {
+		t.Fatalf("injected handleHealth buildSeq = %#v, want int64(1765950000)", h2["buildSeq"])
+	}
+}

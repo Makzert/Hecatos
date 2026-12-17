@@ -302,6 +302,7 @@ test("node_update tool forwards offline .sig v3 envelope, respects explicit para
   const updatePayloads: any[] = [];
   let healthStep = 0;
   let versionCounter = 1;
+  let installedSha = "0".repeat(64);
   let nextSeq = 1;
   const srv = http.createServer(async (req, res) => {
     const chunks: Buffer[] = [];
@@ -323,7 +324,7 @@ test("node_update tool forwards offline .sig v3 envelope, respects explicit para
         version: curVer,
         uptime: healthStep,
         instanceId: `inst-${versionCounter}`,
-        binarySha256: versionCounter > 1 ? binSha : "0".repeat(64),
+        binarySha256: installedSha,
         capabilities: [],
       }));
       return;
@@ -350,6 +351,7 @@ test("node_update tool forwards offline .sig v3 envelope, respects explicit para
     }
     if (req.url === "/update") {
       updatePayloads.push(body);
+      if (typeof body.sha256 === "string") installedSha = body.sha256;
       versionCounter++;
       res.writeHead(200, { "content-type": "application/json" });
       res.end(JSON.stringify({ ok: true, version: `${versionCounter}.0.0` }));
@@ -394,12 +396,35 @@ test("node_update tool forwards offline .sig v3 envelope, respects explicit para
   assert.equal(resUnsigned.isError, false, JSON.stringify(resUnsigned.content));
   assert.deepEqual(updatePayloads[0], { path: updatePayloads[0].path, sha256: binSha });
 
-  // 2. Offline .sig JSON envelope is picked up and forwards signature + version + buildSeq
+  // 1c. Idempotent SHA-256 short-circuit: repeating node_update with the already-installed binary skips upload & /update,
+  //     HECATOS_UPDATE_SIGNING_KEY still fails closed BEFORE short-circuit, and force: true overrides short-circuit.
+  const payloadsAfterFirst = updatePayloads.length;
+  process.env.HECATOS_UPDATE_SIGNING_KEY = seedB64;
+  const blockedOnSameSha = await tools.node_update.execute("tc-upd-key-same-sha", { node: "n1" }, undefined, undefined, ctx);
+  assert.equal(blockedOnSameSha.isError, true);
+  assert.match(String((blockedOnSameSha.content[0] as any)?.text ?? ""), /Online gateway update signing has been removed/);
+  delete process.env.HECATOS_UPDATE_SIGNING_KEY;
+
+  const skippedRes = await tools.node_update.execute("tc-upd-noop", { node: "n1" }, undefined, undefined, ctx);
+  assert.equal(skippedRes.isError, false, JSON.stringify(skippedRes.content));
+  assert.equal(skippedRes.details.updateStatus, "up_to_date");
+  assert.equal(skippedRes.details.skipped, true);
+  assert.equal(updatePayloads.length, payloadsAfterFirst, "up_to_date short-circuit must not call /update");
+
+  const forcedRes = await tools.node_update.execute("tc-upd-force", { node: "n1", force: true }, undefined, undefined, ctx);
+  assert.equal(forcedRes.isError, false, JSON.stringify(forcedRes.content));
+  assert.equal(forcedRes.details.updateStatus, "verified");
+  assert.equal(updatePayloads.length, payloadsAfterFirst + 1, "force: true must reinstall even when binarySha256 matches");
+
+  // 2. Offline .sig JSON envelope is picked up and forwards signature + version + buildSeq (new payload bytes)
+  const sidecarBinBytes = Buffer.from("fake-node-agent-payload-v3-sidecar");
+  const sidecarBinSha = createHash("sha256").update(sidecarBinBytes).digest("hex");
+  await writeFile(binPath, sidecarBinBytes);
   const buildSeq = 1733500010;
   const targetVer = "2.1.0";
   const sidecarSig = sign(
     null,
-    Buffer.from(`${NODE_UPDATE_SIGNATURE_PREFIX}${binSha}\nlinux/amd64\n${targetVer}\n${buildSeq}`, "utf8"),
+    Buffer.from(`${NODE_UPDATE_SIGNATURE_PREFIX}${sidecarBinSha}\nlinux/amd64\n${targetVer}\n${buildSeq}`, "utf8"),
     privateKey,
   ).toString("base64");
   await writeFile(sigPath, JSON.stringify({
@@ -407,16 +432,19 @@ test("node_update tool forwards offline .sig v3 envelope, respects explicit para
     buildSeq,
     os: "linux",
     arch: "amd64",
-    sha256: binSha,
+    sha256: sidecarBinSha,
     signature: sidecarSig,
   }));
   const resSidecar = await tools.node_update.execute("tc-upd-2", { node: "n1" }, undefined, undefined, ctx);
   assert.equal(resSidecar.isError, false, JSON.stringify(resSidecar.content));
-  assert.equal(updatePayloads[1].signature, sidecarSig);
-  assert.equal(updatePayloads[1].targetVersion, targetVer);
-  assert.equal(updatePayloads[1].targetBuildSeq, buildSeq);
+  const sidecarPayload = updatePayloads.at(-1);
+  assert.equal(sidecarPayload.signature, sidecarSig);
+  assert.equal(sidecarPayload.targetVersion, targetVer);
+  assert.equal(sidecarPayload.targetBuildSeq, buildSeq);
 
-  // 3. Explicit params override .sig sidecar
+  // 3. Explicit params override .sig sidecar (new payload bytes)
+  const explicitBinBytes = Buffer.from("fake-node-agent-payload-v3-explicit");
+  await writeFile(binPath, explicitBinBytes);
   const resExplicit = await tools.node_update.execute(
     "tc-upd-3",
     { node: "n1", binaryPath: binPath, signature: "param-sig-override", targetVersion: " 3.5.0-rc1 ", targetBuildSeq: 777 },
@@ -425,9 +453,10 @@ test("node_update tool forwards offline .sig v3 envelope, respects explicit para
     ctx,
   );
   assert.equal(resExplicit.isError, false, JSON.stringify(resExplicit.content));
-  assert.equal(updatePayloads[2].signature, "param-sig-override");
-  assert.equal(updatePayloads[2].targetVersion, "3.5.0-rc1");
-  assert.equal(updatePayloads[2].targetBuildSeq, 777);
+  const explicitPayload = updatePayloads.at(-1);
+  assert.equal(explicitPayload.signature, "param-sig-override");
+  assert.equal(explicitPayload.targetVersion, "3.5.0-rc1");
+  assert.equal(explicitPayload.targetBuildSeq, 777);
 
   // 4. Negative parameter / symlink checks fail before /update
   const payloadsBeforeNeg = updatePayloads.length;

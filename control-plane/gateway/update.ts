@@ -224,17 +224,21 @@ async function readMatchingSidecarMetadata(
   return { targetVersion, targetBuildSeq, signature, sigPath };
 }
 
+export function assertOnlineUpdateSigningDisabled(): void {
+  if (process.env.HECATOS_UPDATE_SIGNING_KEY?.trim() || process.env.HECATOS_UPDATE_SIGNING_KEY_FILE?.trim()) {
+    throw new Error(
+      "Online gateway update signing has been removed for security; unset HECATOS_UPDATE_SIGNING_KEY / HECATOS_UPDATE_SIGNING_KEY_FILE and provide an offline .sig sidecar",
+    );
+  }
+}
+
 export async function resolveNodeUpdateSignature(
   localPath: string,
   sha256Hex: string,
   targetMeta: NodeUpdateTarget,
   explicitParams?: ExplicitNodeUpdateParams,
 ): Promise<ResolvedNodeUpdateSignature | undefined> {
-  if (process.env.HECATOS_UPDATE_SIGNING_KEY?.trim() || process.env.HECATOS_UPDATE_SIGNING_KEY_FILE?.trim()) {
-    throw new Error(
-      "Online gateway update signing has been removed for security; unset HECATOS_UPDATE_SIGNING_KEY / HECATOS_UPDATE_SIGNING_KEY_FILE and provide an offline .sig sidecar",
-    );
-  }
+  assertOnlineUpdateSigningDisabled();
   const caps = Array.isArray(targetMeta.capabilities) ? targetMeta.capabilities : [];
   const wantsV3 = caps.includes("update-signature-v3");
 

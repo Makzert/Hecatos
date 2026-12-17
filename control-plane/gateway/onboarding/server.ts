@@ -1,9 +1,9 @@
-import { createReadStream, existsSync, readFileSync } from "node:fs";
-import { stat as statAsync } from "node:fs/promises";
+import { constants as fsConstants, existsSync, readFileSync } from "node:fs";
+import { lstat as lstatAsync, open as openAsync } from "node:fs/promises";
 import http from "node:http";
 import https from "node:https";
 import { join } from "node:path";
-import { sha256File } from "../local-files.ts";
+import { cachedSha256File } from "../local-files.ts";
 import { isValidDnsHostname, validateNodeTransport, type NodeConfig, type NodeTransport } from "../node-client.ts";
 import { loadConfig } from "../nodes-config.ts";
 import { bootstrapAgentDir, getBootstrapConfig, isInviteExpired, mutateConfig, type BootstrapConfig } from "./config.ts";
@@ -54,13 +54,6 @@ const PLATFORM_BINARIES = [
   { name: "node-agent-windows-arm64.exe", placeholder: "SHA256_WINDOWS_ARM64" },
 ] as const;
 
-interface BinaryShaCacheEntry {
-  size: bigint;
-  mtimeNs: bigint;
-  sha256: string;
-}
-
-const MAX_BINARY_SHA_CACHE = 256;
 const AWS_IPV6_IMDS_OCTETS = Buffer.from("fd000ec2000000000000000000000254", "hex");
 const TAILSCALE_QUAD100_IPV6_OCTETS = Buffer.from("fd7a115ca1e000000000000000000053", "hex");
 
@@ -414,29 +407,10 @@ export function createOnboarding(defaultOptions: CreateOnboardingOptions = {}) {
   let generation = 0;
   let starting: Promise<void> | null = null;
   let startingServer: http.Server | https.Server | null = null;
-  const binaryShaCache = new Map<string, BinaryShaCacheEntry>();
 
   async function computeBinarySha256(file: string): Promise<string> {
-    try {
-      const st = await statAsync(file, { bigint: true });
-      if (!st.isFile()) {
-        binaryShaCache.delete(file);
-        return "";
-      }
-      const cached = binaryShaCache.get(file);
-      if (cached && cached.size === st.size && cached.mtimeNs === st.mtimeNs) {
-        return cached.sha256;
-      }
-      const digest = await sha256File(file);
-      if (binaryShaCache.size >= MAX_BINARY_SHA_CACHE && !binaryShaCache.has(file)) {
-        binaryShaCache.clear();
-      }
-      binaryShaCache.set(file, { size: st.size, mtimeNs: st.mtimeNs, sha256: digest });
-      return digest;
-    } catch {
-      binaryShaCache.delete(file);
-      return "";
-    }
+    const info = await cachedSha256File(file, { followSymlinks: false });
+    return info?.sha256 ?? "";
   }
 
   interface InviteRateState {
@@ -638,17 +612,36 @@ export function createOnboarding(defaultOptions: CreateOnboardingOptions = {}) {
             return;
           }
           const file = join(agentDir, name);
-          let fileStat;
+          const hasNoFollow = typeof fsConstants.O_NOFOLLOW === "number" && fsConstants.O_NOFOLLOW !== 0;
+          const openFlags = fsConstants.O_RDONLY | (hasNoFollow ? fsConstants.O_NOFOLLOW : 0);
+          let fh: Awaited<ReturnType<typeof openAsync>> | undefined;
+          let fileSize: bigint;
           try {
-            fileStat = await statAsync(file);
-            if (!fileStat.isFile()) throw new Error("not a file");
+            fh = await openAsync(file, openFlags);
+            const st = await fh.stat({ bigint: true });
+            if (!st.isFile()) throw new Error("not a file");
+            if (!hasNoFollow) {
+              const ls = await lstatAsync(file, { bigint: true });
+              if (!ls.isFile() || ls.dev !== st.dev || ls.ino !== st.ino) {
+                throw new Error("symlink is not permitted");
+              }
+            }
+            fileSize = st.size;
           } catch {
+            await fh?.close().catch(() => {});
             res.writeHead(404, { "content-type": "application/json" });
             res.end(JSON.stringify({ error: `not built: ${name} (run build-all.sh)` }));
             return;
           }
-          res.writeHead(200, { "content-type": "application/octet-stream", "content-length": String(fileStat.size) });
-          const stream = createReadStream(file);
+          let stream: ReturnType<typeof fh.createReadStream>;
+          try {
+            res.writeHead(200, { "content-type": "application/octet-stream", "content-length": fileSize.toString() });
+            stream = fh.createReadStream({ autoClose: true });
+          } catch {
+            await fh.close().catch(() => {});
+            if (!res.writableEnded) res.destroy();
+            return;
+          }
           res.on("close", () => {
             if (!stream.destroyed) stream.destroy();
           });

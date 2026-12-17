@@ -2,6 +2,12 @@ import { randomBytes } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { NetworkInterfaceInfo } from "node:os";
 import { dirname } from "node:path";
+import {
+  evaluateNodeVersionStatus,
+  inspectControllerAgentRelease,
+  serializeControllerRelease,
+} from "./agent-release.ts";
+import { normalizeQueueWaitMs } from "./execution-policy.ts";
 import type { McpToggleController } from "./mcp-config.ts";
 import type { McpGatewayHandler } from "./mcp-server.ts";
 import { callNodeHostReconcileProbe, isTailscaleHostname } from "./node-client.ts";
@@ -313,6 +319,9 @@ export async function handleSharedGatewayRoutes(ctx: SharedGatewayRouteContext):
   if (request.method === "GET" && url.pathname === "/nodes") {
     const probe = url.searchParams.get("probe") === "1" || url.searchParams.get("probe") === "true";
     const cfg = loadConfig();
+    const release = probe
+      ? await inspectControllerAgentRelease(cfg, { allowLocalResources: mcpController.allowLocalResources })
+      : undefined;
     const nodes = await Promise.all(
       cfg.nodes.map(async (node) => {
         const safeNode = {
@@ -325,7 +334,10 @@ export async function handleSharedGatewayRoutes(ctx: SharedGatewayRouteContext):
         if (!probe) return safeNode;
         try {
           const health = await callNodeHostReconcileProbe(node, "/health", {}, 2500);
-          return { ...safeNode, online: true, health };
+          const versionStatus = release
+            ? evaluateNodeVersionStatus(health, release, { allowLocalResources: mcpController.allowLocalResources })
+            : undefined;
+          return { ...safeNode, online: true, health, ...(versionStatus ? { versionStatus } : {}) };
         } catch (error) {
           return {
             ...safeNode,
@@ -335,7 +347,372 @@ export async function handleSharedGatewayRoutes(ctx: SharedGatewayRouteContext):
         }
       }),
     );
-    send(200, { nodes });
+    send(
+      200,
+      release
+        ? { nodes, controllerRelease: serializeControllerRelease(release, mcpController.allowLocalResources) }
+        : { nodes },
+    );
+    return true;
+  }
+
+  if (request.method === "POST" && url.pathname === "/nodes/upgrade") {
+    const input = await readJsonObject(request, send);
+    if (!input) return true;
+    if (ensureMcpSynced) await ensureMcpSynced();
+    if (!mcpController.allowLocalResources) {
+      send(403, {
+        error: "managed_local_resource_unsupported",
+        message: "Local host resources (node_update / /nodes/upgrade) are not enabled on this host.",
+      });
+      return true;
+    }
+
+    const all = input.all === true;
+    if (input.all !== undefined && typeof input.all !== "boolean") {
+      send(400, { error: "all must be a boolean when provided" });
+      return true;
+    }
+    if (input.force !== undefined && typeof input.force !== "boolean") {
+      send(400, { error: "force must be a boolean when provided" });
+      return true;
+    }
+    if (input.dryRun !== undefined && typeof input.dryRun !== "boolean") {
+      send(400, { error: "dryRun must be a boolean when provided" });
+      return true;
+    }
+    if (input.stopOnError !== undefined && typeof input.stopOnError !== "boolean") {
+      send(400, { error: "stopOnError must be a boolean when provided" });
+      return true;
+    }
+    let queueWaitMs: number | undefined;
+    if (input.queueWaitMs !== undefined) {
+      if (typeof input.queueWaitMs !== "number" || !Number.isFinite(input.queueWaitMs) || input.queueWaitMs < 0 || input.queueWaitMs > 25_000) {
+        send(400, { error: "queueWaitMs must be a number between 0 and 25000" });
+        return true;
+      }
+      queueWaitMs = normalizeQueueWaitMs(input.queueWaitMs);
+    }
+
+    const hasNodesParam = input.nodes !== undefined;
+    if (all && hasNodesParam) {
+      send(400, { error: "all and nodes cannot be combined" });
+      return true;
+    }
+    if (!all && !hasNodesParam) {
+      send(400, { error: "specify either all: true or a non-empty nodes array" });
+      return true;
+    }
+
+    const cfg = loadConfig();
+    const configuredByName = new Map(cfg.nodes.map((n) => [n.name, n] as const));
+    let targetNodes = cfg.nodes;
+    if (hasNodesParam) {
+      if (!Array.isArray(input.nodes) || input.nodes.length === 0) {
+        send(400, { error: "nodes must be a non-empty array of node names" });
+        return true;
+      }
+      const seen = new Set<string>();
+      const resolvedTargets = [];
+      for (const rawName of input.nodes) {
+        if (typeof rawName !== "string" || !rawName.trim()) {
+          send(400, { error: "nodes must contain non-empty node name strings" });
+          return true;
+        }
+        const name = rawName.trim();
+        if (seen.has(name)) {
+          send(400, { error: `duplicate node name in request: ${name}` });
+          return true;
+        }
+        seen.add(name);
+        const found = configuredByName.get(name);
+        if (!found) {
+          send(400, { error: `Unknown node "${name}"` });
+          return true;
+        }
+        resolvedTargets.push(found);
+      }
+      targetNodes = resolvedTargets;
+    }
+
+    const force = input.force === true;
+    const dryRun = input.dryRun === true;
+    const stopOnError = input.stopOnError === true;
+
+    const reqAbort = new AbortController();
+    const socket = request.socket;
+    const onDisconnect = () => {
+      if (!response.writableEnded) reqAbort.abort(new Error("client disconnected"));
+    };
+    request.once("aborted", onDisconnect);
+    response.once("close", onDisconnect);
+    socket?.once("close", onDisconnect);
+
+    try {
+      if (response.destroyed || (request.destroyed && !request.complete) || socket?.destroyed) {
+        reqAbort.abort(new Error("client disconnected"));
+        return true;
+      }
+      const release = await inspectControllerAgentRelease(cfg, { allowLocalResources: true });
+      const serializedRelease = serializeControllerRelease(release, true);
+
+      const probed = await Promise.all(
+        targetNodes.map(async (node) => {
+          try {
+            const health = await callNodeHostReconcileProbe(node, "/health", {}, 4_000);
+            const versionStatus = evaluateNodeVersionStatus(health, release, { allowLocalResources: true });
+            return { node, online: true as const, health, versionStatus };
+          } catch (error) {
+            return {
+              node,
+              online: false as const,
+              error: error instanceof Error ? error.message : String(error),
+            };
+          }
+        }),
+      );
+
+      type UpgradeNodeOutcome = {
+        node: string;
+        status:
+          | "upgraded"
+          | "would_upgrade"
+          | "up_to_date"
+          | "offline"
+          | "unsupported_platform"
+          | "no_local_binary"
+          | "blocked_allowlist"
+          | "blocked_missing_signature"
+          | "rebuild_required"
+          | "skipped_ahead"
+          | "skipped_unknown"
+          | "skipped_stopped"
+          | "skipped_aborted"
+          | "failed";
+        previousVersion?: string;
+        version?: string;
+        targetVersion?: string;
+        sha256?: string;
+        queuedMs?: number;
+        updateStatus?: string;
+        reason?: string;
+        error?: string;
+      };
+
+      const results: UpgradeNodeOutcome[] = [];
+      const summary = {
+        total: targetNodes.length,
+        upgraded: 0,
+        upToDate: 0,
+        skipped: 0,
+        failed: 0,
+        ...(dryRun ? { wouldUpgrade: 0 } : {}),
+      };
+
+      let haltedByError = false;
+
+      for (const item of probed) {
+        const name = item.node.name;
+        if (haltedByError) {
+          summary.skipped++;
+          results.push({ node: name, status: "skipped_stopped", reason: "skipped after earlier failure (stopOnError)" });
+          continue;
+        }
+        if (reqAbort.signal.aborted) {
+          summary.skipped++;
+          results.push({ node: name, status: "skipped_aborted", reason: "client disconnected" });
+          continue;
+        }
+        if (!item.online) {
+          summary.failed++;
+          results.push({ node: name, status: "offline", error: item.error });
+          if (stopOnError && !dryRun) haltedByError = true;
+          continue;
+        }
+
+        const vs = item.versionStatus;
+        if (vs.unsupportedPlatform) {
+          summary.failed++;
+          results.push({ node: name, status: "unsupported_platform", version: vs.nodeVersion, error: vs.reason });
+          if (stopOnError && !dryRun) haltedByError = true;
+          continue;
+        }
+        if (vs.state === "no_local_binary") {
+          summary.failed++;
+          results.push({ node: name, status: "no_local_binary", version: vs.nodeVersion, error: vs.reason });
+          if (stopOnError && !dryRun) haltedByError = true;
+          continue;
+        }
+        if (vs.state === "rebuild_required" && !force) {
+          summary.skipped++;
+          results.push({ node: name, status: "rebuild_required", version: vs.nodeVersion, reason: vs.reason });
+          continue;
+        }
+        if (vs.state === "up_to_date" && !force) {
+          summary.upToDate++;
+          results.push({
+            node: name,
+            status: "up_to_date",
+            version: vs.nodeVersion,
+            ...(vs.nodeSha256 ? { sha256: vs.nodeSha256 } : {}),
+            reason: vs.reason,
+          });
+          continue;
+        }
+        if (vs.state === "ahead_of_controller" && !force) {
+          summary.skipped++;
+          results.push({
+            node: name,
+            status: "skipped_ahead",
+            version: vs.nodeVersion,
+            ...(vs.targetVersion ? { targetVersion: vs.targetVersion } : {}),
+            reason: vs.reason,
+          });
+          continue;
+        }
+        if (vs.state === "unknown" && !force) {
+          summary.skipped++;
+          results.push({
+            node: name,
+            status: "skipped_unknown",
+            version: vs.nodeVersion,
+            reason: vs.reason,
+          });
+          continue;
+        }
+        if (item.health?.mode === "allowlist") {
+          if (dryRun) {
+            summary.skipped++;
+            results.push({
+              node: name,
+              status: "blocked_allowlist",
+              version: vs.nodeVersion,
+              reason: "update is not permitted when --allowlist is configured",
+            });
+          } else {
+            summary.failed++;
+            results.push({
+              node: name,
+              status: "blocked_allowlist",
+              version: vs.nodeVersion,
+              error: "update is not permitted when --allowlist is configured",
+            });
+            if (stopOnError) haltedByError = true;
+          }
+          continue;
+        }
+        const nodeCaps = Array.isArray(item.health?.capabilities)
+          ? item.health.capabilities.map((c: unknown) => String(c))
+          : [];
+        const platKey = `${typeof item.health?.os === "string" ? item.health.os.trim() : ""}/${typeof item.health?.arch === "string" ? item.health.arch.trim() : ""}`;
+        const platArtifact = Object.hasOwn(release.artifacts, platKey)
+          ? release.artifacts[platKey as keyof typeof release.artifacts]
+          : undefined;
+        const missingSig =
+          vs.upgradeBlockedReason === "missing_update_signature" ||
+          (nodeCaps.includes("update-signature-v3") && !platArtifact?.signed);
+        if (missingSig) {
+          const msg = "target node enforces update-signature-v3 but no valid matching .sig sidecar was found";
+          if (dryRun) {
+            summary.skipped++;
+            results.push({ node: name, status: "blocked_missing_signature", version: vs.nodeVersion, reason: msg });
+          } else {
+            summary.failed++;
+            results.push({ node: name, status: "blocked_missing_signature", version: vs.nodeVersion, error: msg });
+            if (stopOnError) haltedByError = true;
+          }
+          continue;
+        }
+
+        if (dryRun) {
+          summary.wouldUpgrade = (summary.wouldUpgrade ?? 0) + 1;
+          results.push({
+            node: name,
+            status: "would_upgrade",
+            previousVersion: vs.nodeVersion,
+            ...(vs.targetVersion ? { targetVersion: vs.targetVersion } : {}),
+            ...(vs.targetSha256 ? { sha256: vs.targetSha256 } : {}),
+            reason: vs.reason,
+          });
+          continue;
+        }
+
+        try {
+          const toolRes = await mcpHandler.executeInternalTool(
+            "node_update",
+            {
+              node: name,
+              ...(force ? { force: true } : {}),
+              ...(queueWaitMs !== undefined ? { queueWaitMs } : {}),
+            },
+            reqAbort.signal,
+          );
+          const details = (toolRes.details && typeof toolRes.details === "object" ? toolRes.details : {}) as Record<string, any>;
+          const text = Array.isArray(toolRes.content)
+            ? toolRes.content.map((c: any) => (typeof c?.text === "string" ? c.text : "")).filter(Boolean).join("\n")
+            : "";
+          if (toolRes.isError) {
+            summary.failed++;
+            results.push({
+              node: name,
+              status: "failed",
+              previousVersion: vs.nodeVersion,
+              ...(typeof details.updateStatus === "string" ? { updateStatus: details.updateStatus } : {}),
+              error: text || "node_update failed",
+            });
+            if (stopOnError) haltedByError = true;
+          } else if (details.updateStatus === "up_to_date") {
+            summary.upToDate++;
+            results.push({
+              node: name,
+              status: "up_to_date",
+              version: typeof details.version === "string" ? details.version : vs.nodeVersion,
+              ...(typeof details.sha256 === "string" ? { sha256: details.sha256 } : {}),
+              reason: "already running target binary",
+            });
+          } else {
+            summary.upgraded++;
+            results.push({
+              node: name,
+              status: "upgraded",
+              previousVersion: typeof details.previousVersion === "string" ? details.previousVersion : vs.nodeVersion,
+              version: typeof details.version === "string" ? details.version : vs.targetVersion,
+              ...(typeof details.sha256 === "string" ? { sha256: details.sha256 } : {}),
+              ...(typeof details.queuedMs === "number" ? { queuedMs: details.queuedMs } : {}),
+              updateStatus: typeof details.updateStatus === "string" ? details.updateStatus : "verified",
+            });
+          }
+        } catch (error) {
+          const code = (error as { code?: unknown })?.code;
+          if (code === "LEADER_NOT_READY" || code === "STAGE_COMMIT_UNAVAILABLE") {
+            throw error;
+          }
+          summary.failed++;
+          results.push({
+            node: name,
+            status: "failed",
+            previousVersion: vs.nodeVersion,
+            ...(code === "NODE_OUTCOME_UNKNOWN" ? { updateStatus: "unknown" } : {}),
+            error: error instanceof Error ? error.message : String(error),
+          });
+          if (stopOnError) haltedByError = true;
+        }
+      }
+
+      if (!response.destroyed && !response.writableEnded) {
+        send(200, {
+          ok: summary.failed === 0,
+          dryRun,
+          controllerRelease: serializedRelease,
+          summary,
+          results,
+        });
+      }
+    } finally {
+      request.off("aborted", onDisconnect);
+      response.off("close", onDisconnect);
+      socket?.off("close", onDisconnect);
+    }
     return true;
   }
 

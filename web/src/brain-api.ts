@@ -107,6 +107,30 @@ export interface BrainProviders {
   supportedApis?: string[];
 }
 
+export type BrainNodeUpdateState =
+  | "up_to_date"
+  | "outdated"
+  | "rebuild_required"
+  | "ahead_of_controller"
+  | "no_local_binary"
+  | "unknown";
+
+export interface BrainNodeVersionStatus {
+  state: BrainNodeUpdateState;
+  nodeVersion: string;
+  nodeBuildSeq?: number;
+  nodeSha256?: string;
+  targetVersion?: string;
+  targetBuildSeq?: number;
+  targetSha256?: string;
+  missingCapabilities: string[];
+  localBuildStale: boolean;
+  canUpgrade: boolean;
+  upgradeBlockedReason?: "local_resources_disabled" | "node_allowlist_mode" | "missing_update_signature";
+  unsupportedPlatform?: boolean;
+  reason: string;
+}
+
 export interface BrainNodeInfo {
   name: string;
   url: string;
@@ -120,9 +144,49 @@ export interface BrainNodeInfo {
     os?: string;
     arch?: string;
     version?: string;
+    buildSeq?: number;
+    binarySha256?: string;
+    capabilities?: string[];
     mode?: string;
     uptime?: number;
   };
+  versionStatus?: BrainNodeVersionStatus;
+}
+
+export interface NodeUpgradeRequest {
+  all?: boolean;
+  nodes?: string[];
+  force?: boolean;
+  dryRun?: boolean;
+  queueWaitMs?: number;
+  stopOnError?: boolean;
+}
+
+export interface NodeUpgradeOutcome {
+  node: string;
+  status: string;
+  previousVersion?: string;
+  version?: string;
+  targetVersion?: string;
+  sha256?: string;
+  queuedMs?: number;
+  updateStatus?: string;
+  reason?: string;
+  error?: string;
+}
+
+export interface NodeUpgradeResponse {
+  ok: boolean;
+  dryRun: boolean;
+  summary: {
+    total: number;
+    upgraded: number;
+    upToDate: number;
+    skipped: number;
+    failed: number;
+    wouldUpgrade?: number;
+  };
+  results: NodeUpgradeOutcome[];
 }
 
 export interface OnboardStatus {
@@ -450,6 +514,9 @@ export class WebBrainClient {
     }
     if (isAuthStatus(res.status)) {
       const error = await parseAuthErrorFromResponse(res);
+      if (res.status === 403 && error.code === "managed_local_resource_unsupported") {
+        throw new WebBrainHttpError(403, error.message, error.code);
+      }
       if (inputAdmission) throw new WebInputNotAdmittedError(error);
       throw error;
     }
@@ -642,6 +709,10 @@ export class WebBrainClient {
   async fetchNodes(probe = true): Promise<BrainNodeInfo[]> {
     const res = await this.jsonRequest<{ nodes: BrainNodeInfo[] }>(`/nodes${probe ? "?probe=1" : ""}`);
     return res.nodes ?? [];
+  }
+
+  async upgradeNodes(input: NodeUpgradeRequest, signal?: AbortSignal): Promise<NodeUpgradeResponse> {
+    return this.jsonRequest<NodeUpgradeResponse>("/nodes/upgrade", input, false, signal, 600_000);
   }
 
   async onboardStatus(): Promise<OnboardStatus> {

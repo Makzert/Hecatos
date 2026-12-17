@@ -106,8 +106,8 @@ func parseSystemdUnit(file string) (bin, tokenFile string) {
 	return "", ""
 }
 
-// parseLaunchdPlist extracts the launchd Label, binary path, and --token-file
-// value from a launchd plist XML document.
+// parseLaunchdPlist extracts the top-level launchd Label, binary path, and
+// --token-file value from ProgramArguments in a launchd plist XML document.
 func parseLaunchdPlist(file string) (label, bin, tokenFile string) {
 	data, err := os.ReadFile(file)
 	if err != nil {
@@ -117,7 +117,9 @@ func parseLaunchdPlist(file string) (label, bin, tokenFile string) {
 	var strs []string
 	var curTag string
 	var curText strings.Builder
-	var lastKey string
+	var topKey string
+	dictDepth := 0
+	arrayDepth := 0
 	for {
 		tok, err := dec.Token()
 		if err != nil {
@@ -126,6 +128,12 @@ func parseLaunchdPlist(file string) (label, bin, tokenFile string) {
 		switch t := tok.(type) {
 		case xml.StartElement:
 			switch t.Name.Local {
+			case "dict":
+				dictDepth++
+				curTag = ""
+			case "array":
+				arrayDepth++
+				curTag = ""
 			case "key", "string":
 				curTag = t.Name.Local
 				curText.Reset()
@@ -138,25 +146,53 @@ func parseLaunchdPlist(file string) (label, bin, tokenFile string) {
 			}
 		case xml.EndElement:
 			val := strings.TrimSpace(curText.String())
-			switch curTag {
+			switch t.Name.Local {
 			case "key":
-				lastKey = val
+				if curTag == "key" && dictDepth == 1 && arrayDepth == 0 {
+					topKey = val
+				}
 			case "string":
-				if lastKey == "Label" && label == "" && val != "" {
-					label = val
-					lastKey = ""
-				} else if val != "" {
-					strs = append(strs, val)
+				if curTag == "string" {
+					if dictDepth == 1 && arrayDepth == 0 {
+						if topKey == "Label" && label == "" && val != "" {
+							label = val
+						}
+						topKey = ""
+					} else if dictDepth == 1 && arrayDepth == 1 && topKey == "ProgramArguments" && val != "" {
+						strs = append(strs, val)
+					}
+				}
+			case "array":
+				if arrayDepth > 0 {
+					arrayDepth--
+				}
+				if dictDepth == 1 && arrayDepth == 0 {
+					topKey = ""
+				}
+			case "dict":
+				if dictDepth > 0 {
+					dictDepth--
+				}
+				if dictDepth == 1 && arrayDepth == 0 {
+					topKey = ""
+				}
+			case "true", "false", "integer", "real", "date", "data":
+				if dictDepth == 1 && arrayDepth == 0 {
+					topKey = ""
 				}
 			}
 			curTag = ""
 		}
 	}
-	for i, s := range strs {
+	for i := 0; i < len(strs); i++ {
+		s := strs[i]
 		switch {
 		case s == "--token-file" && i+1 < len(strs):
 			tokenFile = strs[i+1]
-		case strings.HasSuffix(s, "node-agent") || strings.HasSuffix(s, "node-agent.exe"):
+			i++
+		case strings.HasPrefix(s, "--token-file="):
+			tokenFile = strings.TrimPrefix(s, "--token-file=")
+		case bin == "" && (i == 0 || !strings.HasPrefix(strs[i-1], "-")) && (strings.HasSuffix(s, "node-agent") || strings.HasSuffix(s, "node-agent.exe")):
 			bin = s
 		}
 	}

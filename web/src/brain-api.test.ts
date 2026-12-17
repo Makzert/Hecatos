@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import test from "node:test";
-import { type ConnStatus, normalizeInitialBase, normalizePeerOrigin, WebBrainAuthError, WebBrainClient } from "./brain-api.ts";
+import { type ConnStatus, normalizeInitialBase, normalizePeerOrigin, WebBrainAuthError, WebBrainClient, WebBrainHttpError } from "./brain-api.ts";
 
 test("normalizeInitialBase preserves safe relative paths like /api and rejects malformed bases", () => {
   assert.equal(normalizeInitialBase("/api"), "/api");
@@ -1283,3 +1283,75 @@ test("WebBrainClient.deleteSession sends bodyless DELETE and configureSession su
     globalThis.fetch = originalFetch;
   }
 });
+
+test("WebBrainClient.upgradeNodes posts to /nodes/upgrade and treats 403 managed_local_resource_unsupported as WebBrainHttpError (not auth lockout)", async () => {
+  const originalFetch = globalThis.fetch;
+  let mode: "ok" | "local_disabled" | "forbidden_origin" = "ok";
+  const seenRequests: Array<{ url: string; method?: string; body?: string }> = [];
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/health")) {
+      return new Response(JSON.stringify({ executable: true, activationId: "act-up" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/nodes/upgrade")) {
+      seenRequests.push({ url, method: init?.method, body: typeof init?.body === "string" ? init.body : undefined });
+      if (mode === "local_disabled") {
+        return new Response(
+          JSON.stringify({
+            error: "managed_local_resource_unsupported",
+            message: "Local host resources (node_update / /nodes/upgrade) are not enabled on this host.",
+          }),
+          { status: 403, headers: { "content-type": "application/json" } },
+        );
+      }
+      if (mode === "forbidden_origin") {
+        return new Response(JSON.stringify({ error: "forbidden_origin", message: "Origin blocked" }), {
+          status: 403,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          dryRun: false,
+          summary: { total: 1, upgraded: 1, upToDate: 0, skipped: 0, failed: 0 },
+          results: [{ node: "bogon", status: "upgraded", previousVersion: "0.4.0-old", version: "0.4.1" }],
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    }
+    return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const client = new WebBrainClient({ baseUrl: "http://127.0.0.1:9080", token: "tok" });
+    const okRes = await client.upgradeNodes({ nodes: ["bogon"] });
+    assert.equal(okRes.ok, true);
+    assert.equal(okRes.summary.upgraded, 1);
+    assert.equal(seenRequests[0].method, "POST");
+    assert.deepEqual(JSON.parse(seenRequests[0].body ?? "{}"), { nodes: ["bogon"] });
+
+    mode = "local_disabled";
+    await assert.rejects(
+      () => client.upgradeNodes({ nodes: ["bogon"] }),
+      (err: unknown) =>
+        err instanceof WebBrainHttpError &&
+        !(err instanceof WebBrainAuthError) &&
+        err.status === 403 &&
+        err.code === "managed_local_resource_unsupported",
+    );
+
+    mode = "forbidden_origin";
+    await assert.rejects(
+      () => client.upgradeNodes({ nodes: ["bogon"] }),
+      (err: unknown) => err instanceof WebBrainAuthError && err.status === 403 && err.code === "forbidden_origin",
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+

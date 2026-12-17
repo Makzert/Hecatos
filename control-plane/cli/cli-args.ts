@@ -45,7 +45,8 @@ Options:
 
 Interactive Commands:
   /help                 Show commands
-  /nodes                Probe and list configured Nodes
+  /nodes                Probe and list configured Nodes (with version status)
+  /nodes upgrade ...    Upgrade outdated Nodes ([--dry-run] [--force] [--stop-on-error] --all|<node>...)
   /mcp [status|on|off]  Inspect or hot-toggle Gateway MCP (/mcp) endpoint
   /onboard [cmd]        status | start | stop | invite | revoke <code> | revoke --all
   /models               List available models

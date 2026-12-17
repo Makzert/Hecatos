@@ -474,9 +474,14 @@ func handleHealth(cfg *config, started time.Time) map[string]any {
 		mq = cfg.mutationQueue
 	}
 	runningBgCount, runningBgJobs := runningBgJobsSummary(mq)
+	currentBuildSeq := int64(0)
+	if seq, err := parseBuildSeq(buildSeq); err == nil {
+		currentBuildSeq = seq
+	}
 	return map[string]any{
 		"ok":             true,
 		"version":        version,
+		"buildSeq":       currentBuildSeq,
 		"instanceId":     runningInstanceID,
 		"binarySha256":   runningBinarySHA256,
 		"journalEpoch":   journalEpoch(cfg),

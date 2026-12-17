@@ -13,6 +13,7 @@ import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import test from "node:test";
 import { bgStatusToExecResult, formatBgWatcherMessage } from "./node-gateway.ts";
+import { CURRENT_NODE_CAPABILITIES } from "./gateway/agent-release.ts";
 import {
   requireFileMetadataCapabilities,
   requireTransferCapabilities,
@@ -382,6 +383,20 @@ test("fixtures exercise real gateway consumers: capabilities, unwrapNodeReplay, 
     const cfg = { name: `fixture-${healthPayload.os}`, url: "http://127.0.0.1:19999", token: "fixture-tok" };
     await requireFileMetadataCapabilities(cfg);
     await requireTransferCapabilities(cfg);
+  }
+  // Bidirectional sorted-set lock between Go health fixtures and TS CURRENT_NODE_CAPABILITIES
+  // (excluding platform/config-conditional xattr/ads/pwsh/update-signature capabilities).
+  const PLATFORM_CONDITIONAL_CAPS = new Set(["xattr-preserve-v1", "ads-preserve-v1", "pwsh-v1", "update-signature-v3"]);
+  const expectedSorted = [...CURRENT_NODE_CAPABILITIES].sort();
+  for (const healthPayload of [linuxHealth, winHealth]) {
+    const fixtureCrossPlatform = (healthPayload.capabilities as string[])
+      .filter((c) => !PLATFORM_CONDITIONAL_CAPS.has(c))
+      .sort();
+    assert.deepEqual(
+      fixtureCrossPlatform,
+      expectedSorted,
+      `CURRENT_NODE_CAPABILITIES drifted from ${healthPayload.os} health fixture`,
+    );
   }
 
   // 2. Journal replay fixture -> real unwrapNodeReplay & resultMetadata

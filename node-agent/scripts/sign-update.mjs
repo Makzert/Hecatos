@@ -26,6 +26,21 @@ function isValidSemver(raw) {
   }
   return true;
 }
+
+function readDefaultBaseVersion() {
+  const versionUrl = new URL("../VERSION", import.meta.url);
+  let raw;
+  try {
+    raw = readFileSync(versionUrl, "utf8");
+  } catch (err) {
+    throw new Error(`Unable to read node-agent/VERSION fallback: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  const base = raw.replace(/\r?\n$/, "");
+  if (!/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/.test(base) || !isValidSemver(base)) {
+    throw new Error(`Invalid base version in node-agent/VERSION: ${JSON.stringify(base)}`);
+  }
+  return base;
+}
 const VALID_OS = new Set(["linux", "darwin", "windows"]);
 const VALID_ARCH = new Set(["amd64", "arm64"]);
 const ED25519_PKCS8_PREFIX = Buffer.from("302e020100300506032b657004220420", "hex");
@@ -265,7 +280,7 @@ function verifyCompiledBinaryMetadata(binaryPath, expectedOs, expectedArch, expe
   const expectedStamp = `hecatos-build-meta|${expectedVersion}|${expectedSeqStr}|end`;
   if (rawLdflags !== undefined) {
     const vars = parseLdflagsVars(rawLdflags);
-    const embeddedVer = vars["main.version"] ?? "0.4.0";
+    const embeddedVer = vars["main.version"] ?? readDefaultBaseVersion();
     const embeddedSeq = vars["main.buildSeq"];
     if (!embeddedSeq) {
       throw new Error(`Binary ${binaryPath} -ldflags omits -X main.buildSeq (expected ${expectedSeqStr})`);

@@ -7,3 +7,7 @@
 /node-agent-*-arm64
 /node-agent-*-amd64.exe
 /node-agent-*-arm64.exe
+/node-agent-*.sig
+/manifest.json
+/.build-all.tmp.*
+/.manifest.json.tmp.*

@@ -113,6 +113,15 @@ export interface McpGatewayHandler {
     response: ServerResponse,
     corsHeaders: Record<string, string>,
   ): Promise<void>;
+  /**
+   * Execute an allowlisted internal operator tool (`node_update`) using the host's
+   * exact Raft fencing / direct gateway execution context without requiring `/mcp` to be toggled on.
+   */
+  executeInternalTool(
+    toolName: "node_update",
+    rawArgs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<HecatosToolResult>;
   activeSessionCount(): number;
   toolNames(): string[];
   closeAllSessions(): void;
@@ -155,6 +164,8 @@ export function createMcpGatewayHandler(
   const closedSessions = new Set<string>();
   const statelessActiveRequests = new Set<AbortController>();
   const statelessInFlight = new Set<AbortController>();
+  const internalInFlight = new Set<AbortController>();
+  const internalNodeLocks = new Map<string, Promise<void>>();
   let globalToolInFlight = 0;
   // Pre-build tool lookup map once for execution; tools/list rebuilds descriptions to reflect live nodes.json.
   const cachedExecTools = new Map(
@@ -232,7 +243,135 @@ export function createMcpGatewayHandler(
   }
 
   function closeAllSessions(): void {
+    for (const ac of internalInFlight) ac.abort();
+    internalInFlight.clear();
     clearActiveSessions({ tombstone: false });
+  }
+
+  async function withInternalNodeLock<T>(
+    nodeKey: string,
+    signal: AbortSignal,
+    fn: () => Promise<T>,
+  ): Promise<T> {
+    while (true) {
+      if (signal.aborted) {
+        throw signal.reason instanceof Error ? signal.reason : new Error("Upgrade request aborted");
+      }
+      const prev = internalNodeLocks.get(nodeKey);
+      if (!prev) break;
+      await new Promise<void>((resolveWait, rejectWait) => {
+        const onAbort = () => {
+          rejectWait(signal.reason instanceof Error ? signal.reason : new Error("Upgrade request aborted"));
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        prev.finally(() => {
+          signal.removeEventListener("abort", onAbort);
+          resolveWait();
+        });
+      });
+    }
+    if (signal.aborted) {
+      throw signal.reason instanceof Error ? signal.reason : new Error("Upgrade request aborted");
+    }
+    let release!: () => void;
+    const current = new Promise<void>((resolveLock) => {
+      release = resolveLock;
+    });
+    internalNodeLocks.set(nodeKey, current);
+    try {
+      return await fn();
+    } finally {
+      if (internalNodeLocks.get(nodeKey) === current) {
+        internalNodeLocks.delete(nodeKey);
+      }
+      release();
+    }
+  }
+
+  async function executeInternalTool(
+    toolName: "node_update",
+    rawArgs: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<HecatosToolResult> {
+    if (toolName !== "node_update") {
+      return toolResult(`Tool "${String(toolName)}" is not permitted for internal operator execution`, {}, true);
+    }
+    if (!controller.allowLocalResources) {
+      return toolResult(
+        "Local host resources (node_update) are not enabled on this host.",
+        { errorCode: "managed_local_resource_unsupported" },
+        true,
+      );
+    }
+    const tool = cachedExecTools.get("node_update");
+    if (!tool) {
+      return toolResult("node_update tool is unavailable on this host.", {}, true);
+    }
+    const validationError = validateToolArguments(tool, rawArgs);
+    if (validationError) {
+      return toolResult(validationError, { updateStatus: "not_attempted" }, true);
+    }
+
+    const opAbort = new AbortController();
+    const onCallerAbort = () => opAbort.abort(signal?.reason);
+    if (signal) {
+      if (signal.aborted) {
+        opAbort.abort(signal.reason);
+      } else {
+        signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    internalInFlight.add(opAbort);
+    const toolCallId = `op-${randomUUID()}`;
+    const runTool = async (overrideSessionId?: string): Promise<HecatosToolResult> => {
+      const ctx = buildDirectToolContext(overrideSessionId ?? "operator:nodes-upgrade");
+      return await withNodeRequestSignal(opAbort.signal, () =>
+        withNodeResultContext(
+          () => tool.execute(toolCallId, rawArgs, opAbort.signal, undefined, ctx),
+          !UNBUDGETED_RESULT_TOOL_NAMES.has(tool.name),
+        ),
+      );
+    };
+
+    try {
+      let result: HecatosToolResult;
+      if (options.wrapToolCall) {
+        result = await options.wrapToolCall({
+          toolName: tool.name,
+          toolCallId,
+          rawArgs,
+          allowLocalResources: controller.allowLocalResources,
+          signal: opAbort.signal,
+          execute: (overrideSessionId) => runTool(overrideSessionId),
+        });
+      } else {
+        const nodeKey = typeof rawArgs.node === "string" && rawArgs.node.trim() ? rawArgs.node.trim() : "__default__";
+        result = await withInternalNodeLock(nodeKey, opAbort.signal, () =>
+          withDirectGatewayContext(
+            { allowLocalResources: controller.allowLocalResources, explicitWaitMode: true, bypassRaftFencing: true },
+            () => runTool(),
+          ),
+        );
+      }
+      if (result.isError && opAbort.signal.aborted && !signal?.aborted && options.ensureReady) {
+        await options.ensureReady();
+      }
+      return result;
+    } catch (error) {
+      if (opAbort.signal.aborted && !signal?.aborted && options.ensureReady) {
+        await options.ensureReady();
+      }
+      throw error;
+    } finally {
+      internalInFlight.delete(opAbort);
+      if (signal) {
+        signal.removeEventListener("abort", onCallerAbort);
+      }
+    }
   }
 
   controller.bindRuntimeHooks({
@@ -916,6 +1055,7 @@ export function createMcpGatewayHandler(
 
   return {
     handleRequest,
+    executeInternalTool,
     activeSessionCount: () => {
       pruneExpiredSessions();
       return sessions.size;

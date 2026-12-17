@@ -3,7 +3,7 @@
 // runtime or other interpreter.
 //
 // Endpoints (all except ticket-signed GET/HEAD /media require `Authorization: Bearer <token>`):
-//   GET|POST /health            -> { ok, version, instanceId, binarySha256, journalEpoch, capabilities, hostname, os, arch, exe, uptime, mode, allowlistCount, addresses, mutationLane, runningBgCount, runningBgJobs }
+//   GET|POST /health            -> { ok, version, buildSeq, instanceId, binarySha256, journalEpoch, capabilities, hostname, os, arch, exe, uptime, mode, allowlistCount, addresses, mutationLane, runningBgCount, runningBgJobs }
 //   POST /exec                  -> foreground shell or strict argv execution (mutationLane?, queueWaitMs?)
 //   POST /read, /write, /edit, /list -> file operations (atomic write, expectedSha256 CAS, encoding, ACL/xattr/ADS)
 //   POST /fs/stat, /fs/rm, /fs/mv, /fs/cp -> filesystem operations (confined to --root via *os.Root when set)
@@ -23,6 +23,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/tls"
+	_ "embed"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -137,25 +138,40 @@ func requestGracefulShutdown() bool {
 	return true
 }
 
+//go:embed VERSION
+var embeddedBaseVersion string
+
 // version, buildSeq, and buildStamp are injected at build time via -ldflags (see build-all.sh).
 var (
-	version    = "0.4.0"
+	version    = ""
 	buildSeq   = "0"
 	buildStamp = ""
 )
 
-func init() {
-	if buildStamp != "" {
-		parts := strings.Split(buildStamp, "|")
+func resolveBuildMetadata(embeddedBase, ldVersion, ldBuildSeq, ldBuildStamp string) (string, string) {
+	resolvedVer := ldVersion
+	resolvedSeq := ldBuildSeq
+	// Fallback ONLY on exact empty string so whitespace "-X main.version=   "
+	// or an accidentally emptied VERSION file still fails closed.
+	if resolvedVer == "" {
+		resolvedVer = strings.TrimSpace(embeddedBase)
+	}
+	if ldBuildStamp != "" {
+		parts := strings.Split(ldBuildStamp, "|")
 		if len(parts) == 4 && parts[0] == "hecatos-build-meta" && parts[3] == "end" {
 			if _, verErr := parseSemverTriplet(parts[1]); verErr == nil {
 				if seq, seqErr := parseBuildSeq(parts[2]); seqErr == nil && seq >= 1 {
-					version = parts[1]
-					buildSeq = parts[2]
+					resolvedVer = parts[1]
+					resolvedSeq = parts[2]
 				}
 			}
 		}
 	}
+	return resolvedVer, resolvedSeq
+}
+
+func init() {
+	version, buildSeq = resolveBuildMetadata(embeddedBaseVersion, version, buildSeq, buildStamp)
 }
 
 const (

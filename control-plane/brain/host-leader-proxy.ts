@@ -7,6 +7,7 @@ import { createEnvHecatosFetch } from "./tls-fetch.ts";
 import { isProviderLeaderRoute, providerForwardOriginHeader } from "./provider-management.ts";
 
 const MCP_FORWARD_TIMEOUT_MS = 310_000;
+const NODES_UPGRADE_FORWARD_TIMEOUT_MS = 600_000;
 export const MAX_FORWARD_INFLIGHT = 64;
 export const MAX_FORWARD_RESPONSE_BYTES = 16 * 1024 * 1024;
 
@@ -140,6 +141,7 @@ export function createHostLeaderProxy(
       (url.pathname.startsWith("/sessions") ||
         url.pathname === "/models" ||
         url.pathname === "/nodes" ||
+        url.pathname === "/nodes/upgrade" ||
         url.pathname.startsWith("/onboard/") ||
         isMcpRoute ||
         isProviderRoute)
@@ -181,7 +183,9 @@ export function createHostLeaderProxy(
           return true;
         }
         const timeoutMs =
-          url.pathname === "/mcp"
+          url.pathname === "/nodes/upgrade"
+            ? NODES_UPGRADE_FORWARD_TIMEOUT_MS
+            : url.pathname === "/mcp"
             ? MCP_FORWARD_TIMEOUT_MS
             : url.pathname === "/mcp/unresolved" || url.pathname === "/mcp/reconcile"
               ? 30_000

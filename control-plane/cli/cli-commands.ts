@@ -17,8 +17,8 @@ export async function handleSlashCommand(
   ctx: SlashCommandContext,
 ): Promise<"ok" | "closed"> {
   const { client, stdout, s } = ctx;
-  const parts = line.split(/\s+/);
-  const cmd = parts[0].toLowerCase();
+  const parts = line.trim().split(/\s+/).filter(Boolean);
+  const cmd = (parts[0] ?? "").toLowerCase();
   const args = parts.slice(1);
 
   try {
@@ -57,18 +57,113 @@ export async function handleSlashCommand(
       return "ok";
     }
     if (cmd === "/nodes") {
+      if (args.length > 0) {
+        const sub = args[0].toLowerCase();
+        if (sub !== "upgrade") {
+          stdout.write(s.yellow("Usage: /nodes | /nodes upgrade [--dry-run] [--force] [--stop-on-error] (--all | <node>...)\n"));
+          return "ok";
+        }
+        let all = false;
+        let force = false;
+        let dryRun = false;
+        let stopOnError = false;
+        const targetNames: string[] = [];
+        for (const arg of args.slice(1)) {
+          if (arg === "--all") all = true;
+          else if (arg === "--force") force = true;
+          else if (arg === "--dry-run") dryRun = true;
+          else if (arg === "--stop-on-error") stopOnError = true;
+          else if (arg.startsWith("-")) {
+            stdout.write(s.red(`Unknown flag "${arg}". Usage: /nodes upgrade [--dry-run] [--force] [--stop-on-error] (--all | <node>...)\n`));
+            return "ok";
+          } else {
+            targetNames.push(arg);
+          }
+        }
+        if ((all && targetNames.length > 0) || (!all && targetNames.length === 0)) {
+          stdout.write(s.yellow("Usage: /nodes upgrade [--dry-run] [--force] [--stop-on-error] (--all | <node>...)\n"));
+          return "ok";
+        }
+        const res = await client.request(
+          "/nodes/upgrade",
+          {
+            ...(all ? { all: true } : { nodes: targetNames }),
+            ...(force ? { force: true } : {}),
+            ...(dryRun ? { dryRun: true } : {}),
+            ...(stopOnError ? { stopOnError: true } : {}),
+          },
+          undefined,
+          600_000,
+        );
+        const results: any[] = res?.results ?? [];
+        for (const r of results) {
+          if (r.status === "upgraded") {
+            stdout.write(`${s.green("✓")} ${s.bold(r.node)} — upgraded ${r.previousVersion ?? "?"} → ${r.version ?? "?"}\n`);
+          } else if (r.status === "would_upgrade") {
+            stdout.write(`${s.cyan("→")} ${s.bold(r.node)} — would upgrade ${r.previousVersion ?? "?"}${r.targetVersion ? ` → ${r.targetVersion}` : ""}\n`);
+          } else if (r.status === "up_to_date") {
+            stdout.write(`${s.green("●")} ${s.bold(r.node)} — up-to-date (v${r.version ?? "?"})\n`);
+          } else if (r.status === "failed" || r.status === "offline" || r.status === "no_local_binary" || r.status === "unsupported_platform" || (!dryRun && (r.status === "blocked_allowlist" || r.status === "blocked_missing_signature"))) {
+            stdout.write(`${s.red("✗")} ${s.bold(r.node)} — ${r.status}: ${r.error ?? r.reason ?? "failed"}\n`);
+          } else {
+            stdout.write(`${s.yellow("−")} ${s.bold(r.node)} — ${r.status}: ${r.reason ?? ""}\n`);
+          }
+        }
+        const sum = res?.summary ?? {};
+        if (dryRun) {
+          stdout.write(
+            s.dim(
+              `Dry-run summary: ${sum.wouldUpgrade ?? 0} would upgrade, ${sum.upToDate ?? 0} up-to-date, ${sum.skipped ?? 0} skipped, ${sum.failed ?? 0} failed\n`,
+            ),
+          );
+        } else {
+          stdout.write(
+            s.dim(
+              `Upgrade summary: ${sum.upgraded ?? 0} upgraded, ${sum.upToDate ?? 0} up-to-date, ${sum.skipped ?? 0} skipped, ${sum.failed ?? 0} failed\n`,
+            ),
+          );
+        }
+        return "ok";
+      }
       const res = await client.request("/nodes?probe=1");
       const nodes: any[] = res?.nodes ?? [];
       if (nodes.length === 0) {
         stdout.write(s.dim("No nodes configured. Use /onboard invite to add a node.\n"));
         return "ok";
       }
+      const rel = res?.controllerRelease;
+      if (rel) {
+        const verLabel = rel.version
+          ? `v${rel.version}${rel.buildSeq ? ` #${rel.buildSeq}` : ""}`
+          : rel.manifestStatus === "invalid"
+            ? `manifest invalid (${rel.manifestError ?? "parse error"})`
+            : `manifest ${rel.manifestStatus}`;
+        const notes: string[] = [];
+        if (rel.version && rel.manifestStatus === "stale") notes.push("manifest stale");
+        if (rel.localBuildStale) notes.push("local source newer than binaries — run bash node-agent/build-all.sh");
+        const noteText = notes.length > 0 ? ` ${s.yellow(`(${notes.join("; ")})`)}` : "";
+        stdout.write(`${s.dim(`Controller release: ${verLabel}`)}${noteText}\n`);
+      }
       for (const n of nodes) {
         if (n.online) {
           const h = n.health ?? {};
+          const vs = n.versionStatus;
+          const seqPart = typeof h.buildSeq === "number" && h.buildSeq > 0 ? ` #${h.buildSeq}` : "";
+          let badge = "";
+          if (vs) {
+            if (vs.state === "up_to_date") badge = ` ${s.green("[up-to-date]")}`;
+            else if (vs.state === "outdated") badge = ` ${s.yellow(`[outdated${vs.targetVersion ? ` → v${vs.targetVersion}` : ""}]`)}`;
+            else if (vs.state === "rebuild_required") badge = ` ${s.yellow("[rebuild local binary]")}`;
+            else if (vs.state === "ahead_of_controller") badge = ` ${s.cyan("[ahead]")}`;
+            else if (vs.state === "no_local_binary") badge = ` ${s.yellow("[no local binary]")}`;
+            else badge = ` ${s.dim("[unknown]")}`;
+          }
           stdout.write(
-            `${s.green("●")} ${s.bold(n.name)} — ${h.hostname ?? "?"} (${h.os ?? "?"}/${h.arch ?? "?"}, v${h.version ?? "?"}) ${s.dim(n.url)}\n`,
+            `${s.green("●")} ${s.bold(n.name)} — ${h.hostname ?? "?"} (${h.os ?? "?"}/${h.arch ?? "?"}, v${h.version ?? "?"}${seqPart})${badge} ${s.dim(n.url)}\n`,
           );
+          if (vs && Array.isArray(vs.missingCapabilities) && vs.missingCapabilities.length > 0) {
+            stdout.write(s.dim(`    missing ${vs.missingCapabilities.length} cap(s): ${vs.missingCapabilities.slice(0, 5).join(", ")}${vs.missingCapabilities.length > 5 ? ", …" : ""}\n`));
+          }
         } else {
           stdout.write(`${s.red("○")} ${s.bold(n.name)} — offline (${n.error ?? "unreachable"}) ${s.dim(n.url)}\n`);
         }

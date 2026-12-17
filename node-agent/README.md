@@ -53,7 +53,7 @@ powershell -ExecutionPolicy Bypass -Command "..."   # 由 /onboard invite 或 ga
 |---|---|---|
 | `main.go` + `http_server.go` + 同包模块 | 每台远端机器 | **Go 版执行端（唯一实现）**；构建为 `node-agent-{linux,darwin,windows}-{amd64,arm64}[.exe]` |
 | `gateway-bootstrap/` | 控制端常驻 | 独立 Go 引导守护进程（默认 `--port 8888`，可配置端口），支持控制面离线时接纳新设备 |
-| `build-all.sh` + `scripts/sign-update.mjs` | — | 构建 6 平台二进制（注入 `-X main.buildSeq`）并支持构建期通过 `HECATOS_OFFLINE_SIGNING_KEY_FILE` 离线签发 v3 `.sig` sidecar |
+| `VERSION` + `build-all.sh` + `scripts/sign-update.mjs` | — | 单一基础版本号真源（`//go:embed VERSION`）、原子暂存构建 6 平台二进制并同步生成 `manifest.json`（注入 `-X main.version`/`buildSeq`/`buildStamp`），支持构建期通过 `HECATOS_OFFLINE_SIGNING_KEY_FILE` 离线签发 v3 `.sig` sidecar |
 | `install.sh` / `install.ps1` | — | Unix / Windows 一键接入脚本模板 |
 | `../control-plane/node-gateway.ts` | `../control-plane/` | Hecatos 网关组合入口，注册 `node_*` 工具、`session_wait`、`/nodes` 与 `/onboard` |
 | `nodes.json` | `~/.pi/agent/nodes.json` | 控制平面节点配置（优先级：`$HECATOS_NODES_CONFIG` → `$PI_NODES_CONFIG` → `~/.pi/agent/nodes.json`；仅当显式设置 `HECATOS_ALLOW_CWD_NODES_CONFIG=1` 时才回退读取 `<项目>/.pi/nodes.json`） |
@@ -136,9 +136,9 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 
 | 端点 | 请求体 | 返回 |
 |---|---|---|
-| `GET/POST /health` | — | `{ ok, version, instanceId, binarySha256, journalEpoch, capabilities, hostname, os, arch, exe, uptime, mode, allowlistCount, addresses, mutationLane, runningBgCount, runningBgJobs }` |
+| `GET/POST /health` | — | `{ ok, version, buildSeq, instanceId, binarySha256, journalEpoch, capabilities, hostname, os, arch, exe, uptime, mode, allowlistCount, addresses, mutationLane, runningBgCount, runningBgJobs }` |
 | `POST /exec` | `{ command? \| (program?, args?), env?, stdinData?, sessionId?, cwd?, timeout?, jobId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ stdout, stderr, exitCode, timedOut, truncated, reason?, jobId?, queuedMs?, error?, resultRef?, commandId?, commandSessionId? }` |
-| `POST /read` | `{ path, startLine?, endLine?, tailLines?, maxBytes?, grep?, isRegex?, caseSensitive?, contextLines?, offset?, limit?, hash?, sourceEncoding?, text? }` | `{ path, bytes, truncated, encoding, content, offset?, nextOffset?, eof?, startLine?, endLine?, totalLines?, nextLine?, lineNumbered?, tailWindowOffset?, matches?, filesScanned?, truncationReason?, sha256? }`（支持流式行号/`tailLines`、文件与目录内置 `grep` 及 UTF-8 对齐字节切片） |
+| `POST /read` | `{ path, startLine?, endLine?, tailLines?, maxBytes?, grep?, isRegex?, caseSensitive?, contextLines?, matchOffset?, offset?, limit?, hash?, sourceEncoding?, text? }` | `{ path, bytes, truncated, encoding, content, offset?, nextOffset?, eof?, startLine?, endLine?, totalLines?, nextLine?, lineNumbered?, tailWindowOffset?, matches?, filesScanned?, matchOffset?, hasMore?, nextMatchOffset?, truncationReason?, partialReasons?, sha256? }`（支持流式行号/`tailLines`、文件与目录内置 `grep` 翻页（`grep-pagination-v1`，`matchOffset` 0–100000）及 UTF-8 对齐字节切片） |
 | `POST /write` | `{ path, content, encoding?, sourceEncoding?, expectedSha256?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ path, bytes, sha256, queuedMs? }`（冲突返回 409） |
 | `POST /edit` | `{ path, edits: [{ oldText, newText }], sourceEncoding?, expectedSha256?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ path, applied, sha256, queuedMs? }`（oldText 须唯一、edits 不重叠、二进制拒改） |
 | `POST /list` | `{ path }` | `{ path, entries: [{ name, type, size }] }` |

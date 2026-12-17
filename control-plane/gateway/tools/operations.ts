@@ -4,6 +4,11 @@ import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Type } from "typebox";
 import { stringEnum, type HecatosToolDefinition } from "../../runtime/tool-contract.ts";
+import {
+  evaluateNodeVersionStatus,
+  inspectControllerAgentRelease,
+  serializeControllerRelease,
+} from "../agent-release.ts";
 import type { CommandLanes } from "../command-lanes.ts";
 import { commandDetails, type NodeCommandMeta } from "../command-types.ts";
 import { normalizeQueueWaitMs } from "../execution-policy.ts";
@@ -20,10 +25,27 @@ import {
 } from "../onboarding/config.ts";
 import { toolErrorResult, toolResult } from "../tool-result.ts";
 import { observeOperation } from "../recovery.ts";
-import { commitToolStage, currentToolStageContext } from "../../brain/managed-runtime.ts";
+import {
+  allowsLocalResources,
+  commitToolStage,
+  currentToolStageContext,
+  isDirectGatewayExecution,
+  isExplicitWaitGatewayExecution,
+  isProductionManagedExecution,
+} from "../../brain/managed-runtime.ts";
 import type { createWatchers } from "../watchers/index.ts";
 import { bgRetentionHoldId } from "../watchers/bg-format.ts";
-import { isDeterministicPreUpdateFailure, isValidUpdateTargetVersion, nodeAgentBinaryPath, nodeAgentUpdatePath, reconcileStaleUpload, requestAndObserveUpdate, resolveNodeUpdateSignature, uploadNodeAgent } from "../update.ts";
+import {
+  assertOnlineUpdateSigningDisabled,
+  isDeterministicPreUpdateFailure,
+  isValidUpdateTargetVersion,
+  nodeAgentBinaryPath,
+  nodeAgentUpdatePath,
+  reconcileStaleUpload,
+  requestAndObserveUpdate,
+  resolveNodeUpdateSignature,
+  uploadNodeAgent,
+} from "../update.ts";
 
 function isStrictlyInsideDir(candidatePath: string, rootDir: string): boolean {
   const fold = process.platform === "win32" || process.platform === "darwin";
@@ -133,6 +155,7 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
         signature: Type.Optional(Type.String({ description: "Optional Ed25519 signature (base64 or hex) over 'hecatos-node-agent-update-v3\\n<sha256>\\n<os>/<arch>\\n<targetVersion>\\n<targetBuildSeq>' when the node enforces --update-pubkey" })),
         targetVersion: Type.Optional(Type.String({ description: "Optional target agent semver (X.Y.Z[-prerelease][+build]) bound into v3 update signatures and anti-downgrade verification (defaults to the offline .sig sidecar version)" })),
         targetBuildSeq: Type.Optional(Type.Integer({ minimum: 1, description: "Optional positive integer build sequence bound into v3 update signatures and monotonic anti-downgrade watermarks" })),
+        force: Type.Optional(Type.Boolean({ description: "Force reinstall even when the node's running binarySha256 already matches the local binary (default false)" })),
       }),
       async execute(_toolCallId, params: any, _signal, onUpdate, ctx) {
         const cfgSnapshot = loadConfig();
@@ -201,10 +224,31 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           if (explicitTargetBuildSeq !== undefined && (!Number.isSafeInteger(explicitTargetBuildSeq) || explicitTargetBuildSeq < 1)) {
             return toolResult(`Invalid targetBuildSeq "${params.targetBuildSeq}": expected integer >= 1`, { updateStatus: "not_attempted" }, true);
           }
+          if (params.signature !== undefined && !String(params.signature).trim()) {
+            return toolResult("signature cannot be empty when provided", { updateStatus: "not_attempted" }, true);
+          }
+          assertOnlineUpdateSigningDisabled();
+          const sha256 = await sha256File(localPath);
+          const runningSha = typeof health.binarySha256 === "string" ? health.binarySha256.trim().toLowerCase() : "";
+          if (params.force !== true && /^[0-9a-f]{64}$/.test(runningSha) && runningSha === sha256) {
+            return toolResult(
+              `Node ${cfg.name} is already running this node-agent binary (${health.version ?? "unknown"}, ${health.os}/${health.arch}, sha256 ${sha256}); skipped update (pass force: true to reinstall).`,
+              {
+                node: cfg.name,
+                source: localPath,
+                previousVersion: health.version,
+                version: health.version,
+                sha256,
+                updateStatus: "up_to_date",
+                skipped: true,
+                ...(typeof health.instanceId === "string" ? { instanceId: health.instanceId } : {}),
+              },
+              false,
+            );
+          }
           if (hasCommandJournal) {
             await reconcileStaleUpload(cfg, ctx?.sessionId);
           }
-          const sha256 = await sha256File(localPath);
           const resolvedSignature = await resolveNodeUpdateSignature(
             localPath,
             sha256,
@@ -351,8 +395,8 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
         }, { additionalProperties: false, description: "Stop or resume automatic background job watcher tracking without changing remote process state (mutually exclusive with node/operationRef)" })),
       }, { additionalProperties: false }),
       async execute(_toolCallId, params: any) {
-        if (params.operationRef && params.tracking) throw new Error("query and tracking control cannot be combined");
-        if (params.node !== undefined && (params.operationRef || params.tracking)) {
+        if (params.operationRef !== undefined && params.tracking !== undefined) throw new Error("query and tracking control cannot be combined");
+        if (params.node !== undefined && (params.operationRef !== undefined || params.tracking !== undefined)) {
           throw new Error("node filter cannot be combined with operationRef or tracking");
         }
         if (params.operationRef) return observeOperation(params.operationRef);
@@ -377,7 +421,8 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           watchers.bg.setTracking(target.node, target.bgId, stopped);
           return toolResult(`Automatic tracking ${stopped ? "stopped" : "resumed"}; original execution state is unchanged.`, { ...target, trackingStopped: stopped });
         }
-        const allNodes = loadConfig().nodes;
+        const cfgSnapshot = loadConfig();
+        const allNodes = cfgSnapshot.nodes;
         if (allNodes.length === 0) {
           return toolResult("No nodes configured. Create nodes.json first.", {}, true);
         }
@@ -393,19 +438,29 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           }
           targetNodes = [matched];
         }
+        const allowLocal =
+          isExplicitWaitGatewayExecution() ||
+          isDirectGatewayExecution() ||
+          isProductionManagedExecution() ||
+          process.env.HECATOS_MANAGED_BRAIN === "1"
+            ? allowsLocalResources()
+            : true;
+        const release = await inspectControllerAgentRelease(cfgSnapshot, { allowLocalResources: allowLocal });
         const probes = await Promise.all(
           targetNodes.map(async (n) => {
             try {
               const h = await callAgentStatus(n);
               const capabilities = Array.isArray(h.capabilities) ? h.capabilities.map((c: unknown) => String(c)) : [];
+              const versionStatus = evaluateNodeVersionStatus(h, release, { allowLocalResources: allowLocal });
               return {
                 name: n.name,
                 ok: true as const,
-                lines: healthBlock(n, h),
+                lines: healthBlock(n, h, versionStatus),
                 detail: {
                   ok: true,
                   hostname: h.hostname,
                   version: h.version,
+                  ...(typeof h.buildSeq === "number" && Number.isSafeInteger(h.buildSeq) && h.buildSeq > 0 ? { buildSeq: h.buildSeq } : {}),
                   os: h.os,
                   arch: h.arch,
                   mode: h.mode,
@@ -414,6 +469,7 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
                   url: n.url,
                   transport: n.transport,
                   capabilities,
+                  versionStatus,
                   ...(h.mutationLane && typeof h.mutationLane === "object" ? { mutationLane: h.mutationLane } : {}),
                   ...(typeof h.runningBgCount === "number" ? { runningBgCount: h.runningBgCount } : {}),
                   ...(Array.isArray(h.runningBgJobs) ? { runningBgJobs: h.runningBgJobs } : {}),
@@ -441,7 +497,21 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
           details[probe.name] = probe.detail;
           if (probe.ok) ok++;
         }
-        return toolResult(`${ok}/${targetNodes.length} nodes online\n\n` + lines.join("\n"), { nodes: details }, false);
+        const releaseWarnings: string[] = [];
+        if (release.manifestStatus === "invalid") {
+          releaseWarnings.push(`manifest.json invalid (${release.manifestError ?? "parse error"})`);
+        } else if (release.manifestStatus === "stale") {
+          releaseWarnings.push("manifest.json out of sync with on-disk binaries");
+        }
+        if (release.localBuildStale) {
+          releaseWarnings.push("local Go source is newer than compiled binaries — run bash node-agent/build-all.sh");
+        }
+        const header = `${ok}/${targetNodes.length} nodes online${releaseWarnings.length > 0 ? `\n⚠️ Controller release: ${releaseWarnings.join("; ")}` : ""}`;
+        return toolResult(
+          `${header}\n\n${lines.join("\n")}`,
+          { nodes: details, controllerRelease: serializeControllerRelease(release, allowLocal) },
+          false,
+        );
       },
     } satisfies HecatosToolDefinition,
   };

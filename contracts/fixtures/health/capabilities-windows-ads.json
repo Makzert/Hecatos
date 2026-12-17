@@ -13,9 +13,9 @@
     "generatedFrom": {
       "file": "node-agent/node_lifecycle.go",
       "symbol": "handleHealth",
-      "commit": "1a0eff5"
+      "commit": "8fc8cf1"
     },
-    "volatileNote": "hostname/exe/uptime/addresses/journalEpoch/mutationLane/runningBgJobs 是运行态相关的占位定值；capability 清单对 windows 是权威形状：xattrCapability()==ads-preserve-v1，且清单一律不出现 xattr-preserve-v1（pwsh-v1 按本机 pwsh 7.3+ 探测动态附带）。instanceId 与 binarySha256 为测试占位值，分别标识启动实例和该实例启动时的可执行文件。"
+    "volatileNote": "hostname/exe/uptime/addresses/journalEpoch/mutationLane/runningBgJobs 是运行态相关的占位定值；buildSeq 在未注入 ldflags 的开发构建中为 0，在 build-all.sh/deploy.sh 发布构建中为正整数；capability 清单对 windows 是权威形状：xattrCapability()==ads-preserve-v1，且清单一律不出现 xattr-preserve-v1（pwsh-v1 按本机 pwsh 7.3+ 探测动态附带）。instanceId 与 binarySha256 为测试占位值，分别标识启动实例和该实例启动时的可执行文件。"
   },
   "expectedParsedKeys": {
     "payload.ok": "=true",
@@ -24,6 +24,7 @@
     "payload.arch": "string",
     "payload.exe": "string",
     "payload.version": "string",
+    "payload.buildSeq": "integer",
     "payload.hostname": "string",
     "payload.uptime": "number",
     "payload.allowlistCount": "=0",
@@ -46,6 +47,7 @@
   "payload": {
     "ok": true,
     "version": "0.4.0",
+    "buildSeq": 0,
     "capabilities": [
       "atomic-write-v1",
       "write-conflict-v1",

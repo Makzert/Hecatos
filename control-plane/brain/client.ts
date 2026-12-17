@@ -149,12 +149,21 @@ export class BrainClient {
     throw new Error("Brain leader is unavailable or still recovering");
   }
 
-  async request(path: string, body?: unknown, signal?: AbortSignal): Promise<any> {
+  async request(path: string, body?: unknown, signal?: AbortSignal, timeoutMs = 15_000): Promise<any> {
     await this.locate(signal);
-    const timeout = AbortSignal.timeout(15000);
+    const timeout = AbortSignal.timeout(timeoutMs);
     const response = await this.fetchImpl(this.baseUrl + path, { method: body === undefined ? "GET" : "POST", headers: this.headers(), redirect: "error",
       ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: signal ? AbortSignal.any([signal, timeout]) : timeout });
-    assertNotAuthError(response);
+    if (response.status === 401) {
+      throw new BrainAuthError(response.status);
+    }
+    if (response.status === 403) {
+      const parsed = await response.json().catch(() => undefined);
+      if (parsed && typeof parsed === "object" && (parsed as any).error === "managed_local_resource_unsupported") {
+        throw new Error(String((parsed as any).message || (parsed as any).error));
+      }
+      throw new BrainAuthError(response.status);
+    }
     const value = await response.json();
     if (!response.ok) throw new Error(`Brain HTTP ${response.status}: ${JSON.stringify(value)}`);
     return value;

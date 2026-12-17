@@ -193,8 +193,30 @@ echo "token 位于 $TOKEN_FILE"
 
 echo "== 4/6 安装服务 =="
 if [ "$os" = "darwin" ]; then
+  xml_escape() {
+    printf '%s' "$1" | sed 's/&/\&amp;/g; s/</\&lt;/g; s/>/\&gt;/g'
+  }
   PLIST="$HOME/Library/LaunchAgents/com.node-agent.plist"
   mkdir -p "$HOME/Library/LaunchAgents"
+  if [ -d /usr/share/locale/C.UTF-8 ]; then
+    PLIST_LOCALE_KEY="LANG"
+    PLIST_LOCALE_VAL="C.UTF-8"
+  else
+    PLIST_LOCALE_KEY="LC_CTYPE"
+    PLIST_LOCALE_VAL="UTF-8"
+  fi
+  PLIST_PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+  case "$HOME" in
+    /*)
+      case "$HOME" in
+        *:*) ;;
+        *) PLIST_PATH="$PLIST_PATH:$HOME/.local/bin" ;;
+      esac
+      ;;
+  esac
+  PLIST_BIN_XML="$(xml_escape "$INSTALL_DIR/node-agent")"
+  PLIST_TOKEN_XML="$(xml_escape "$TOKEN_FILE")"
+  PLIST_PATH_XML="$(xml_escape "$PLIST_PATH")"
   cat > "$PLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -203,11 +225,16 @@ if [ "$os" = "darwin" ]; then
   <key>Label</key><string>com.node-agent</string>
   <key>ProgramArguments</key>
   <array>
-    <string>$INSTALL_DIR/node-agent</string>
+    <string>$PLIST_BIN_XML</string>
     <string>--port</string><string>18789</string>
     <string>--host</string><string>0.0.0.0</string>
-    <string>--token-file</string><string>$TOKEN_FILE</string>
+    <string>--token-file</string><string>$PLIST_TOKEN_XML</string>
   </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key><string>$PLIST_PATH_XML</string>
+    <key>$PLIST_LOCALE_KEY</key><string>$PLIST_LOCALE_VAL</string>
+  </dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
 </dict>
