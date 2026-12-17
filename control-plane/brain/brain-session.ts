@@ -265,6 +265,7 @@ export class BrainSession implements ProjectionAttachableSession {
   get thinkingLevel(): ModelThinkingLevel { return this._thinkingLevel; }
   get systemPrompt(): string { return this._systemPrompt; }
   get isStreaming(): boolean { return this._isStreaming; }
+  get isActivated(): boolean { return this._activated; }
   get isIdle(): boolean { return !this._isStreaming && !this._waiter; }
   get messages(): any[] { return this.projection.history; }
   get llmProvider(): LlmProvider { return this._llmProvider; }

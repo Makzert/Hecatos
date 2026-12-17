@@ -4,6 +4,7 @@ import { isSubagentSessionId } from "../subagents/types.ts";
 import type { AppliedFact } from "./applied-feed.ts";
 import { applyContextChangeToConfig } from "./committed-projection.ts";
 import type { HostCredentialsController } from "./host-credentials.ts";
+import { isUserSessionId } from "./host-lifecycle.ts";
 import type { HostNodesController } from "./host-nodes.ts";
 import type { HostedSession } from "./host.ts";
 import type { BrainSessionInfo, BrainStageStore } from "./http-stage-store.ts";
@@ -119,6 +120,9 @@ export interface HostAppliedFactDeps {
   readonly sessions: Map<string, HostedSession>;
   readonly sessionCatalog: Map<string, BrainSessionInfo>;
   readonly sessionLastActive: Map<string, number>;
+  isStopped(): boolean;
+  claimSessionDeletedPublish(sessionId: string, activationId: string): boolean;
+  clearSessionDeletedClaim(sessionId: string): void;
   disposeSingleSession(id: string, hosted: HostedSession): void;
   syncCatalogConfig(sessionId: string, config: Record<string, any>, branchId?: string): void;
   nextSequence(sessionId: string): number;
@@ -178,6 +182,7 @@ export function applyHostFact(deps: HostAppliedFactDeps, fact: AppliedFact): voi
       hosted.coordinator.observeCommittedHead(view.sessionId, view.branchId, view.history.head);
     }
   } else if (fact.type === "session" && fact.session) {
+    deps.clearSessionDeletedClaim(fact.session.sessionId);
     deps.sessionCatalog.set(fact.session.sessionId, structuredClone(fact.session));
   } else if (fact.type === "compaction") {
     for (const sid of fact.compactedSessionIds ?? []) {
@@ -190,6 +195,22 @@ export function applyHostFact(deps: HostAppliedFactDeps, fact: AppliedFact): voi
     deps.sessionLastActive.delete(fact.sessionId);
     const hosted = deps.sessions.get(fact.sessionId);
     if (hosted) deps.disposeSingleSession(fact.sessionId, hosted);
+    const activationId = deps.runtime.activationId;
+    if (
+      !deps.isStopped() &&
+      isUserSessionId(fact.sessionId) &&
+      deps.runtime.executable &&
+      activationId &&
+      deps.claimSessionDeletedPublish(fact.sessionId, activationId)
+    ) {
+      deps.publish({
+        type: "session_deleted",
+        clusterId: deps.runtime.leadership?.clusterId,
+        leadership: activationId,
+        sessionId: fact.sessionId,
+        sequence: deps.nextSequence(fact.sessionId),
+      });
+    }
   } else if (fact.type === "session_compacted" && fact.stage && fact.receipt && typeof fact.compactedBeforeIndex === "number") {
     const hosted = deps.sessions.get(fact.stage.sessionId);
     if (hosted) {

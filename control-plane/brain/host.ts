@@ -46,11 +46,13 @@ import {
   disposeSingleHostSession,
   ensureHostSessionLoaded,
   evictIdleHostSessions,
+  isUserSessionId,
   parseDefaultModelRef,
   resolveHostSessionModel,
   RUNTIME_SETTINGS_SESSION_ID,
   sameDefaultModelRef,
   tryParseDefaultModelRef,
+  validateSessionTitle,
   VALID_THINKING_LEVELS,
   withSessionPin,
   type DefaultModelRef,
@@ -214,6 +216,7 @@ export class ManagedBrainHost {
   private readonly sessionSubscribers = new Map<string, number>();
   private readonly activeSessionOps = new Map<string, number>();
   private readonly deletingSessions = new Set<string>();
+  private readonly deletedPublishClaims = new Map<string, string>();
   private readonly lifecycleState: HostLifecycleState = { lastCompactedTerm: 0 };
   private reconciliation = Promise.resolve();
   readonly appliedFeed = new AppliedFeed();
@@ -278,6 +281,7 @@ export class ManagedBrainHost {
       sessionSubscribers: this.sessionSubscribers,
       activeSessionOps: this.activeSessionOps,
       deletingSessions: this.deletingSessions,
+      deletedPublishClaims: this.deletedPublishClaims,
       closingSubagents: this.closingSubagents,
       recoveringBySession: this.recoveringBySession,
       subagentErrors: this.subagentErrors,
@@ -286,13 +290,15 @@ export class ManagedBrainHost {
       state: this.lifecycleState,
       isStopped: () => this.stopped,
       getIncarnationEpoch: () => this.incarnationEpoch,
+      claimSessionDeletedPublish: (sessionId, activationId) => this.claimSessionDeletedPublish(sessionId, activationId),
+      clearSessionDeletedClaim: (sessionId) => this.clearSessionDeletedClaim(sessionId),
       touchSession: (sessionId) => this.touchSession(sessionId),
       syncCatalogConfig: (sessionId, config, branchId) => this.syncCatalogConfig(sessionId, config, branchId),
       nextSequence: (sessionId) => this.nextSequence(sessionId),
       resolveLlmProvider: () => this.credentials.resolveLlmProvider(),
       getDefaultModelRef: () => this.getDefaultModelRef(),
       buildSession: (view, token) => this.buildSession(view, token),
-      activate: (hosted, takeover) => this.activate(hosted, takeover),
+      activate: (hosted, takeover, options) => this.activate(hosted, takeover, options),
       publish: (event) => this.publish(event),
       report: (error, sessionId) => this.report(error, sessionId),
       maybeUpgradeFromReadOnly: (leadership) => this.credentials.maybeUpgradeFromReadOnly(leadership),
@@ -324,6 +330,26 @@ export class ManagedBrainHost {
     const sequence = (this.sequences.get(sessionId) ?? 0) + 1;
     this.sequences.set(sessionId, sequence);
     return sequence;
+  }
+
+  private claimSessionDeletedPublish(sessionId: string, activationId: string): boolean {
+    if (this.deletedPublishClaims.get(sessionId) === activationId) {
+      return false;
+    }
+    if (this.deletedPublishClaims.has(sessionId)) {
+      this.deletedPublishClaims.delete(sessionId);
+    }
+    this.deletedPublishClaims.set(sessionId, activationId);
+    while (this.deletedPublishClaims.size > 1024) {
+      const oldest = this.deletedPublishClaims.keys().next().value;
+      if (oldest === undefined) break;
+      this.deletedPublishClaims.delete(oldest);
+    }
+    return true;
+  }
+
+  private clearSessionDeletedClaim(sessionId: string): void {
+    this.deletedPublishClaims.delete(sessionId);
   }
 
   private touchSession(sessionId: string): void {
@@ -512,6 +538,33 @@ export class ManagedBrainHost {
       return;
     }
     for (const listener of this.listeners) listener(event);
+  }
+
+  private updateSessionRecovering(
+    sessionId: string,
+    next: boolean,
+    expected?: Parameters<typeof setSessionRecovering>[2],
+  ): void {
+    const prev = sessionIsRecovering(sessionId);
+    setSessionRecovering(sessionId, next, expected);
+    const after = sessionIsRecovering(sessionId);
+    if (
+      prev !== after &&
+      !this.stopped &&
+      this.runtime.executable &&
+      Boolean(this.runtime.activationId) &&
+      isUserSessionId(sessionId)
+    ) {
+      this.publish({
+        type: "recovery_state_changed",
+        clusterId: this.runtime.leadership?.clusterId,
+        leadership: this.runtime.activationId,
+        sessionId,
+        index: this.sessions.get(sessionId)?.projection.index ?? 0,
+        sequence: this.nextSequence(sessionId),
+        recovering: after,
+      });
+    }
   }
 
   private report(error: unknown, sessionId?: string): void {
@@ -960,7 +1013,12 @@ export class ManagedBrainHost {
         restoreManagedGatewayReservations(view.sessionId, projection.stages, { activationId: this.runtime.activationId });
       }
       const originals = getOriginalRecoveryCalls(view.sessionId);
-      setSessionRecovering(view.sessionId, recoveryOperations(projection.stages, view.sessionId).some((item) => originals.has(item.callInstanceId)), execution);
+      const nextRecovering = recoveryOperations(projection.stages, view.sessionId).some((item) => originals.has(item.callInstanceId));
+      if (this.sessions.get(view.sessionId)?.dismissing) {
+        setSessionRecovering(view.sessionId, nextRecovering, execution);
+      } else {
+        this.updateSessionRecovering(view.sessionId, nextRecovering, execution);
+      }
     });
     const uncompact = coordinator.onCompacted(({ checkpoint, pruneUpToIndex }) => {
       projection.applyCompaction(checkpoint, pruneUpToIndex);
@@ -1194,7 +1252,11 @@ export class ManagedBrainHost {
     return [...projection.stages].reverse().find((item) => item.stage.kind === "generation_context")?.stage.stageId;
   }
 
-  private async activate(hosted: HostedSession, takeover: boolean, options?: { forceTakeover?: boolean }): Promise<void> {
+  private async activate(
+    hosted: HostedSession,
+    takeover: boolean,
+    options?: { forceTakeover?: boolean; queueKnownEmpty?: boolean },
+  ): Promise<void> {
     const id = hosted.session.sessionId;
     if (this.isSubagentClosing(id, hosted)) return;
     let releaseGuard: (() => void) | undefined;
@@ -1271,7 +1333,9 @@ export class ManagedBrainHost {
       } else {
         hosted.session.activateCommittedSession();
         hosted.activating = undefined;
-        void this.drain(hosted).catch((error) => this.reportSession(hosted, error));
+        if (!options?.queueKnownEmpty || hosted.drainRequested) {
+          void this.drain(hosted).catch((error) => this.reportSession(hosted, error));
+        }
       }
     } finally {
       if (activatingGuard && hosted.activating === activatingGuard) hosted.activating = undefined;
@@ -1284,24 +1348,43 @@ export class ManagedBrainHost {
     if (this.isSubagentClosing(id, hosted)) return Promise.resolve();
     hosted.drainRequested = true;
     if (hosted.draining) return hosted.draining;
-    const task = runDetachedSubagentContext(async () => {
-      while (
-        hosted.drainRequested &&
-        !hosted.session.isStreaming &&
-        !hosted.receiptBlocked &&
-        !hosted.dismissing &&
-        !hosted.activating &&
-        !hosted.recoveringTransport &&
-        !this.recoveringBySession.has(id)
-      ) {
-        hosted.drainRequested = false;
-        if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
-        this.runtime.assertExecution();
-        if (await hosted.session.resumeCommittedQueue()) hosted.drainRequested = true;
+    if (
+      !hosted.session.isActivated ||
+      hosted.session.isStreaming ||
+      hosted.receiptBlocked ||
+      hosted.dismissing ||
+      hosted.activating ||
+      hosted.recoveringTransport ||
+      this.recoveringBySession.has(id)
+    ) {
+      return Promise.resolve();
+    }
+    let finished = false;
+    let task!: Promise<void>;
+    task = runDetachedSubagentContext(async () => {
+      try {
+        while (
+          hosted.drainRequested &&
+          hosted.session.isActivated &&
+          !hosted.session.isStreaming &&
+          !hosted.receiptBlocked &&
+          !hosted.dismissing &&
+          !hosted.activating &&
+          !hosted.recoveringTransport &&
+          !this.recoveringBySession.has(id)
+        ) {
+          hosted.drainRequested = false;
+          if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
+          this.runtime.assertExecution();
+          if (await hosted.session.resumeCommittedQueue()) hosted.drainRequested = true;
+        }
+      } finally {
+        finished = true;
+        if (hosted.draining === task) hosted.draining = undefined;
       }
     });
-    hosted.draining = task;
-    return task.finally(() => { if (hosted.draining === task) hosted.draining = undefined; });
+    if (!finished) hosted.draining = task;
+    return task;
   }
 
   async createSession(config: Record<string, any> = {}, sessionId: string = randomUUID(), signal?: AbortSignal): Promise<string> {
@@ -1339,6 +1422,11 @@ export class ManagedBrainHost {
       ) {
         activeHosted.session.activateCommittedSession();
         void runDetachedSubagentContext(() => this.drain(activeHosted)).catch((error) => this.reportSession(activeHosted, error));
+      } else if (
+        !activeHosted.session.isStreaming &&
+        (activeHosted.activating || activeHosted.recoveringTransport || this.recoveringBySession.has(sessionId))
+      ) {
+        activeHosted.drainRequested = true;
       }
     });
   }
@@ -1410,7 +1498,7 @@ export class ManagedBrainHost {
         }
         const pending = recoveryOperations(hosted.projection.stages, sessionId);
         hosted.setOriginalCalls(pending.map((item) => item.callInstanceId));
-        setSessionRecovering(sessionId, pending.length > 0);
+        this.updateSessionRecovering(sessionId, pending.length > 0);
         if (await hosted.session.resumePendingQueueTake(false)) {
           if (this.isSubagentClosing(sessionId, hosted)) return;
           this.runtime.assertExecution();
@@ -1488,6 +1576,17 @@ export class ManagedBrainHost {
         throw new Error("wait for this session's active turn before dismissing recovery");
       }
       hosted.dismissing = true;
+      const epoch = this.incarnationEpoch;
+      const wasRecovering = sessionIsRecovering(sessionId);
+      let publishedRecoveryClear = false;
+      const canPublishRecoveryState = () =>
+        !this.stopped &&
+        epoch === this.incarnationEpoch &&
+        this.runtime.executable &&
+        Boolean(this.runtime.activationId) &&
+        this.sessions.get(sessionId) === hosted &&
+        this.runtime.ownerToken === hosted.token &&
+        isUserSessionId(sessionId);
       try {
         const pending = recoveryOperations(hosted.projection.stages, sessionId);
         const uniqueByCall = new Map<string, (typeof pending)[number]>();
@@ -1551,21 +1650,40 @@ export class ManagedBrainHost {
         }
         hosted.setOriginalCalls([]);
         setSessionRecovering(sessionId, false);
-        this.publish({
-          type: "recovery_state_changed",
-          clusterId: this.runtime.leadership?.clusterId,
-          leadership: this.runtime.activationId,
-          sessionId,
-          index: hosted.projection.index,
-          sequence: this.nextSequence(sessionId),
-          recovering: false,
-        });
+        if (canPublishRecoveryState()) {
+          publishedRecoveryClear = true;
+          this.publish({
+            type: "recovery_state_changed",
+            clusterId: this.runtime.leadership?.clusterId,
+            leadership: this.runtime.activationId,
+            sessionId,
+            index: hosted.projection.index,
+            sequence: this.nextSequence(sessionId),
+            recovering: false,
+          });
+        }
         hosted.session.activateCommittedSession();
         hosted.dismissing = false;
         void runDetachedSubagentContext(() => this.drain(hosted)).catch((error) => this.reportSession(hosted, error));
         return { dismissed: dismissedOps.length };
       } finally {
         hosted.dismissing = false;
+        if (
+          wasRecovering &&
+          !publishedRecoveryClear &&
+          !sessionIsRecovering(sessionId) &&
+          canPublishRecoveryState()
+        ) {
+          this.publish({
+            type: "recovery_state_changed",
+            clusterId: this.runtime.leadership?.clusterId,
+            leadership: this.runtime.activationId,
+            sessionId,
+            index: hosted.projection.index,
+            sequence: this.nextSequence(sessionId),
+            recovering: false,
+          });
+        }
       }
     });
   }
@@ -1600,22 +1718,10 @@ export class ManagedBrainHost {
         if (changes.title === undefined) {
           if (hosted.projection.config.title === undefined) delete config.title;
           else config.title = hosted.projection.config.title;
-        } else if (changes.title === null) {
-          delete config.title;
-        } else if (typeof changes.title !== "string") {
-          throw new Error("title must be text or null");
         } else {
-          if (/[\u0000-\u001f\u007f]/.test(changes.title)) {
-            throw new Error("title cannot contain control characters");
-          }
-          const trimmedTitle = changes.title.trim();
-          if (trimmedTitle.length === 0) {
-            delete config.title;
-          } else if (Array.from(trimmedTitle).length > 80) {
-            throw new Error("title must be 80 characters or fewer");
-          } else {
-            config.title = trimmedTitle;
-          }
+          const validatedTitle = validateSessionTitle(changes.title);
+          if (validatedTitle === undefined) delete config.title;
+          else config.title = validatedTitle;
         }
       }
       if (changes.modelRef) {
@@ -1628,7 +1734,26 @@ export class ManagedBrainHost {
       if (config.systemPrompt !== undefined && typeof config.systemPrompt !== "string") throw new Error("systemPrompt must be text");
       if (config.tools && (!Array.isArray(config.tools) || config.tools.some((tool: unknown) => typeof tool !== "string" || !DEFAULT_HOST_TOOLS.includes(tool)))) throw new Error("invalid managed tool set");
       if (Array.isArray(config.tools)) config.tools = [...new Set(config.tools)];
+      const epoch = this.incarnationEpoch;
+      const token = hosted.token;
       await hosted.coordinator.commit(sessionId, "main", "context_change", { action: "set_config", config: JSON.parse(JSON.stringify(config)) });
+      if (
+        !this.stopped &&
+        epoch === this.incarnationEpoch &&
+        this.runtime.executable &&
+        this.runtime.ownerToken === token &&
+        Boolean(this.runtime.activationId) &&
+        this.sessions.get(sessionId) === hosted &&
+        isUserSessionId(sessionId)
+      ) {
+        this.publish({
+          type: "session_config_changed",
+          clusterId: this.runtime.leadership?.clusterId,
+          leadership: this.runtime.activationId,
+          sessionId,
+          title: typeof hosted.projection.config.title === "string" ? hosted.projection.config.title : null,
+        });
+      }
       return hosted.projection.config;
     });
   }
@@ -1927,7 +2052,7 @@ export class ManagedBrainHost {
       while (!lifetime.signal.aborted && token === this.runtime.ownerToken && !this.stopped) {
         try {
           for await (const event of this.options.store.applied(this.appliedFeed.cursor, lifetime.signal)) {
-            if (lifetime.signal.aborted || token !== this.runtime.ownerToken) break;
+            if (this.stopped || lifetime.signal.aborted || token !== this.runtime.ownerToken) break;
             this.appliedFeed.consume(event as AppliedFact, (fact) => {
               applyHostFact(
                 {
@@ -1937,6 +2062,9 @@ export class ManagedBrainHost {
                   sessions: this.sessions,
                   sessionCatalog: this.sessionCatalog,
                   sessionLastActive: this.sessionLastActive,
+                  isStopped: () => this.stopped,
+                  claimSessionDeletedPublish: (sid, actId) => this.claimSessionDeletedPublish(sid, actId),
+                  clearSessionDeletedClaim: (sid) => this.clearSessionDeletedClaim(sid),
                   disposeSingleSession: (id, hosted) => this.disposeSingleSession(id, hosted),
                   syncCatalogConfig: (sid, cfg, branchId) => this.syncCatalogConfig(sid, cfg, branchId),
                   nextSequence: (sid) => this.nextSequence(sid),

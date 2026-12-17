@@ -1,7 +1,9 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { sleep } from "../gateway/execution-policy.ts";
-import { buildAgUiStateSnapshot, createAgUiEventTranslator } from "./ag-ui.ts";
+import { buildAgUiStateSnapshot, createAgUiEventTranslator, translateCrossSessionEvent } from "./ag-ui.ts";
+import { isUserSessionId } from "./host-lifecycle.ts";
 import type { BrainRecoveryView } from "./http-stage-store.ts";
+import { StageConflictError } from "./stage-store.ts";
 
 const MAX_PENDING_EVENT_BYTES = 1 << 20;
 const MAX_FORMAL_DEDUP_ENTRIES = 4096;
@@ -140,6 +142,9 @@ export function createHostSseController(host: HostSseHost): HostSseController {
   }): Promise<void> {
     const { sessionId: id, request, response, url, corsHeaders, send } = ctx;
     const format = url.searchParams.get("format") === "raw" ? "raw" : "ag-ui";
+    const watchSessions =
+      format === "ag-ui" &&
+      (url.searchParams.get("watchSessions") === "1" || url.searchParams.get("watchSessions") === "true");
     const activationId = host.runtime.activationId;
     if (!activationId) {
       send(503, { error: "leader_not_ready" });
@@ -195,6 +200,31 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       response.write(frame);
     };
 
+    const writeDeletedFrame = () => {
+      if (format === "raw") {
+        writeFrame({ type: "session_deleted", sessionId: id, leadership: activationId });
+      } else {
+        writeFrame({
+          type: "CUSTOM",
+          name: "session_deleted",
+          timestamp: Date.now(),
+          sessionId: id,
+          activationId,
+          value: { sessionId: id },
+        });
+      }
+    };
+
+    const hasUnsupersededDeleteInBuffer = (): boolean => {
+      let deleted = false;
+      for (const ev of buffered) {
+        if (!ev || typeof ev !== "object" || ev.sessionId !== id || ev.leadership !== activationId) continue;
+        if (ev.type === "session_deleted") deleted = true;
+        else if (ev.type === "session_created") deleted = false;
+      }
+      return deleted;
+    };
+
     const recordFormalStages = (stages: readonly any[] | undefined) => {
       for (const item of stages ?? []) {
         if (item.stage.kind === "compaction_checkpoint") {
@@ -218,13 +248,28 @@ export function createHostSseController(host: HostSseHost): HostSseController {
         else for (const ev of translator.translate(rawEvent)) writeFrame(ev);
         return;
       }
-      if (rawEvent.sessionId !== id || rawEvent.leadership !== activationId) return;
+      if (rawEvent.leadership !== activationId) return;
+      if (rawEvent.sessionId !== id) {
+        if (!watchSessions || !isUserSessionId(rawEvent.sessionId)) return;
+        const summaryFrame = translateCrossSessionEvent(rawEvent, activationId);
+        if (summaryFrame) writeFrame(summaryFrame);
+        return;
+      }
+      if (watchSessions && rawEvent.type === "session_config_changed" && isUserSessionId(id)) {
+        const summaryFrame = translateCrossSessionEvent(rawEvent, activationId);
+        if (summaryFrame) writeFrame(summaryFrame);
+        return;
+      }
       if (typeof rawEvent.sequence === "number") {
         if (rawEvent.sequence <= lastSequence) return;
         lastSequence = rawEvent.sequence;
       }
       if (rawEvent.type === "session_deleted") {
-        if (format === "raw") writeFrame(rawEvent);
+        if (format === "raw") {
+          writeFrame(rawEvent);
+        } else {
+          writeDeletedFrame();
+        }
         closeStream();
         if (!response.writableEnded) response.end();
         return;
@@ -255,6 +300,12 @@ export function createHostSseController(host: HostSseHost): HostSseController {
               }
             }
             if (!freshView || !freshCaptured || closed || response.destroyed || activationId !== host.runtime.activationId) return;
+            if (hasUnsupersededDeleteInBuffer()) {
+              writeDeletedFrame();
+              closeStream();
+              if (!response.writableEnded) response.end();
+              return;
+            }
             snapshotIndex = freshView.index;
             lastSequence = Math.max(lastSequence, freshCaptured.viewStamp.runtimeSeq);
             formal.clear();
@@ -296,8 +347,12 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       }
     };
 
-    off = host.onEvent((ev) => {
+    off = host.onEvent((ev: any) => {
       if (!ready) {
+        // Only buffer active-session (or unscoped host_error) events while snapshot/compaction is in flight,
+        // so background cross-session traffic cannot evict active-session events from the 4096 buffer.
+        if (!ev || typeof ev !== "object") return;
+        if (ev.sessionId !== id && !(ev.type === "host_error" && !ev.sessionId)) return;
         buffered.push(ev);
         if (buffered.length > 4096) buffered.shift();
         return;
@@ -322,6 +377,11 @@ export function createHostSseController(host: HostSseHost): HostSseController {
         return;
       }
       const captured = host.captureState(id, view.history.head, view.config);
+      if (hasUnsupersededDeleteInBuffer()) {
+        closeStream();
+        send(404, { error: `unknown session: ${id}` });
+        return;
+      }
       snapshotIndex = view.index;
       // Cut off buffered pre-snapshot streaming deltas using the shared per-session sequence clock.
       lastSequence = captured.viewStamp.runtimeSeq;
@@ -345,11 +405,11 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       closeStream();
       if (!response.headersSent) {
         const msg = error instanceof Error ? error.message : String(error);
-        const status = /changed during snapshot/i.test(msg)
-          ? 409
-          : /activation is unavailable/i.test(msg)
-            ? 503
-            : 404;
+        const status = /^unknown session(?::|$)/i.test(msg)
+          ? 404
+          : /changed during snapshot/i.test(msg) || error instanceof StageConflictError
+            ? 409
+            : 503;
         send(status, { error: msg });
       } else {
         response.destroy();

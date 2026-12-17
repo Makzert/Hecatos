@@ -462,3 +462,166 @@ export function createAgUiEventTranslator(sessionId: string) {
     },
   };
 }
+
+export interface AgUiSessionSummaryChange {
+  sessionId: string;
+  reason: "created" | "deleted" | "config" | "run_started" | "run_finished" | "recovering" | "queue" | "message";
+  isStreaming?: boolean;
+  recovering?: boolean;
+  hasPendingQueue?: boolean;
+  title?: string | null;
+  modified?: number;
+  messageDelta?: number;
+  firstMessage?: string;
+  deleted?: boolean;
+}
+
+const MAX_SUMMARY_TITLE_CODEPOINTS = 80;
+const MAX_SUMMARY_FIRST_MESSAGE_CODEPOINTS = 120;
+
+function sanitizeSummaryTitle(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  if (/[\u0000-\u001f\u007f]/.test(raw)) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  return Array.from(trimmed.slice(0, MAX_SUMMARY_TITLE_CODEPOINTS * 2))
+    .slice(0, MAX_SUMMARY_TITLE_CODEPOINTS)
+    .join("");
+}
+
+function extractUserFirstMessageSnippet(message: any): string | undefined {
+  if (!message || typeof message !== "object" || message.role !== "user") return undefined;
+  let text = "";
+  if (typeof message.content === "string") {
+    text = message.content;
+  } else if (Array.isArray(message.content)) {
+    text = message.content
+      .filter((part: any) => part && part.type === "text" && typeof part.text === "string")
+      .map((part: any) => part.text)
+      .join(" ");
+  }
+  const lead = text.trimStart();
+  if (!lead) return undefined;
+  const snippet = Array.from(lead.slice(0, MAX_SUMMARY_FIRST_MESSAGE_CODEPOINTS * 2))
+    .slice(0, MAX_SUMMARY_FIRST_MESSAGE_CODEPOINTS)
+    .join("")
+    .trimEnd();
+  return snippet || undefined;
+}
+
+/**
+ * Translate allowlisted coarse host lifecycle events into compact AG-UI
+ * `session_summary_changed` frames for `?watchSessions=1` subscribers.
+ * Strictly ignores token deltas, tool execution chunks, and uncommitted messages.
+ */
+export function translateCrossSessionEvent(raw: any, activationId?: string): AgUiCustomEvent | null {
+  if (!raw || typeof raw !== "object" || typeof raw.sessionId !== "string" || !raw.sessionId) {
+    return null;
+  }
+  const targetSessionId = raw.sessionId;
+  let value: AgUiSessionSummaryChange | null = null;
+
+  switch (raw.type) {
+    case "session_created": {
+      const title = sanitizeSummaryTitle(raw.config?.title);
+      value = {
+        sessionId: targetSessionId,
+        reason: "created",
+        ...(title ? { title } : {}),
+      };
+      break;
+    }
+    case "session_deleted": {
+      value = {
+        sessionId: targetSessionId,
+        reason: "deleted",
+        deleted: true,
+      };
+      break;
+    }
+    case "session_config_changed": {
+      const title = raw.title === null ? null : sanitizeSummaryTitle(raw.title) ?? null;
+      value = {
+        sessionId: targetSessionId,
+        reason: "config",
+        title,
+      };
+      break;
+    }
+    case "agent_start": {
+      value = {
+        sessionId: targetSessionId,
+        reason: "run_started",
+        isStreaming: true,
+      };
+      break;
+    }
+    case "agent_end": {
+      value = {
+        sessionId: targetSessionId,
+        reason: "run_finished",
+        isStreaming: false,
+        ...(typeof raw.recovering === "boolean" ? { recovering: raw.recovering } : {}),
+      };
+      break;
+    }
+    case "recovery_state_changed": {
+      if (typeof raw.recovering !== "boolean") return null;
+      value = {
+        sessionId: targetSessionId,
+        reason: "recovering",
+        recovering: raw.recovering,
+      };
+      break;
+    }
+    case "operation_unknown": {
+      value = {
+        sessionId: targetSessionId,
+        reason: "recovering",
+        recovering: true,
+      };
+      break;
+    }
+    case "user_queue_changed": {
+      const action = raw.change?.action;
+      if (action === "enqueue") {
+        value = { sessionId: targetSessionId, reason: "queue", hasPendingQueue: true };
+      } else if (action === "clear") {
+        value = { sessionId: targetSessionId, reason: "queue", hasPendingQueue: false };
+      } else if (action === "take") {
+        value = { sessionId: targetSessionId, reason: "queue" };
+      } else {
+        return null;
+      }
+      break;
+    }
+    case "message_end": {
+      // Strictly ignore uncommitted/aborted messages without a formal messageId.
+      if (typeof raw.messageId !== "string" || !raw.messageId) return null;
+      const msg = raw.message;
+      const ts = typeof msg?.timestamp === "number" && Number.isFinite(msg.timestamp) && msg.timestamp > 0
+        ? msg.timestamp
+        : undefined;
+      const firstMessage = extractUserFirstMessageSnippet(msg);
+      value = {
+        sessionId: targetSessionId,
+        reason: "message",
+        messageDelta: 1,
+        ...(ts !== undefined ? { modified: ts } : {}),
+        ...(firstMessage ? { firstMessage } : {}),
+      };
+      break;
+    }
+    default:
+      return null;
+  }
+
+  return {
+    type: "CUSTOM",
+    name: "session_summary_changed",
+    timestamp: Date.now(),
+    sessionId: targetSessionId,
+    ...(activationId ? { activationId } : {}),
+    value,
+  };
+}

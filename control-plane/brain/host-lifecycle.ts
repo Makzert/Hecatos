@@ -19,7 +19,7 @@ import { sessionIsRecovering } from "./managed-runtime.ts";
 import { isMcpExecSessionInFlight, isMcpInternalSessionId, OperatorInputError } from "./mcp-fencing.ts";
 import { isValidProviderId } from "./provider-management.ts";
 import type { ReplicaRuntime } from "./replica-runtime.ts";
-import { StageCommitUnavailableError, StageConflictError } from "./stage-store.ts";
+import { StageCommitUnavailableError, StageConflictError, type QueueView } from "./stage-store.ts";
 import type { BrainHostOptions, HostedSession } from "./host.ts";
 
 export const DEFAULT_HOST_TOOLS = [
@@ -30,6 +30,32 @@ export const DEFAULT_HOST_TOOLS = [
 export const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
 export const RUNTIME_SETTINGS_SESSION_ID = "runtime:settings";
+
+export function isUserSessionId(sessionId: string): boolean {
+  return (
+    typeof sessionId === "string" &&
+    sessionId.length > 0 &&
+    !isInternalSessionId(sessionId) &&
+    !isSubagentSessionId(sessionId) &&
+    !sessionId.startsWith("subagent-")
+  );
+}
+
+export function validateSessionTitle(raw: unknown): string | undefined {
+  if (raw === undefined || raw === null) return undefined;
+  if (typeof raw !== "string") {
+    throw new Error("title must be text or null");
+  }
+  if (/[\u0000-\u001f\u007f]/.test(raw)) {
+    throw new Error("title cannot contain control characters");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return undefined;
+  if (Array.from(trimmed).length > 80) {
+    throw new Error("title must be 80 characters or fewer");
+  }
+  return trimmed;
+}
 
 export interface DefaultModelRef {
   provider: string;
@@ -102,6 +128,7 @@ export interface HostLifecycleContext {
   readonly sessionSubscribers: Map<string, number>;
   readonly activeSessionOps: Map<string, number>;
   readonly deletingSessions: Set<string>;
+  readonly deletedPublishClaims: Map<string, string>;
   readonly closingSubagents: Set<string>;
   readonly recoveringBySession: Map<string, Promise<void>>;
   readonly subagentErrors: Map<string, unknown>;
@@ -110,13 +137,15 @@ export interface HostLifecycleContext {
   readonly state: HostLifecycleState;
   isStopped(): boolean;
   getIncarnationEpoch(): number;
+  claimSessionDeletedPublish(sessionId: string, activationId: string): boolean;
+  clearSessionDeletedClaim(sessionId: string): void;
   touchSession(sessionId: string): void;
   syncCatalogConfig(sessionId: string, config: Record<string, any>, branchId?: string): void;
   nextSequence(sessionId: string): number;
   resolveLlmProvider(): Promise<LlmProvider>;
   getDefaultModelRef?(): Promise<DefaultModelRef | null>;
   buildSession(view: BrainRecoveryView, token: string): Promise<HostedSession>;
-  activate(hosted: HostedSession, takeover: boolean): Promise<void>;
+  activate(hosted: HostedSession, takeover: boolean, options?: { queueKnownEmpty?: boolean }): Promise<void>;
   publish(event: unknown): void;
   report(error: unknown, sessionId?: string): void;
   maybeUpgradeFromReadOnly(leadership?: BrainLeadership): void;
@@ -167,6 +196,20 @@ export function isHotSessionSafeToUnload(
   return true;
 }
 
+function isQueueKnownEmpty(queue: QueueView | undefined): boolean {
+  return Boolean(
+    queue &&
+      Array.isArray(queue.steer) &&
+      queue.steer.length === 0 &&
+      Array.isArray(queue.followUp) &&
+      queue.followUp.length === 0 &&
+      Array.isArray(queue.nextTurn) &&
+      queue.nextTurn.length === 0 &&
+      Array.isArray(queue.events) &&
+      queue.events.length === 0,
+  );
+}
+
 export async function ensureHostSessionLoaded(
   ctx: HostLifecycleContext,
   sessionId: string,
@@ -174,6 +217,8 @@ export async function ensureHostSessionLoaded(
   if (ctx.deletingSessions.has(sessionId)) {
     throw new StageConflictError(`session "${sessionId}" is being deleted`);
   }
+  const inflight = ctx.loadingSessions.get(sessionId);
+  if (inflight) return inflight;
   const existing = ctx.sessions.get(sessionId);
   if (existing) {
     ctx.touchSession(sessionId);
@@ -183,8 +228,6 @@ export async function ensureHostSessionLoaded(
   if (sessionId.startsWith("runtime:") || sessionId.startsWith("mcp:")) {
     throw new Error("unknown session");
   }
-  const inflight = ctx.loadingSessions.get(sessionId);
-  if (inflight) return inflight;
   const epoch = ctx.getIncarnationEpoch();
   const token = ctx.runtime.ownerToken;
   if (!token) throw new StageCommitUnavailableError("host-activation", new Error("Host activation is unavailable"));
@@ -231,7 +274,7 @@ export async function ensureHostSessionLoaded(
       complete: true,
       head: view.history.head,
     });
-    await ctx.activate(hosted, false);
+    await ctx.activate(hosted, false, { queueKnownEmpty: isQueueKnownEmpty(view.queue) });
     if (
       ctx.isStopped() ||
       epoch !== ctx.getIncarnationEpoch() ||
@@ -363,13 +406,20 @@ export async function deleteHostSession(
       ctx.sessionCatalog.delete(sessionId);
       ctx.sessionLastActive.delete(sessionId);
       ctx.appliedFeed.noteDeletedSession(sessionId);
-      ctx.publish({
-        type: "session_deleted",
-        clusterId: ctx.runtime.leadership?.clusterId,
-        leadership: ctx.runtime.activationId,
-        sessionId,
-        sequence: ctx.nextSequence(sessionId),
-      });
+      const activationId = ctx.runtime.activationId;
+      if (
+        ctx.runtime.executable &&
+        activationId &&
+        ctx.claimSessionDeletedPublish(sessionId, activationId)
+      ) {
+        ctx.publish({
+          type: "session_deleted",
+          clusterId: ctx.runtime.leadership?.clusterId,
+          leadership: activationId,
+          sessionId,
+          sequence: ctx.nextSequence(sessionId),
+        });
+      }
     }
     return result;
   } finally {
@@ -568,6 +618,7 @@ export async function createHostSessionNow(
   if (sessionId.startsWith("runtime:") || sessionId.startsWith("mcp:")) throw new Error("internal session namespace is reserved");
   if (ctx.deletingSessions.has(sessionId)) throw new StageConflictError(`session "${sessionId}" is being deleted`);
   if (ctx.sessions.has(sessionId) || ctx.sessionCatalog.has(sessionId)) throw new Error("session already exists");
+  const epoch = ctx.getIncarnationEpoch();
   const token = ctx.runtime.ownerToken!;
   // Resolve and validate the model BEFORE persisting the session to Raft
   // so an invalid or model-less createSession call never leaves behind an orphaned session.
@@ -594,21 +645,25 @@ export async function createHostSessionNow(
   if (config.thinkingLevel !== undefined && !VALID_THINKING_LEVELS.has(config.thinkingLevel)) {
     throw new Error("invalid thinking level");
   }
+  const normalizedTitle = Object.hasOwn(config, "title") ? validateSessionTitle(config.title) : undefined;
   const thinkingLevel = resolvedModel.reasoning ? (config.thinkingLevel ?? "off") : "off";
-  const initial: Record<string, any> = JSON.parse(
-    JSON.stringify({
-      ...config,
-      cwd,
-      model: resolvedModel,
-      thinkingLevel,
-      tools: sessionTools,
-      systemPrompt: config.systemPrompt ?? (isSubagent
-        ? `${DEFAULT_BASE_PROMPT}\n\n${SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE}`
-        : DEFAULT_BASE_PROMPT),
-      protocolVersion: 1,
-      sdkVersion: "hecatos-native-1",
-    }),
-  );
+  const initialDraft: Record<string, any> = {
+    ...config,
+    cwd,
+    model: resolvedModel,
+    thinkingLevel,
+    tools: sessionTools,
+    systemPrompt: config.systemPrompt ?? (isSubagent
+      ? `${DEFAULT_BASE_PROMPT}\n\n${SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE}`
+      : DEFAULT_BASE_PROMPT),
+    protocolVersion: 1,
+    sdkVersion: "hecatos-native-1",
+  };
+  if (Object.hasOwn(config, "title")) {
+    if (normalizedTitle === undefined) delete initialDraft.title;
+    else initialDraft.title = normalizedTitle;
+  }
+  const initial: Record<string, any> = JSON.parse(JSON.stringify(initialDraft));
   if (ctx.deletingSessions.has(sessionId)) {
     throw new StageConflictError(`session "${sessionId}" is being deleted`);
   }
@@ -617,6 +672,7 @@ export async function createHostSessionNow(
       throw new StageConflictError(`session "${sessionId}" is being deleted`);
     }
     const createdInfo = await ctx.options.store.createSession(sessionId, initial, token);
+    ctx.clearSessionDeletedClaim(sessionId);
     ctx.sessionCatalog.set(sessionId, structuredClone(createdInfo));
     const view = await ctx.options.store.recoveryView(sessionId);
     const hosted = await ctx.buildSession(view, token);
@@ -628,7 +684,7 @@ export async function createHostSessionNow(
         state: "running",
       });
     }
-    if (!signal?.aborted) await ctx.activate(hosted, false);
+    if (!signal?.aborted) await ctx.activate(hosted, false, { queueKnownEmpty: isQueueKnownEmpty(view.queue) });
     return hosted;
   })().finally(() => {
     if (ctx.loadingSessions.get(sessionId) === createLoadTask) {
@@ -636,7 +692,30 @@ export async function createHostSessionNow(
     }
   });
   ctx.loadingSessions.set(sessionId, createLoadTask);
-  await createLoadTask;
+  const hosted = await createLoadTask;
+  if (
+    !ctx.isStopped() &&
+    !signal?.aborted &&
+    epoch === ctx.getIncarnationEpoch() &&
+    ctx.runtime.executable &&
+    ctx.runtime.ownerToken === token &&
+    Boolean(ctx.runtime.activationId) &&
+    ctx.sessions.get(sessionId) === hosted &&
+    isUserSessionId(sessionId)
+  ) {
+    ctx.publish({
+      type: "session_created",
+      clusterId: ctx.runtime.leadership?.clusterId,
+      leadership: ctx.runtime.activationId,
+      sessionId,
+      config: {
+        ...(typeof initial.title === "string" ? { title: initial.title } : {}),
+        ...(resolvedModel
+          ? { model: { provider: resolvedModel.provider, id: resolvedModel.id, name: resolvedModel.name } }
+          : {}),
+      },
+    });
+  }
   const maxHot = ctx.options.maxHotSessions ?? 64;
   if (!isSubagent && maxHot > 0 && hotUserSessionCount(ctx.sessions) > maxHot) {
     void evictIdleHostSessions(ctx);
@@ -682,6 +761,7 @@ export function disposeAllHostSessions(
     | "loadingSessions"
     | "sessionLastActive"
     | "deletingSessions"
+    | "deletedPublishClaims"
     | "closingSubagents"
     | "recoveringBySession"
     | "subagentErrors"
@@ -702,6 +782,7 @@ export function disposeAllHostSessions(
   ctx.loadingSessions.clear();
   ctx.sessionLastActive.clear();
   ctx.deletingSessions.clear();
+  ctx.deletedPublishClaims.clear();
   ctx.closingSubagents.clear();
   ctx.recoveringBySession.clear();
   ctx.subagentErrors.clear();

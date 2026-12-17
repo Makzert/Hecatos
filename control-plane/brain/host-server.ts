@@ -163,15 +163,35 @@ function formatSessionListItem(host: BrainHostServerHost, item: BrainSessionInfo
       },
     };
   }
+  const summaryFlags = item.summary
+    ? {
+        ...(typeof item.summary.hasPendingQueue === "boolean"
+          ? { hasPendingQueue: item.summary.hasPendingQueue }
+          : {}),
+        ...(typeof item.summary.hasOpenToolCall === "boolean"
+          ? { hasOpenToolCall: item.summary.hasOpenToolCall }
+          : {}),
+        ...(typeof item.summary.needsContinuation === "boolean"
+          ? { needsContinuation: item.summary.needsContinuation }
+          : {}),
+        ...(typeof item.summary.hasActiveBgWatcher === "boolean"
+          ? { hasActiveBgWatcher: item.summary.hasActiveBgWatcher }
+          : {}),
+        ...(typeof item.summary.hasActiveHold === "boolean"
+          ? { hasActiveHold: item.summary.hasActiveHold }
+          : {}),
+      }
+    : {};
   if (!hosted && item.summary) {
     return {
       ...item,
       ...subagentMeta,
       runtime: {
         isStreaming: false,
-        recovering: sessionIsRecovering(item.sessionId),
+        recovering: sessionIsRecovering(item.sessionId) || Boolean(item.summary.hasOpenToolCall),
       },
       summary: {
+        ...summaryFlags,
         messageCount: item.summary.messageCount,
         firstMessage: (item.summary.firstMessage ?? "").slice(0, 256),
         created: item.summary.createdAt,
@@ -195,10 +215,11 @@ function formatSessionListItem(host: BrainHostServerHost, item: BrainSessionInfo
       recovering: sessionIsRecovering(item.sessionId),
     },
     summary: {
+      ...summaryFlags,
       messageCount: history.length,
       firstMessage: typeof text === "string" ? text.slice(0, 256) : "",
-      created: history[0]?.timestamp,
-      modified: history.at(-1)?.timestamp,
+      created: history[0]?.timestamp ?? item.summary?.createdAt,
+      modified: history.at(-1)?.timestamp ?? item.summary?.updatedAt ?? item.summary?.createdAt,
     },
   };
 }
