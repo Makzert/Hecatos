@@ -782,7 +782,7 @@ func handleBgStatus(b reqBody) (map[string]any, int) {
 	for key, value := range commandFields(job.commandId, job.commandSessionId) {
 		response[key] = value
 	}
-	if job.cj != nil {
+	if job.cj != nil && status != "running" && done {
 		if terminal := job.cj.storedEnvelope("command", job.commandId, nil); terminal != nil {
 			if value, ok := terminal.(map[string]any); ok {
 				for _, key := range []string{"resultRef", "resultMode", "resultBytes", "resultState", "captureComplete"} {

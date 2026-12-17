@@ -1,6 +1,5 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { HecatosToolDefinition } from "../../runtime/tool-contract.ts";
+import { stringEnum, type HecatosToolDefinition } from "../../runtime/tool-contract.ts";
 import type { createExecution } from "../execution.ts";
 import { MODEL_RESULT_BYTES } from "../result-envelope.ts";
 
@@ -30,8 +29,8 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
         env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Environment variable overrides" })),
         sessionId: Type.Optional(Type.String({ minLength: 1, description: "Session id from node_session to inherit persistent cwd/env" })),
         sourceEncoding: Type.Optional(Type.String({ description: "Process output/input source encoding; default auto/BOM then UTF-8" })),
-        shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell for command mode" })),
-        timeout: Type.Optional(Type.Number({ description: "Command lifetime in ms (default 120000, max 600000; 0 = unlimited / no auto-kill timeout)" })),
+        shellProfile: Type.Optional(stringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell for command mode" })),
+        timeout: Type.Optional(Type.Number({ description: "Command lifetime in ms (default 120000, min 120000 w/o sessionId, max 600000; 0 = unlimited / no auto-kill timeout)" })),
         detached: Type.Optional(Type.Boolean({ description: "Launch a long-lived background process with no auto-kill timeout (implies timeout=0 and defaults waitTimeout=0; cannot combine with sessionId or exclusive)" })),
         waitTimeout: Type.Optional(Type.Number({ description: "Sync wait budget in ms before auto-backgrounding (default 30000, max 120000; 0 = background immediately)" })),
         waitTimeoutMs: Type.Optional(Type.Number({ description: "Legacy alias of waitTimeout" })),
@@ -52,7 +51,7 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
         "When a node_bg result is still needed in BrainSession and no independent work remains, use session_wait.",
       ],
       parameters: Type.Object({
-        action: StringEnum(["start", "write", "read", "status", "kill", "cancel", "list"] as const),
+        action: stringEnum(["start", "write", "read", "status", "kill", "cancel", "list"] as const),
         node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         bgId: Type.Optional(Type.String({ description: "Background job id (required for status/read/write/kill/cancel)" })),
         command: Type.Optional(Type.String({ description: "Shell command for start; mutually exclusive with program" })),
@@ -60,9 +59,9 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
         args: Type.Optional(Type.Array(Type.String())),
         env: Type.Optional(Type.Record(Type.String(), Type.String())),
         stdin: Type.Optional(Type.Boolean({ description: "Keep standard input open for action=write; default false" })),
-        retention: Type.Optional(StringEnum(["auto", "manual"] as const)),
+        retention: Type.Optional(stringEnum(["auto", "manual"] as const)),
         sourceEncoding: Type.Optional(Type.String({ description: "Explicit process output source encoding; default auto/BOM then UTF-8" })),
-        shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Explicit Windows shell for command mode" })),
+        shellProfile: Type.Optional(stringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Explicit Windows shell for command mode" })),
         input: Type.Optional(Type.String({ description: "Text for action=write (up to 16 KiB; optional when eof=true)" })),
         eof: Type.Optional(Type.Boolean({ description: "Close stdin (send EOF) after writing input in action=write" })),
         cursor: Type.Optional(Type.Object({ stdout: Type.Integer({ minimum: 0 }), stderr: Type.Integer({ minimum: 0 }) })),
@@ -82,7 +81,7 @@ export function createExecutionTools(execution: ReturnType<typeof createExecutio
         "Use node_session action=start to create a session, then pass sessionId to node_exec (supports shell commands, argv program+args, stdin, and auto-backgrounding).",
       ],
       parameters: Type.Object({
-        action: StringEnum(["start", "state", "close", "list"] as const),
+        action: stringEnum(["start", "state", "close", "list"] as const),
         node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         sessionId: Type.Optional(Type.String({ description: "Session id (required for state/close)" })),
         cwd: Type.Optional(Type.String({ description: "Initial working directory for start" })),

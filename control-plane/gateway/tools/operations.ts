@@ -3,7 +3,7 @@ import { existsSync, realpathSync } from "node:fs";
 import * as fsp from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { Type } from "typebox";
-import type { HecatosToolDefinition } from "../../runtime/tool-contract.ts";
+import { stringEnum, type HecatosToolDefinition } from "../../runtime/tool-contract.ts";
 import type { CommandLanes } from "../command-lanes.ts";
 import { commandDetails, type NodeCommandMeta } from "../command-types.ts";
 import { normalizeQueueWaitMs } from "../execution-policy.ts";
@@ -341,13 +341,14 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
       description: "Check health and capabilities of all configured node machines (or a single node when node is specified).",
       promptSnippet: "Check health and capabilities of configured node machines (optionally a single node)",
       parameters: Type.Object({
-        node: Type.Optional(Type.String({ description: "Optional single node name to inspect without probing all nodes" })),
-        operationRef: Type.Optional(Type.String({ description: "Confirmed original-operation reference from the takeover context; query it without starting another command" })),
+        node: Type.Optional(Type.String({ description: "Optional single node name to inspect without probing all nodes (mutually exclusive with operationRef/tracking)" })),
+        operationRef: Type.Optional(Type.String({ minLength: 1, description: "Confirmed original-operation reference from the takeover context; query it without starting another command (mutually exclusive with node/tracking)" })),
         tracking: Type.Optional(Type.Object({
-          action: Type.Union([Type.Literal("stop"), Type.Literal("resume")]), node: Type.String(),
+          action: stringEnum(["stop", "resume"] as const, { description: "Stop or resume automatic background job watcher notifications" }),
+          node: Type.String({ minLength: 1, description: "Node owning the tracked background job" }),
           kind: Type.Literal("bg"),
-          bgId: Type.String(),
-        }, { additionalProperties: false })),
+          bgId: Type.String({ minLength: 1, description: "Background job id tracked by this session" }),
+        }, { additionalProperties: false, description: "Stop or resume automatic background job watcher tracking without changing remote process state (mutually exclusive with node/operationRef)" })),
       }, { additionalProperties: false }),
       async execute(_toolCallId, params: any) {
         if (params.operationRef && params.tracking) throw new Error("query and tracking control cannot be combined");

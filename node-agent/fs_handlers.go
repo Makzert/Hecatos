@@ -152,8 +152,8 @@ func handleReadWithContext(ctx context.Context, cfg *config, b reqBody) (map[str
 	if b.Path == nil {
 		return nil, http.StatusBadRequest, false
 	}
-	if b.Grep == nil && (b.IsRegex != nil || b.CaseSensitive != nil || b.ContextLines != nil) {
-		return map[string]any{"error": "isRegex, caseSensitive, and contextLines require grep", "errorCode": "invalid_read_params"}, http.StatusBadRequest, false
+	if b.Grep == nil && (b.IsRegex != nil || b.CaseSensitive != nil || b.ContextLines != nil || b.MatchOffset != nil) {
+		return map[string]any{"error": "isRegex, caseSensitive, contextLines, and matchOffset require grep", "errorCode": "invalid_read_params"}, http.StatusBadRequest, false
 	}
 	p, errmsg, status := resolveSafePath(cfg, *b.Path, true)
 	if status != 0 {

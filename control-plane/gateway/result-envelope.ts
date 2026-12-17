@@ -77,23 +77,28 @@ function sliceWithoutLoneSurrogate(text: string, endIndex: number): string {
  * or fail-opened on SQLITE_FULL) safely below MODEL_RESULT_BYTES so boundedToolResult
  * never replaces usable in-memory output with result_reference_unavailable.
  */
-export function fitUnreferencedToolText(header: string, body: string, omissionNote: string): string {
+export function fitUnreferencedToolText(header: string, body: string, omissionNote: string, suffix = ""): string {
   const maxBudget = MODEL_RESULT_BYTES - 512;
-  const full = body.length > 0 ? `${header}\n${body}` : header;
-  if (modelResultBytes({ content: [{ type: "text", text: full }] }) <= maxBudget) {
+  const compose = (parts: readonly string[]) => parts.filter((part) => part.length > 0).join("\n");
+  const fits = (text: string) => modelResultBytes({ content: [{ type: "text", text }] }) <= maxBudget;
+  const full = compose([header, body, suffix]);
+  if (fits(full)) {
     return full;
   }
   let lo = 0;
   let hi = body.length;
-  let best = `${header}\n${omissionNote}`;
-  if (modelResultBytes({ content: [{ type: "text", text: best }] }) > maxBudget) {
+  let best = compose([header, omissionNote, suffix]);
+  if (!fits(best)) {
+    const headerWithSuffix = compose([sliceWithoutLoneSurrogate(header, Math.min(header.length, 4096)), suffix]);
+    if (fits(headerWithSuffix)) return headerWithSuffix;
+    if (suffix && fits(suffix)) return suffix;
     return sliceWithoutLoneSurrogate(header, Math.min(header.length, 4096));
   }
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
     const prefix = sliceWithoutLoneSurrogate(body, mid);
-    const candidate = prefix.length > 0 ? `${header}\n${prefix}\n${omissionNote}` : `${header}\n${omissionNote}`;
-    if (modelResultBytes({ content: [{ type: "text", text: candidate }] }) <= maxBudget) {
+    const candidate = compose([header, prefix, omissionNote, suffix]);
+    if (fits(candidate)) {
       best = candidate;
       lo = mid + 1;
     } else {

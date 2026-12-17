@@ -1,8 +1,7 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { withToolStageContext } from "../brain/managed-runtime.ts";
 import { StageCommitUnavailableError } from "../brain/stage-store.ts";
-import type { HecatosToolDefinition } from "../runtime/tool-contract.ts";
+import { stringEnum, type HecatosToolDefinition } from "../runtime/tool-contract.ts";
 import { findManagedSubagentHost } from "./managed-runner.ts";
 import { validateSubagentBatch } from "./policy.ts";
 import {
@@ -26,11 +25,11 @@ const modelSpecSchema = Type.Union([
   ),
 ]);
 
-const modeSchema = StringEnum(["readonly", "act"] as const, {
+const modeSchema = stringEnum(["readonly", "act"] as const, {
   description: 'Permission mode: "readonly" (default) or "act" (requires explicit non-empty nodes)',
 });
 
-const thinkingLevelSchema = StringEnum(
+const thinkingLevelSchema = stringEnum(
   ["off", "minimal", "low", "medium", "high", "xhigh"] as const,
   { description: "Optional reasoning level override (clamped to off if model lacks reasoning)" },
 );
@@ -107,8 +106,8 @@ export interface SubagentToolHostBridge {
 }
 
 const compactModelSchema = Type.Optional(Type.String({ description: '"provider/id"' }));
-const compactModeSchema = Type.Optional(StringEnum(["readonly", "act"] as const, { description: "readonly (default) or act (needs nodes)" }));
-const compactThinkingSchema = Type.Optional(StringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Reasoning level override" }));
+const compactModeSchema = Type.Optional(stringEnum(["readonly", "act"] as const, { description: "readonly (default) or act (needs nodes)" }));
+const compactThinkingSchema = Type.Optional(stringEnum(["off", "minimal", "low", "medium", "high", "xhigh"] as const, { description: "Reasoning level override" }));
 
 const compactSubagentTaskSchema = Type.Object(
   {

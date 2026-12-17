@@ -604,7 +604,7 @@ func (s *httpServer) serveJSON(fenced bool, fn func(reqBody) (map[string]any, in
 			return
 		}
 		res, status := fn(b)
-		if s.cfg.journal != nil && status < 400 {
+		if s.cfg.journal != nil && status < 400 && !(r.URL.Path == "/bg/status" && (res["status"] == "running" || res["finalizing"] == true)) {
 			res = s.cfg.journal.publishHTTPResponseObservation(r.URL.Path, res)
 		}
 		if status == http.StatusBadRequest && res == nil {

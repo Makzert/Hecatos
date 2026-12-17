@@ -1,5 +1,20 @@
 import type { Tool } from "@earendil-works/pi-ai";
-import type { TSchema } from "typebox";
+import { Type, type TSchema } from "typebox";
+
+/**
+ * Standard JSON Schema string enum backed by TypeBox's Type.String so wrapping
+ * in Type.Optional(...) emits clean `{ type: "string", enum: [...] }` without
+ * leaking TypeBox's internal `"~optional": true` marker into serialized schemas.
+ */
+export function stringEnum<const T extends readonly string[]>(
+  values: T,
+  options?: { description?: string },
+): TSchema {
+  return Type.String({
+    ...(options?.description !== undefined ? { description: options.description } : {}),
+    enum: [...values],
+  } as Record<string, unknown>);
+}
 
 export interface HecatosTextContent {
   type: "text";
@@ -54,6 +69,8 @@ export interface HecatosToolDefinition<TParams extends TSchema = TSchema> {
   promptSnippet?: string;
   promptGuidelines?: string[];
   parameters: TParams;
+  /** Optional legacy `{ recovery: { operationRef, action } }` schema validated separately so top-level `parameters` stays a flat object. */
+  legacyRecoveryParameters?: TSchema;
   modelView?(scope: HecatosToolModelScope): Pick<Tool, "description" | "parameters">;
   /** Optional slimmed schema advertised via MCP tools/list while parameters validates legacy runtime aliases. */
   mcpInputSchema?: unknown;

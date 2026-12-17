@@ -22,7 +22,7 @@ import { formatCombinedStreams, formatTerminalExecResult } from "./watchers/bg-f
 import type { createWatchers } from "./watchers/index.ts";
 import type { BgWatcherRecord } from "./watchers/types.ts";
 import { forgetBgInputState, writeBgInput } from "./bg-resources.ts";
-import { fitUnreferencedToolText, MODEL_RESULT_BYTES, modelResultBytes } from "./result-envelope.ts";
+import { fitUnreferencedToolText, MODEL_RESULT_BYTES, modelResultBytes, resultMetadata } from "./result-envelope.ts";
 import { isSubagentSessionId, SUBAGENT_TIMEOUT_DEFAULT_MS } from "../subagents/types.ts";
 
 export const MAX_ONE_SHOT_STDIN_BYTES = 256 * 1024;
@@ -865,14 +865,24 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
         case "status": {
           if (!params.bgId) return toolResult("bgId is required for status", {}, true);
           const r = await callNode(cfg, "/bg/status", { bgId: params.bgId });
+          const runningMs = typeof r.runningMs === "number" && Number.isFinite(r.runningMs) && r.runningMs >= 0 ? r.runningMs : undefined;
+          const osPid = typeof r.osPid === "number" && Number.isInteger(r.osPid) && r.osPid > 0 ? r.osPid : undefined;
           if (isTerminalBgStatus(r?.status) && r.finalizing !== true && r.journalPending !== true) {
-            const formatted = formatTerminalExecResult(cfg.name, r);
+            const formatted = formatTerminalExecResult(cfg.name, r, {
+              bgId: String(r.bgId ?? params.bgId),
+              runningMs,
+              osPid,
+              includeResultRef: true,
+            });
             const execRes = formatted.result;
             return toolResult(formatted.text, {
+              ...resultMetadata(r, cfg.name),
               node: cfg.name,
               bgId: params.bgId,
               status: r.status,
               exitCode: execRes.exitCode,
+              ...(runningMs !== undefined ? { runningMs } : {}),
+              ...(osPid !== undefined ? { osPid } : {}),
               outputTruncated: execRes.truncated,
               tailTruncated: execRes.tailTruncated,
               commandId: r.commandId,
@@ -880,27 +890,40 @@ export function createExecution(commands: CommandLanes, watchers: ReturnType<typ
               ...(formatted.previewIncludesRef ? { previewIncludesRef: true } : {}),
             });
           }
-          const secs = (r.runningMs / 1000).toFixed(1);
+          const secs = runningMs !== undefined ? `${(runningMs / 1000).toFixed(1)}s` : "?s";
+          const statusLabel = String(r?.status ?? "unknown").toUpperCase();
+          const pidPart = osPid !== undefined ? `, pid ${osPid}` : "";
+          const stateTags = `${r.finalizing === true ? " [finalizing]" : ""}${r.journalPending === true ? " [journal pending]" : ""}`;
           const text = formatCombinedStreams(typeof r.stdout === "string" ? r.stdout : "", typeof r.stderr === "string" ? r.stderr : "");
-          const statusLine = `Job ${String(r.bgId ?? params.bgId).slice(0, 8)}: ${r.status.toUpperCase()} (${secs}s, pid ${r.osPid})${r.exitCode != null ? `, exit ${r.exitCode}` : ""}`;
-          const more = r.outputTruncated ? ` (buffer capped, stdout ${r.stdoutBytes}B, stderr ${r.stderrBytes}B)` : "";
+          const statusLine = `Job ${String(r.bgId ?? params.bgId).slice(0, 8)}: ${statusLabel} (${secs}${pidPart})${r.exitCode != null ? `, exit ${r.exitCode}` : ""}${stateTags}`;
+          const outBytesLabel = typeof r.stdoutBytes === "number" && Number.isFinite(r.stdoutBytes) ? `${r.stdoutBytes}B` : "?B";
+          const errBytesLabel = typeof r.stderrBytes === "number" && Number.isFinite(r.stderrBytes) ? `${r.stderrBytes}B` : "?B";
+          const more = r.outputTruncated ? ` (buffer capped, stdout ${outBytesLabel}, stderr ${errBytesLabel})` : "";
           const nonTerminalHeader = `${statusLine}${more}`;
           const nonTerminalBody = text && text !== "(no output)" ? text : "";
-          const formattedStatusText = r.resultRef?.id
-            ? (nonTerminalBody ? `${nonTerminalHeader}\n${nonTerminalBody}` : nonTerminalHeader)
-            : fitUnreferencedToolText(
-                nonTerminalHeader,
-                nonTerminalBody,
-                "... [live output trimmed to fit 32 KiB model budget]",
-              );
+          const refSuffix = typeof r.resultRef?.id === "string"
+            ? `[resultRef=${JSON.stringify({ node: r.resultRef.node ?? cfg.name, id: r.resultRef.id })}]`
+            : "";
+          const formattedStatusText = fitUnreferencedToolText(
+            nonTerminalHeader,
+            nonTerminalBody,
+            "... [live output trimmed to fit 32 KiB model budget]",
+            refSuffix,
+          );
           return toolResult(formattedStatusText, {
+            ...resultMetadata(r, cfg.name),
             node: cfg.name,
             bgId: params.bgId,
             status: r.status,
             exitCode: r.exitCode,
+            ...(runningMs !== undefined ? { runningMs } : {}),
+            ...(osPid !== undefined ? { osPid } : {}),
+            ...(r.finalizing === true ? { finalizing: true } : {}),
+            ...(r.journalPending === true ? { journalPending: true } : {}),
             outputTruncated: r.outputTruncated,
             commandId: r.commandId,
             commandSessionId: r.commandSessionId,
+            ...(refSuffix ? { previewIncludesRef: true } : {}),
           });
         }
         case "kill": {

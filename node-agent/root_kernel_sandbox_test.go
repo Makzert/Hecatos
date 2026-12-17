@@ -668,6 +668,62 @@ func TestDarwinUninstallBootoutUsesServiceTarget(t *testing.T) {
 	if !slices.Contains(planCustom.files, "/opt/hecatos/node-agent") || !slices.Contains(planCustom.files, "/opt/hecatos/agent.token") {
 		t.Fatalf("custom darwin files missing parsed bin/token: %v", planCustom.files)
 	}
+
+	// 3. Nested EnvironmentVariables dict (with nested Label & node-agent path), unrelated arrays,
+	// and trailing --state-dir .../node-agent MUST NOT hijack Label or clobber bin.
+	envPlist := filepath.Join(t.TempDir(), "env.plist")
+	envXML := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>Label</key><string>hijack.label</string>
+    <key>PATH</key><string>/Users/node-agent/.local/bin:/usr/bin</string>
+    <key>FAKE</key><string>/tmp/fake/node-agent</string>
+  </dict>
+  <key>WatchPaths</key>
+  <array>
+    <string>/tmp/watch/node-agent</string>
+  </array>
+  <key>Label</key><string>com.node-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/Users/alice/.local/bin/node-agent</string>
+    <string>--token-file</string><string>/Users/alice/.config/node-agent.token</string>
+    <string>--state-dir</string><string>/Users/alice/.config/node-agent</string>
+  </array>
+  <key>RunAtLoad</key><true/>
+</dict>
+</plist>`
+	if err := os.WriteFile(envPlist, []byte(envXML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotLabel, gotBin, gotToken := parseLaunchdPlist(envPlist)
+	if gotLabel != "com.node-agent" || gotBin != "/Users/alice/.local/bin/node-agent" || gotToken != "/Users/alice/.config/node-agent.token" {
+		t.Fatalf("parseLaunchdPlist = (%q, %q, %q)", gotLabel, gotBin, gotToken)
+	}
+
+	// 4. Custom binary name + --state-dir .../node-agent MUST NOT treat a flag value as bin.
+	customBinPlist := filepath.Join(t.TempDir(), "custom-bin.plist")
+	customBinXML := `<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>Label</key><string>com.hecatos.wrapper</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>/opt/hecatos/agent</string>
+    <string>--state-dir</string><string>/Users/alice/.config/node-agent</string>
+    <string>--token-file</string><string>/Users/alice/.config/node-agent</string>
+  </array>
+</dict>
+</plist>`
+	if err := os.WriteFile(customBinPlist, []byte(customBinXML), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gotLabel, gotBin, gotToken = parseLaunchdPlist(customBinPlist)
+	if gotLabel != "com.hecatos.wrapper" || gotBin != "" || gotToken != "/Users/alice/.config/node-agent" {
+		t.Fatalf("custom-bin parseLaunchdPlist = (%q, %q, %q)", gotLabel, gotBin, gotToken)
+	}
 }
 
 func TestAllowlistArgvBatchCwdRelativeCrossPlatform(t *testing.T) {

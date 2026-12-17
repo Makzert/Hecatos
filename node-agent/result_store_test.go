@@ -751,3 +751,61 @@ func TestBGTranscodedPreviewKeepsExistingGBKRawBytes(t *testing.T) {
 		t.Fatal("raw archive was transcoded", actual)
 	}
 }
+
+func TestResultGrepPaginationAndMatchOffsetValidation(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+
+	var buf bytes.Buffer
+	for i := 1; i <= 250; i++ {
+		fmt.Fprintf(&buf, "res-needle-%03d\n", i)
+	}
+	tx, err := j.db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, err := j.ensureResult(tx, "command", "grep-pages", "background")
+	if err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err = putResultSection(tx, id, "stdout", buf.Bytes()); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if _, err = j.finalResult(tx, "command", "grep-pages", "background", "succeeded", map[string]any{"stdout": "preview", "rawOutputCaptured": true, "outputEncoding": "utf8"}, true); err != nil {
+		tx.Rollback()
+		t.Fatal(err)
+	}
+	if err = tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := handler(&config{token: "tok", journal: j}, time.Now())
+	code, p1 := postTestJSONHandler(t, srv, "tok", "/result/read", map[string]any{
+		"resultId": id, "section": "stdout", "grep": "res-needle-",
+	})
+	if code != http.StatusOK || p1["matches"] != float64(200) || p1["hasMore"] != true || p1["nextMatchOffset"] != float64(200) {
+		t.Fatalf("result grep page 1 mismatch: %d %+v", code, p1)
+	}
+
+	code, p2 := postTestJSONHandler(t, srv, "tok", "/result/read", map[string]any{
+		"resultId": id, "section": "stdout", "grep": "res-needle-", "matchOffset": 200,
+	})
+	if code != http.StatusOK || p2["matches"] != float64(50) || p2["matchOffset"] != float64(200) || p2["hasMore"] != false || p2["complete"] != true || p2["truncated"] != false {
+		t.Fatalf("result grep page 2 mismatch: %d %+v", code, p2)
+	}
+	if _, hasNext := p2["nextMatchOffset"]; hasNext {
+		t.Fatalf("final result grep page must omit nextMatchOffset: %+v", p2)
+	}
+
+	code, bad := postTestJSONHandler(t, srv, "tok", "/result/read", map[string]any{
+		"resultId": id, "section": "stdout", "matchOffset": 10,
+	})
+	if code != http.StatusBadRequest || bad["errorCode"] != "invalid_read_params" {
+		t.Fatalf("matchOffset without grep on /result/read must fail 400: %d %+v", code, bad)
+	}
+}

@@ -1,6 +1,5 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type, type TObject, type TSchema } from "typebox";
-import type { HecatosToolDefinition, HecatosToolModelScope } from "../../runtime/tool-contract.ts";
+import { stringEnum, type HecatosToolDefinition, type HecatosToolModelScope } from "../../runtime/tool-contract.ts";
 import { MODEL_RESULT_BYTES } from "../result-envelope.ts";
 
 const SHORT_PARAM_DESCRIPTIONS: Readonly<Record<string, string>> = {
@@ -28,12 +27,17 @@ function describeSchema(
   fieldName = "",
   isRequired = false,
   shortenDescriptions = true,
+  toolName = "",
+  depth = 0,
 ): TSchema {
   if (scope.subagent?.allowedNodes?.length && ["node", "sourceNode", "targetNode"].includes(fieldName)) {
+    const readNodeSuffix = toolName === "node_read" && depth === 1 && fieldName === "node"
+      ? " (with path; exclusive with resultRef)"
+      : "";
     const desc = isRequired
-      ? `Required ${fieldName} in delegation scope.`
-      : `Target ${fieldName} in delegation scope.`;
-    return StringEnum([...scope.subagent.allowedNodes], { description: desc });
+      ? `Required ${fieldName} in delegation scope${readNodeSuffix}.`
+      : `Target ${fieldName} in delegation scope${readNodeSuffix}.`;
+    return stringEnum([...scope.subagent.allowedNodes], { description: desc });
   }
   let updated = schema;
   if (shortenDescriptions && fieldName && Object.hasOwn(SHORT_PARAM_DESCRIPTIONS, fieldName) && typeof schema.description === "string") {
@@ -46,7 +50,7 @@ function describeSchema(
       properties: Object.fromEntries(
         Object.entries(updated.properties as Record<string, TSchema & Record<string, any>>).map(([key, prop]) => [
           key,
-          describeSchema(prop, scope, key, reqSet.has(key), shortenDescriptions),
+          describeSchema(prop, scope, key, reqSet.has(key), shortenDescriptions, toolName, depth + 1),
         ]),
       ),
     };
@@ -54,7 +58,7 @@ function describeSchema(
   if (Array.isArray(updated.anyOf)) {
     updated = {
       ...updated,
-      anyOf: updated.anyOf.map((part: TSchema & Record<string, any>) => describeSchema(part, scope, fieldName, isRequired, shortenDescriptions)),
+      anyOf: updated.anyOf.map((part: TSchema & Record<string, any>) => describeSchema(part, scope, fieldName, isRequired, shortenDescriptions, toolName, depth)),
     };
   }
   return updated;
@@ -63,34 +67,35 @@ function describeSchema(
 function buildFlattenedNodeReadParameters(): TObject {
   return Type.Object(
     {
-      node: Type.Optional(Type.String({ description: "Target node (with path)" })),
-      path: Type.Optional(Type.String({ description: "Absolute file path (with node)" })),
+      node: Type.Optional(Type.String({ description: "Target node (with path; exclusive with resultRef)" })),
+      path: Type.Optional(Type.String({ description: "Absolute file path, or directory path with grep (with node; exclusive with resultRef)" })),
       resultRef: Type.Optional(
         Type.Object(
           {
-            node: Type.String({ description: "Node owning the result" }),
+            node: Type.String({ minLength: 1, description: "Node owning the result" }),
             id: Type.String({ minLength: 1, description: "Result id" }),
           },
-          { additionalProperties: false, description: "Persisted result ref (mutually exclusive with node+path)" },
+          { additionalProperties: false, description: "Persisted result ref (omit top-level node/path; exclusive with node/path/startLine/endLine/tailLines/hash/text/sourceEncoding)" },
         ),
       ),
       section: Type.Optional(
-        StringEnum(["payload", "stdout", "stderr"] as const, {
-          description: "Section for resultRef (default payload)",
+        stringEnum(["payload", "stdout", "stderr"] as const, {
+          description: "Section for resultRef only (default payload)",
         }),
       ),
-      startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line" })),
-      endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based end line (inclusive)" })),
-      tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Last N lines (1..2000)" })),
-      grep: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: "Filter lines by text/regex" })),
-      isRegex: Type.Optional(Type.Boolean({ description: "Treat grep as regex" })),
-      caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive grep (default true)" })),
-      contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Context lines around grep match" })),
-      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset (default 0)" })),
-      limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max bytes to return" })),
-      hash: Type.Optional(Type.Boolean({ description: "Also return file SHA-256" })),
-      text: Type.Optional(Type.Boolean({ description: "Force UTF-8 text decoding" })),
-      sourceEncoding: Type.Optional(Type.String({ description: SHORT_PARAM_DESCRIPTIONS.sourceEncoding })),
+      startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line (exclusive with tailLines/grep/offset/limit/text:false/resultRef)" })),
+      endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based inclusive end line (exclusive with tailLines/grep/offset/limit/text:false/resultRef)" })),
+      tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Last N lines, 1..2000 (exclusive with startLine/endLine/grep/offset/limit/text:false/resultRef)" })),
+      grep: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: "Search literal/regex (exclusive with startLine/endLine/tailLines/offset/limit/hash/text)" })),
+      isRegex: Type.Optional(Type.Boolean({ description: "Treat grep as regex (requires grep)" })),
+      caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive grep, default true (requires grep)" })),
+      contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Context lines 0..10 around each match (requires grep)" })),
+      matchOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: 100_000, description: "Skip first N matches to continue truncated grep, 0..100000 (requires grep)" })),
+      offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset, default 0 (for raw/text byte reads or resultRef; exclusive with startLine/endLine/tailLines/grep)" })),
+      limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max bytes (<=32768 for resultRef; exclusive with startLine/endLine/tailLines/grep)" })),
+      hash: Type.Optional(Type.Boolean({ description: "Also return file SHA-256 (exclusive with grep/resultRef)" })),
+      text: Type.Optional(Type.Boolean({ description: "UTF-8 text decoding; false for raw bytes (exclusive with grep/resultRef; text:false exclusive with startLine/endLine/tailLines/sourceEncoding)" })),
+      sourceEncoding: Type.Optional(Type.String({ description: "Charset: auto/utf8/utf16le/utf16be/gbk/gb18030 (exclusive with text:false/resultRef)" })),
     },
     { additionalProperties: false },
   );
@@ -116,7 +121,7 @@ export function gatewayToolModelView(
       const nodes = subagent.allowedNodes;
       const node = nodes?.length
         ? Type.Optional(
-            StringEnum([...nodes], {
+            stringEnum([...nodes], {
               description: "Target node in delegation scope (required unless operationRef is given)",
             }),
           )
@@ -131,18 +136,31 @@ export function gatewayToolModelView(
       parameters = Type.Object(
         {
           node,
-          operationRef: Type.Optional(Type.String({ description: "Inspect a pending recovery operation by ref" })),
+          operationRef: Type.Optional(Type.String({ minLength: 1, description: "Inspect a pending recovery operation by ref (mutually exclusive with node)" })),
         },
         { additionalProperties: false },
       );
       return { description, parameters };
     }
-    description = "Check node health/capabilities (omit node for all), or inspect a pending recovery operationRef.";
+    description = "Check node health/capabilities (omit node for all), inspect a pending recovery operationRef, or stop/resume background job watcher tracking.";
     parameters = Type.Object(
       {
-        node: Type.Optional(Type.String({ description: "Optional node name (omit for all)" })),
-        operationRef: Type.Optional(Type.String({ description: "Inspect a pending recovery operation by ref" })),
-        tracking: Type.Optional(Type.Boolean({ description: "Include active bg watcher diagnostics" })),
+        node: Type.Optional(Type.String({ description: "Optional node name (omit for all; exclusive with operationRef/tracking)" })),
+        operationRef: Type.Optional(Type.String({ minLength: 1, description: "Inspect a pending recovery operation by ref (exclusive with node/tracking)" })),
+        tracking: Type.Optional(
+          Type.Object(
+            {
+              action: stringEnum(["stop", "resume"] as const, { description: "Stop or resume automatic background job watcher notifications" }),
+              node: Type.String({ minLength: 1, description: "Node owning the tracked background job" }),
+              kind: Type.Literal("bg", { description: 'Watcher kind ("bg")' }),
+              bgId: Type.String({ minLength: 1, description: "Background job id tracked by this session" }),
+            },
+            {
+              additionalProperties: false,
+              description: "Stop or resume automatic background job watcher tracking without changing remote process state (exclusive with node/operationRef)",
+            },
+          ),
+        ),
       },
       { additionalProperties: false },
     );
@@ -157,8 +175,8 @@ export function gatewayToolModelView(
   }
 
   if (tool.name === "node_read") {
-    description = "Read or search a remote file (node+path) or a persisted result (resultRef+section). Page with nextOffset/nextLine.";
-    parameters = describeSchema(buildFlattenedNodeReadParameters(), { activeTools, subagent, recovering }, "", false, false);
+    description = "Read or search a remote file/directory (node+path) or a persisted result (resultRef+section). Page with nextOffset/nextLine/matchOffset.";
+    parameters = describeSchema(buildFlattenedNodeReadParameters(), { activeTools, subagent, recovering }, "", false, false, "node_read");
     return { description, parameters };
   }
 
@@ -167,7 +185,7 @@ export function gatewayToolModelView(
       description = "Inspect background jobs on a remote node. Read incrementally with cursor.";
       parameters = Type.Object(
         {
-          action: StringEnum(["status", "list", "read"] as const, { description: "status, list, or read" }),
+          action: stringEnum(["status", "list", "read"] as const, { description: "status, list, or read" }),
           node: props.node!,
           bgId: Type.Optional(Type.String({ description: "Job id (for status/read)" })),
           cursor: Type.Optional(Type.Object({ stdout: Type.Integer({ minimum: 0 }), stderr: Type.Integer({ minimum: 0 }) })),
@@ -181,8 +199,8 @@ export function gatewayToolModelView(
         : "Inspect, write stdin/EOF to, or stop background jobs on a remote node.";
       parameters = Type.Object(
         {
-          action: StringEnum(["status", "read", "write", "kill", "cancel", "list"] as const, {
-            description: "kill terminates & keeps receipt; cancel suppresses receipt",
+          action: stringEnum(["status", "read", "write", "kill", "cancel", "list"] as const, {
+            description: "kill terminates & keeps receipt; cancel terminates session-owned job & suppresses receipt",
           }),
           node: props.node!,
           bgId: Type.Optional(Type.String({ description: "Job id (for status/read/write/kill/cancel)" })),
@@ -194,7 +212,7 @@ export function gatewayToolModelView(
         { additionalProperties: false },
       );
     }
-    parameters = describeSchema(parameters, { activeTools, subagent, recovering });
+    parameters = describeSchema(parameters, { activeTools, subagent, recovering }, "", false, true, "node_bg");
     return { description, parameters };
   }
 
@@ -210,7 +228,7 @@ export function gatewayToolModelView(
         cwd: Type.Optional(Type.String({ description: SHORT_PARAM_DESCRIPTIONS.cwd })),
         env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Env overrides" })),
         sourceEncoding: Type.Optional(Type.String({ description: SHORT_PARAM_DESCRIPTIONS.sourceEncoding })),
-        shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: SHORT_PARAM_DESCRIPTIONS.shellProfile })),
+        shellProfile: Type.Optional(stringEnum(["cmd", "powershell", "pwsh"] as const, { description: SHORT_PARAM_DESCRIPTIONS.shellProfile })),
         timeout: Type.Optional(Type.Number({ minimum: 1, description: "Lifetime ms (bounded by delegation)" })),
         waitTimeout: Type.Optional(Type.Number({ minimum: 1, description: "Sync wait ms (bounded by delegation)" })),
         exclusive: Type.Optional(Type.Boolean({ description: "Node-wide exclusive lock" })),
@@ -241,8 +259,8 @@ export function gatewayToolModelView(
           }),
         ),
         sourceEncoding: Type.Optional(Type.String({ description: SHORT_PARAM_DESCRIPTIONS.sourceEncoding })),
-        shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: SHORT_PARAM_DESCRIPTIONS.shellProfile })),
-        timeout: Type.Optional(Type.Number({ description: "Lifetime ms (default 120000, max 600000, 0=unlimited)" })),
+        shellProfile: Type.Optional(stringEnum(["cmd", "powershell", "pwsh"] as const, { description: SHORT_PARAM_DESCRIPTIONS.shellProfile })),
+        timeout: Type.Optional(Type.Number({ description: "Lifetime ms (default 120000, min 120000 w/o sessionId, max 600000; 0=unlimited)" })),
         detached: Type.Optional(Type.Boolean({ description: "Long-lived bg process (timeout=0, waitTimeout=0)" })),
         waitTimeout: Type.Optional(Type.Number({ description: "Sync wait ms (default 30000, max 120000, 0=immediate bg)" })),
         exclusive: Type.Optional(Type.Boolean({ description: "Node-wide exclusive lock" })),
@@ -250,7 +268,7 @@ export function gatewayToolModelView(
         allowDuplicate: Type.Optional(Type.Boolean({ description: SHORT_PARAM_DESCRIPTIONS.allowDuplicate })),
       });
     }
-    parameters = describeSchema(parameters, { activeTools, subagent, recovering });
+    parameters = describeSchema(parameters, { activeTools, subagent, recovering }, "", false, true, "node_exec");
     return { description, parameters };
   }
 
@@ -258,14 +276,14 @@ export function gatewayToolModelView(
     if (subagent) {
       description = "Inspect a node session's state or list existing sessions.";
       parameters = Type.Object({
-        action: StringEnum(["state", "list"] as const),
+        action: stringEnum(["state", "list"] as const),
         node: Type.String({ description: SHORT_PARAM_DESCRIPTIONS.node }),
         sessionId: Type.Optional(Type.String({ description: "Session id (for state)" })),
       });
     } else {
       description = "Manage persistent cwd/env sessions on a node.";
       parameters = Type.Object({
-        action: StringEnum(["start", "state", "close", "list"] as const),
+        action: stringEnum(["start", "state", "close", "list"] as const),
         node: Type.String({ description: SHORT_PARAM_DESCRIPTIONS.node }),
         sessionId: Type.Optional(Type.String({ description: "Session id (for state/close)" })),
         cwd: Type.Optional(Type.String({ description: "Initial abs cwd (for start)" })),
@@ -273,7 +291,7 @@ export function gatewayToolModelView(
         queueWaitMs: Type.Optional(Type.Number({ minimum: 0, maximum: 25_000, description: SHORT_PARAM_DESCRIPTIONS.queueWaitMs })),
       });
     }
-    parameters = describeSchema(parameters, { activeTools, subagent, recovering }, "", false, false);
+    parameters = describeSchema(parameters, { activeTools, subagent, recovering }, "", false, false, "node_session");
     return { description, parameters };
   }
 
@@ -313,6 +331,7 @@ export function gatewayToolModelView(
       signature: Type.Optional(Type.String({ description: "Ed25519 signature if node enforces --update-pubkey" })),
       targetVersion: Type.Optional(Type.String({ description: "Target semver (defaults to .sig sidecar)" })),
       targetBuildSeq: Type.Optional(Type.Integer({ minimum: 1, description: "Monotonic build sequence" })),
+      force: Type.Optional(Type.Boolean({ description: "Force reinstall even if running binarySha256 already matches" })),
     });
     parameters = describeSchema(parameters, { activeTools, subagent, recovering }, "", false, false);
     return { description, parameters };

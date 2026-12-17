@@ -6,7 +6,7 @@ import { getNode, nodeNames } from "./nodes-config.ts";
 import { exitNodeResultContext, MODEL_RESULT_BYTES, modelResultBytes } from "./result-envelope.ts";
 import { toolErrorResult, toolResult } from "./tool-result.ts";
 import { BG_WATCHER_REQUEST_TIMEOUT_MS, isTerminalBgStatus } from "./watchers/background.ts";
-import { formatCombinedStreams, formatTerminalExecResult, formatTruncationFooter } from "./watchers/bg-format.ts";
+import { defaultResultSection, formatCombinedStreams, formatTerminalExecResult, formatTruncationFooter } from "./watchers/bg-format.ts";
 
 export const NODE_WAIT_DEFAULT_MS = 25_000;
 export const NODE_WAIT_MAX_MS = 55_000;
@@ -301,8 +301,16 @@ export function createNodeWaitTool(): HecatosToolDefinition {
                     const tailPreview = formatCombinedStreams(r.stdout, r.stderr);
                     streamSection = `${streamSection}\n... [additional output omitted before EOF; cursor=${JSON.stringify(page.cursor)}] ...\n${tailPreview}`;
                   }
-                  const footer = formatTruncationFooter(cfg.name, moreRemaining || r.truncated || hasGap, r.resultRef, r.resultBytes);
-                  const fallbackFooter = formatTruncationFooter(cfg.name, true, r.resultRef, r.resultBytes);
+                  const pageSection = defaultResultSection({
+                    stdout: page.stdout || r.stdout,
+                    stderr: page.stderr || r.stderr,
+                    stdoutHead: r.stdoutHead,
+                    stderrHead: r.stderrHead,
+                    stdoutTextBytes: r.stdoutTextBytes,
+                    stderrTextBytes: r.stderrTextBytes,
+                  });
+                  const footer = formatTruncationFooter(cfg.name, moreRemaining || r.truncated || hasGap, r.resultRef, r.resultBytes, pageSection, r.resultState);
+                  const fallbackFooter = formatTruncationFooter(cfg.name, true, r.resultRef, r.resultBytes, pageSection, r.resultState);
                   const hasRefPreview = Boolean(r.resultRef?.id || status?.resultRef?.id);
                   const finalText = fitNodeWaitTextBudget(termHeader, streamSection, footer, tailInfo?.sectionText ?? "", fallbackFooter);
                   return toolResult(
@@ -330,7 +338,7 @@ export function createNodeWaitTool(): HecatosToolDefinition {
               }
             }
 
-            const fallbackFooter = formatTruncationFooter(cfg.name, true, r.resultRef, r.resultBytes);
+            const fallbackFooter = formatTruncationFooter(cfg.name, true, r.resultRef, r.resultBytes, defaultResultSection(r), r.resultState);
             const finalText = fitNodeWaitTextBudget(
               formatted.header,
               formatted.body,

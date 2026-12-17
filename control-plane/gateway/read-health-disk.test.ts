@@ -834,3 +834,260 @@ test("managed Raft commandSlotIndex release barrier, branchCommandSeq omission, 
     "404 disk_full retry must commit terminal tool_result for rm-lost",
   );
 });
+
+test("node_read grep pagination gating, header clarity, budget retry, and legacy tailLines truncation guard", async (t) => {
+  let caps = [
+    "command-journal-v1",
+    "persistent-results-v1",
+    "result-grep-v1",
+    "read-lines-grep-v1",
+    "read-completeness-v1",
+    "grep-pagination-v1",
+    "text-encoding-v1",
+  ];
+  const seenBodies: any[] = [];
+  let grepResponder: (body: any) => any = () => ({});
+
+  const cfg = await startMockNodeServer(t, "grep-page-node", (req, res, body) => {
+    if (req.url === "/health") {
+      res.end(JSON.stringify({ ok: true, os: "linux", arch: "amd64", version: "0.4.1", capabilities: caps }));
+      return;
+    }
+    if (req.url === "/read" || req.url === "/result/read") {
+      seenBodies.push({ url: req.url, body });
+      res.end(JSON.stringify(grepResponder(body)));
+      return;
+    }
+    res.end("{}");
+  });
+
+  setNodesConfigProvider(() => ({ nodes: [cfg] }));
+  t.after(() => setNodesConfigProvider(undefined));
+  const services = createGatewayServices();
+  t.after(() => services.watchers.reset());
+  const nodeRead = new Map(buildRawGatewayTools(services).map((tool) => [tool.name, tool])).get("node_read")!;
+  const ctx = createHecatosToolContext({ sessionId: "s-grep-page", getBranch: () => [] });
+
+  // 1. Grep page 1 + page 2 (final page retains from match #200) + partialReasons preserved alongside hasMore.
+  grepResponder = (body) => {
+    if ((body.matchOffset ?? 0) === 0) {
+      return {
+        path: body.path,
+        matches: 200,
+        filesScanned: 3,
+        truncated: true,
+        complete: false,
+        hasMore: true,
+        nextMatchOffset: 200,
+        truncationReason: "max_matches",
+        partialReasons: ["skipped_oversized_file", "max_matches"],
+        encoding: "utf8",
+        content: "1: hit-1",
+      };
+    }
+    return {
+      path: body.path,
+      matches: 15,
+      filesScanned: 3,
+      matchOffset: 200,
+      truncated: false,
+      complete: true,
+      hasMore: false,
+      encoding: "utf8",
+      content: "201: hit-201",
+    };
+  };
+  const p1 = await nodeRead.execute("gp1", { node: cfg.name, path: "/logs", grep: "hit-" }, undefined, undefined, ctx);
+  assert.equal(p1.isError, false);
+  assert.equal("matchOffset" in seenBodies.at(-1).body, false, "matchOffset=0 must be omitted on wire");
+  assert.match((p1.content[0] as any).text, /200 matches shown, 3 files scanned.*continue with matchOffset: 200/);
+  assert.match((p1.content[0] as any).text, /skipped_oversized_file/);
+
+  const p2 = await nodeRead.execute("gp2", { node: cfg.name, path: "/logs", grep: "hit-", matchOffset: 200 }, undefined, undefined, ctx);
+  assert.equal(p2.isError, false);
+  assert.equal(seenBodies.at(-1).body.matchOffset, 200);
+  assert.match((p2.content[0] as any).text, /15 matches, from match #200, 3 files scanned\) — complete/);
+
+  // 2. Zero-progress hasMore (nextMatchOffset <= reqOffset) must NEVER print a looping continue hint.
+  grepResponder = (body) => ({
+    path: body.path,
+    matches: 0,
+    filesScanned: 1,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    truncationReason: "output_budget",
+    partialReasons: ["output_budget"],
+    encoding: "utf8",
+    content: "",
+  });
+  const zeroProgress = await nodeRead.execute("gp-zero", { node: cfg.name, path: "/logs/a.log", grep: "hit-" }, undefined, undefined, ctx);
+  assert.doesNotMatch((zeroProgress.content[0] as any).text, /continue with matchOffset/);
+  assert.match((zeroProgress.content[0] as any).text, /output budget too small/);
+
+  // 2b. Non-hasMore partial grep preserves output_budget alongside earlier soft reasons (e.g. skipped_oversized_file),
+  //     and max_match_offset ceiling renders a non-looping narrow-scope hint.
+  grepResponder = (body) => ({
+    path: body.path,
+    matches: 1,
+    filesScanned: 2,
+    truncated: true,
+    complete: false,
+    hasMore: false,
+    truncationReason: "skipped_oversized_file",
+    partialReasons: ["skipped_oversized_file", "output_budget"],
+    encoding: "utf8",
+    content: "3: hit-1",
+  });
+  const softPartial = await nodeRead.execute("gp-soft-partial", { node: cfg.name, path: "/logs", grep: "hit-" }, undefined, undefined, ctx);
+  assert.match((softPartial.content[0] as any).text, /partial \(skipped_oversized_file, output_budget\)/);
+
+  grepResponder = (body) => ({
+    path: body.path,
+    matches: 200,
+    filesScanned: 1,
+    matchOffset: 100_000,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    truncationReason: "max_match_offset",
+    partialReasons: ["max_match_offset"],
+    encoding: "utf8",
+    content: "100001: hit",
+  });
+  const ceilingHit = await nodeRead.execute("gp-ceil", { node: cfg.name, path: "/logs/big.log", grep: "hit", matchOffset: 100_000 }, undefined, undefined, ctx);
+  assert.match((ceilingHit.content[0] as any).text, /matchOffset ceiling reached — narrow path\/pattern/);
+  assert.doesNotMatch((ceilingHit.content[0] as any).text, /continue with matchOffset/);
+
+  // 2c. resultRef grep pagination capability ordering: missing result-grep-v1 reports result-grep-v1 first,
+  //     whereas having result-grep-v1 without grep-pagination-v1 reports grep-pagination-v1.
+  caps = ["command-journal-v1", "persistent-results-v1", "read-lines-grep-v1", "read-completeness-v1", "text-encoding-v1"];
+  invalidateNodeHealthCache(cfg);
+  const missingResultGrep = await nodeRead.execute("gp-res-nogrep", { resultRef: { node: cfg.name, id: "r1" }, grep: "hit", matchOffset: 50 }, undefined, undefined, ctx);
+  assert.equal(missingResultGrep.isError, true);
+  assert.match((missingResultGrep.content[0] as any).text, /does not support resultRef grep/);
+  assert.doesNotMatch((missingResultGrep.content[0] as any).text, /grep-pagination-v1/);
+
+  caps = ["command-journal-v1", "persistent-results-v1", "result-grep-v1", "read-lines-grep-v1", "read-completeness-v1", "text-encoding-v1"];
+  invalidateNodeHealthCache(cfg);
+  const missingResultPage = await nodeRead.execute("gp-res-nopage", { resultRef: { node: cfg.name, id: "r1" }, grep: "hit", matchOffset: 50 }, undefined, undefined, ctx);
+  assert.equal(missingResultPage.isError, true);
+  assert.match((missingResultPage.content[0] as any).text, /grep-pagination-v1/);
+
+  caps = [
+    "command-journal-v1",
+    "persistent-results-v1",
+    "result-grep-v1",
+    "read-lines-grep-v1",
+    "read-completeness-v1",
+    "grep-pagination-v1",
+    "text-encoding-v1",
+  ];
+  invalidateNodeHealthCache(cfg);
+  grepResponder = (body) => ({
+    section: "stdout",
+    matches: 5,
+    matchOffset: 50,
+    truncated: false,
+    complete: true,
+    hasMore: false,
+    encoding: "utf8",
+    content: "51: hit-51",
+  });
+  const resPage = await nodeRead.execute("gp-res-ok", { resultRef: { node: cfg.name, id: "r1" }, grep: "hit", matchOffset: 50 }, undefined, undefined, ctx);
+  assert.equal(resPage.isError, false);
+  assert.equal(seenBodies.at(-1).url, "/result/read");
+  assert.equal(seenBodies.at(-1).body.matchOffset, 50);
+  assert.match((resPage.content[0] as any).text, /5 matches, from match #50\) — complete/);
+
+  // 3. Oversized grep response retries via fitReadPage (halving maxBytes) instead of emitting stale "— complete" header!
+  const requestedMaxBytes: number[] = [];
+  grepResponder = (body) => {
+    requestedMaxBytes.push(body.maxBytes);
+    if (body.maxBytes > 12_288) {
+      return {
+        path: body.path,
+        matches: 10,
+        filesScanned: 1,
+        truncated: false,
+        complete: true,
+        hasMore: false,
+        encoding: "utf8",
+        content: '"'.repeat(20_000), // JSON-escaped > 40 KiB!
+      };
+    }
+    return {
+      path: body.path,
+      matches: 4,
+      filesScanned: 1,
+      truncated: true,
+      complete: false,
+      hasMore: true,
+      nextMatchOffset: 4,
+      truncationReason: "output_budget",
+      partialReasons: ["output_budget"],
+      encoding: "utf8",
+      content: "1: short",
+    };
+  };
+  const retried = await nodeRead.execute("gp-retry", { node: cfg.name, path: "/logs/q.log", grep: "q" }, undefined, undefined, ctx);
+  assert.equal(retried.isError, false);
+  assert.ok(requestedMaxBytes.length >= 2 && requestedMaxBytes[1] < requestedMaxBytes[0], `expected fitReadPage to halve maxBytes, got ${requestedMaxBytes}`);
+  assert.match((retried.content[0] as any).text, /4 matches shown.*continue with matchOffset: 4/);
+
+  // 4. Legacy node lacking grep-pagination-v1 fails closed on matchOffset > 0, and suppresses spurious tailLines "— truncated"
+  //    ONLY when no single-line truncation occurred!
+  caps = ["command-journal-v1", "persistent-results-v1", "result-grep-v1", "read-lines-grep-v1", "read-completeness-v1", "text-encoding-v1"];
+  invalidateNodeHealthCache(cfg);
+  const legacyDenied = await nodeRead.execute("gp-legacy", { node: cfg.name, path: "/logs", grep: "hit-", matchOffset: 200 }, undefined, undefined, ctx);
+  assert.equal(legacyDenied.isError, true);
+  assert.match((legacyDenied.content[0] as any).text, /grep-pagination-v1/);
+
+  grepResponder = (body) => ({
+    path: body.path,
+    bytes: 500,
+    encoding: "utf8",
+    sourceEncoding: "utf8",
+    bom: false,
+    lineNumbered: true,
+    startLine: 41,
+    endLine: 50,
+    totalLines: 50,
+    truncated: true,
+    content: "41: a\n50: b",
+  });
+  const legacyCleanTail = await nodeRead.execute("tail-leg-clean", { node: cfg.name, path: "/logs/a.log", tailLines: 10 }, undefined, undefined, ctx);
+  assert.doesNotMatch((legacyCleanTail.content[0] as any).text, /— truncated/);
+
+  grepResponder = (body) => ({
+    path: body.path,
+    bytes: 50000,
+    encoding: "utf8",
+    sourceEncoding: "utf8",
+    bom: false,
+    lineNumbered: true,
+    startLine: 10,
+    endLine: 10,
+    totalLines: 10,
+    truncated: true,
+    content: "10: xxxxx ... [line truncated]",
+  });
+  const legacyClippedTail = await nodeRead.execute("tail-leg-clip", { node: cfg.name, path: "/logs/mega.log", tailLines: 1 }, undefined, undefined, ctx);
+  assert.match((legacyClippedTail.content[0] as any).text, /— truncated/);
+
+  // 5. Validation guards on flattened node_read.parameters (both MCP and execute).
+  for (const invalid of [
+    {},
+    { node: "n" },
+    { path: "/a" },
+    { resultRef: { node: "", id: "r1" } },
+    { resultRef: { node: "n", id: "r1" }, node: "n" },
+    { resultRef: { node: "n", id: "r1" }, limit: 65536 },
+    { node: "n", path: "/a", matchOffset: 10 },
+    { node: "n", path: "/a", grep: "x", matchOffset: 100_001 },
+  ]) {
+    const err = validateToolArguments(nodeRead, invalid);
+    assert.ok(typeof err === "string" && err.length > 0, `expected error for ${JSON.stringify(invalid)}`);
+    assert.doesNotMatch(err, /recovery/);
+  }
+});

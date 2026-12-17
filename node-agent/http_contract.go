@@ -64,6 +64,7 @@ type reqBody struct {
 	IsRegex              *bool              `json:"isRegex,omitempty"`
 	CaseSensitive        *bool              `json:"caseSensitive,omitempty"`
 	ContextLines         *int               `json:"contextLines,omitempty"`
+	MatchOffset          *int               `json:"matchOffset,omitempty"`
 	Retention            *string            `json:"retention,omitempty"`
 	OwnerId              *string            `json:"ownerId,omitempty"`
 	Recursive            *bool              `json:"recursive"`

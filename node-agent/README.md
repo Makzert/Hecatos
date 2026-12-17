@@ -148,7 +148,7 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 | `POST /session/close` | `{ sessionId, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ closed, sessionId, queuedMs? }` |
 | `POST /session/list` | `{}` | `{ sessions: [...] }` |
 | `POST /bg/start` | `{ command? \| (program?, args?), env?, stdinData?, stdin?, sessionId?, cwd?, timeout?, retention?, ownerId?, sourceEncoding?, shellProfile?, mutationLane?, queueWaitMs?, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ bgId, jobId, osPid, status, mode, command, cwd, stdin, retention, queuedMs? }` |
-| `POST /bg/status` | `{ bgId }` | `{ status, exitCode?, runningMs, stdout, stderr, stdoutHead?, stderrHead?, stdoutTextBytes?, stderrTextBytes?, tailTruncated, outputTruncated, stdin, input, finalizing, resultRef?, resultBytes? }`（终态支持 24 KiB 内联 + 4 KiB 不可变头部预览，避免丢失顶部关键信息） |
+| `POST /bg/status` | `{ bgId }` | `{ status, exitCode?, runningMs, stdout, stderr, stdoutHead?, stderrHead?, stdoutTextBytes?, stderrTextBytes?, tailTruncated, outputTruncated, stdin, input, finalizing, resultRef?, resultBytes? }`（终态落账完成前不暴露 `resultRef` 且不生成观察行；终态支持 24 KiB 内联 + 4 KiB 不可变头部预览，避免丢失顶部关键信息） |
 | `POST /bg/read` | `{ bgId, cursor?, limit? }` | 按游标分页读取实时输出与 stdin 状态快照（32 KiB 响应预算） |
 | `POST /bg/write` | `{ bgId, input?, eof?, inputSeq }` | 向启用 `stdin: true` 的后台任务有序写入文本（最多 16 KiB）及可选关闭标准输入（`eof: true`，允许省略 `input`），按 `inputSeq` 幂等防重 |
 | `POST /bg/kill` | `{ bgId, commandId?, commandSessionId?, streamId?, commandSeq? }` | `{ killed, status }`（整树 SIGKILL） |
@@ -172,7 +172,7 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 | `POST /command/list` | `{ streamId, fromSeq?, toSeq? }` | `{ streamId, headSeq, commands: [...] }` |
 | `POST /command/reconcile` | `{ commandId, reconcileStatus: canceled\|failed, expectedStatus?, reason? }` | 人工核对中断命令（禁止伪造 `succeeded`） |
 | `POST /result/status` | `{ resultId }` | `{ resultId, state, totalBytes, contentHash, captureComplete, ... }` |
-| `POST /result/read` | `{ resultId, section?, offset?, limit? }` 或 `{ resultId, section?, grep, isRegex?, caseSensitive?, contextLines?, maxBytes? }` | 分页正文含 `nextOffset`；搜索返回 `matches`、`complete`、`partialReasons` 和有界内容 |
+| `POST /result/read` | `{ resultId, section?, offset?, limit? }` 或 `{ resultId, section?, grep, isRegex?, caseSensitive?, contextLines?, matchOffset?, maxBytes? }` | 分页正文含 `nextOffset`；搜索返回 `matches`、`complete`、`hasMore`、`nextMatchOffset`、`partialReasons` 和有界内容 |
 | `POST /media/ticket` | `{ path }` | 签发 5 分钟短期票证与本机可访问地址 |
 | `GET/HEAD /media?ticket=...` | — | 凭票证流式输出（支持 Range） |
 | `POST /update` | `{ path, sha256, targetVersion?, targetBuildSeq?, signature?, queueWaitMs? }` | 校验已上传新二进制（配置 `--update-pubkey`/`HECATOS_UPDATE_PUBKEY` 时强制要求合法 `targetVersion` 与正整数 `targetBuildSeq >= 1`、校验 `"hecatos-node-agent-update-v3\n<sha256>\n<os>/<arch>\n<targetVersion>\n<targetBuildSeq>"` 的 Ed25519 `signature`，并基于 SQLite `update_watermarks` 单调高水位 `(major, minor, patch, build_seq)` 拒绝任何降级或同序号重放，成功后才推进水位；单文件描述符无跟随防符号链接哈希与暂存）并排空后原子替换重启 |
@@ -228,11 +228,13 @@ ssh user@host "~/node-agent-linux-amd64 --port 18789 --token <secret> --fence-cl
 
 同 `commandId` 若携带不同请求体（`requestHash` 不一致），统一返回 HTTP `409 request_hash_mismatch`，绝不静默复用旧结果。
 
-## 持久结果与按需搜索、分页（`persistent-results-v1`、`result-grep-v1`）
+## 持久结果与按需搜索、分页（`persistent-results-v1`、`result-grep-v1`、`grep-pagination-v1`）
 
 - 所有命令输出从采集源头同步落盘至 SQLite `result_objects`/`result_chunks`，内存预览采用全局 64 MiB `bgTailBytes` 预算 + 4 KiB 不可变 `headPreview` + 24 KiB 终态内联窗口，并在截断时内联展示 `resultRef` 分页指引。
 - `result-grep-v1` 在既有持久结果分块上按请求 Context 扫描。每批分块有界读取并在匹配前释放 SQLite rows，初始 section 长度固定；collecting、incomplete 和缺失分块均返回 partial 状态，不会把断开的末行当完整结果。Gateway 在 `node_read({ resultRef, grep })` 通过 capability 门控搜索，旧节点提示按游标分页。
+- `grep-pagination-v1` 为 `/read` 与 `/result/read` 的 `grep` 搜索提供按匹配序号续读的 `matchOffset`（`0..100000`）与 `hasMore`/`nextMatchOffset` 游标，支持原子前文上下文回滚、单条匹配重试以及零进展/上限防死循环保护；普通切片读取（`startLine`/`endLine`/`tailLines`/`offset`/`limit`）的 `truncated` 仅反映实际截断（完整返回请求窗口时不误报 `truncated: true`）。
 - `read-completeness-v1` 通告目录 grep 解码、文件访问和输出截断的部分结果原因；旧节点的完整性保持 unknown。
+- Unix 默认执行环境：open 模式（未启用 `--allowlist`）在进程默认 `PATH` 中追加合法绝对路径的 `$HOME/.local/bin`（剥离空段防止当前目录注入；`--allowlist` 模式不追加用户目录）；当进程继承与调用方显式 `env` 均未设置 `LC_ALL`/`LC_CTYPE`/`LANG` 时自动回退可用 UTF-8 locale（macOS 探测 `C.UTF-8`/`UTF-8`，Linux 探测 `C.utf8`/`C.UTF-8`），避免 BSD `ps` 等工具在 LaunchAgent 环境下输出 `vis(3)` 字节转义乱码。
 - Gateway 强制 32 KiB 模型上下文预算；超出部分返回 `resultMode: "reference"` 与稳定 `resultRef: { id }`（同时在头尾预览不超预算时内联呈现头尾摘要 + `resultRef` 指引），按需通过 `/result/read` 分页拉取。
 - 按完成顺序保留前台 512 条、BG 256 条、观察 256 条，独立总字节预算 `--result-budget-bytes`（默认 1 GiB），每分钟与发布时自动回收旧终态分块（保留 `expired` 元信息，返回 `410 result_expired`，不删除命令身份）。
 - `journal-epoch-v1` 在 `/health` 与命令查询中通告稳定 `journalEpoch`（同库重启不变，换库变更），恢复请求通过 `x-hecatos-journal-epoch` 请求头防跨库误派。

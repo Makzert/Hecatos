@@ -1,5 +1,6 @@
 import { toolInvocations } from "../brain/tool-invocations.ts";
 import { Type } from "typebox";
+import { stringEnum } from "../runtime/tool-contract.ts";
 import { confirmRecoveryDecision, completeRecoveryOperation, completeRecoveryStep, getRecoveryObservation, getRecoveryOperation, recordRecoveryObservation, type RecoveryOperation } from "../brain/recovery-actions.ts";
 import type { CommandLanes } from "./command-lanes.ts";
 import { observeTransferStep, resumeTransferPlan, verifyTransferPlan } from "./transfer-recovery.ts";
@@ -13,7 +14,7 @@ import { withNodeVerification } from "./node-verification.ts";
 import { forgetBgInputState, rememberBgInputRecovery } from "./bg-resources.ts";
 
 export const recoveryParameter = Type.Object({
-  recovery: Type.Object({ operationRef: Type.String({ minLength: 1 }), action: Type.Union([Type.Literal("retry"), Type.Literal("adopt"), Type.Literal("cancel")]) }, { additionalProperties: false }),
+  recovery: Type.Object({ operationRef: Type.String({ minLength: 1 }), action: stringEnum(["retry", "adopt", "cancel"] as const) }, { additionalProperties: false }),
 }, { additionalProperties: false });
 
 const terminal = new Set(["succeeded", "failed", "done", "error", "canceled", "timed_out", "killed"]);

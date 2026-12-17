@@ -1,6 +1,5 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
-import type { HecatosToolDefinition } from "../../runtime/tool-contract.ts";
+import { stringEnum, type HecatosToolDefinition } from "../../runtime/tool-contract.ts";
 import { getNodeHealth, requireFileMetadataCapabilities, requireNodeCapability } from "../capabilities.ts";
 import type { CommandLanes } from "../command-lanes.ts";
 import { commandDetails } from "../command-types.ts";
@@ -14,10 +13,13 @@ import { fitUnreferencedToolText, MODEL_RESULT_BYTES, modelResultBytes, resultMe
 const DEFAULT_RESULT_REF_PAGE_BYTES = 24_576;
 const DEFAULT_PAGED_TEXT_READ_BYTES = 24_576;
 
+const MAX_GREP_MATCH_OFFSET = 100_000;
+
 const readModelFields = [
   "path", "section", "offset", "nextOffset", "eof", "bytes", "totalBytes", "fileBytes", "textBytes", "encoding",
   "sourceEncoding", "bom", "startLine", "endLine", "totalLines", "nextLine", "hasMore", "lineNumbered",
-  "tailWindowOffset", "sha256", "truncated", "truncationReason", "completeness", "resultState", "captureComplete", "matches", "filesScanned",
+  "tailWindowOffset", "sha256", "truncated", "truncationReason", "completeness", "resultState", "captureComplete",
+  "matches", "filesScanned", "matchOffset", "nextMatchOffset",
 ] as const;
 
 function readMetadata(response: Record<string, unknown>): Record<string, unknown> {
@@ -34,14 +36,19 @@ function readMetadata(response: Record<string, unknown>): Record<string, unknown
   return metadata;
 }
 
-function readPageResult(text: string, metadata: Record<string, unknown>, details: Record<string, unknown>) {
+function readPageResult(
+  text: string,
+  metadata: Record<string, unknown>,
+  details: Record<string, unknown>,
+  retryable = false,
+) {
   const result = toolResult(text, { ...details, ...metadata, previewIncludesRef: true });
   const footer = { type: "text" as const, text: `[node_read metadata] ${JSON.stringify(metadata)}` };
   const content = [...result.content, footer];
   if (!result.isError && result.content[0]?.text === text && modelResultBytes(content) <= MODEL_RESULT_BYTES) {
     return { ...result, content };
   }
-  const hasPagination = ["nextOffset", "nextLine", "hasMore", "startLine"].some((key) => key in metadata);
+  const hasPagination = retryable || ["nextOffset", "nextLine", "hasMore", "startLine"].some((key) => key in metadata);
   if (!hasPagination && metadata.encoding !== "base64") {
     const newline = text.indexOf("\n");
     const header = newline < 0 ? text : text.slice(0, newline);
@@ -73,16 +80,22 @@ async function fitReadPage(
 }
 
 const grepParameters = {
-  grep: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: "Search for a literal string or regular expression" })),
-  isRegex: Type.Optional(Type.Boolean({ description: "Treat grep as a regular expression (default false)" })),
-  caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive grep matching (default true)" })),
-  contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Context lines around each grep match (0..10)" })),
+  grep: Type.Optional(Type.String({ minLength: 1, maxLength: 4096, description: "Search literal/regex (mutually exclusive with startLine/endLine/tailLines/offset/limit/hash/text)" })),
+  isRegex: Type.Optional(Type.Boolean({ description: "Treat grep as a regular expression, default false (requires grep)" })),
+  caseSensitive: Type.Optional(Type.Boolean({ description: "Case-sensitive grep matching, default true (requires grep)" })),
+  contextLines: Type.Optional(Type.Integer({ minimum: 0, maximum: 10, description: "Context lines 0..10 around each grep match (requires grep)" })),
+  matchOffset: Type.Optional(Type.Integer({ minimum: 0, maximum: MAX_GREP_MATCH_OFFSET, description: "Skip first N matches to continue truncated grep, 0..100000 (requires grep)" })),
 };
 
 function grepArgumentError(args: Record<string, any>): string | undefined {
   if (args.grep === undefined) {
-    if (args.isRegex !== undefined || args.caseSensitive !== undefined || args.contextLines !== undefined) {
-      return "isRegex, caseSensitive, and contextLines require grep";
+    if (
+      args.isRegex !== undefined ||
+      args.caseSensitive !== undefined ||
+      args.contextLines !== undefined ||
+      args.matchOffset !== undefined
+    ) {
+      return "isRegex, caseSensitive, contextLines, and matchOffset require grep";
     }
     return undefined;
   }
@@ -96,11 +109,20 @@ function grepArgumentError(args: Record<string, any>): string | undefined {
   if (args.contextLines !== undefined && (!Number.isInteger(args.contextLines) || args.contextLines < 0 || args.contextLines > 10)) {
     return "contextLines must be an integer between 0 and 10";
   }
+  if (args.matchOffset !== undefined && (!Number.isInteger(args.matchOffset) || args.matchOffset < 0 || args.matchOffset > MAX_GREP_MATCH_OFFSET)) {
+    return `matchOffset must be an integer between 0 and ${MAX_GREP_MATCH_OFFSET}`;
+  }
   return undefined;
 }
 
 function grepOptions(args: Record<string, any>) {
-  return { grep: args.grep, isRegex: args.isRegex, caseSensitive: args.caseSensitive, contextLines: args.contextLines };
+  return {
+    grep: args.grep,
+    isRegex: args.isRegex,
+    caseSensitive: args.caseSensitive,
+    contextLines: args.contextLines,
+    ...(typeof args.matchOffset === "number" && args.matchOffset > 0 ? { matchOffset: args.matchOffset } : {}),
+  };
 }
 
 function searchMetadata(value: any, supportsCompleteness: boolean) {
@@ -109,10 +131,42 @@ function searchMetadata(value: any, supportsCompleteness: boolean) {
   return readMetadata({ ...value, completeness });
 }
 
+function formatGrepStatusSuffix(r: any, metadata: Record<string, unknown>, reqOffset: number): string {
+  const partialReasons = Array.isArray(metadata.partialReasons) ? (metadata.partialReasons as string[]) : [];
+  const extraReasons = partialReasons.filter((reason) => reason !== "max_matches" && reason !== "output_budget" && reason !== "max_match_offset");
+  const extraNote = extraReasons.length > 0 ? `; also partial: ${extraReasons.join(", ")}` : "";
+  if (r.hasMore === true) {
+    if (typeof r.nextMatchOffset === "number" && r.nextMatchOffset > reqOffset) {
+      return `partial (more available — continue with matchOffset: ${r.nextMatchOffset}${extraNote})`;
+    }
+    if (partialReasons.includes("max_match_offset")) {
+      return `partial (matchOffset ceiling reached — narrow path/pattern${extraNote})`;
+    }
+    return `partial (output budget too small for next match — reduce contextLines or narrow path/pattern${extraNote})`;
+  }
+  if (r.truncated === true || metadata.completeness === "partial") {
+    const reason = typeof r.truncationReason === "string" && r.truncationReason ? r.truncationReason : undefined;
+    const reasonParts = [...(reason ? [reason] : []), ...partialReasons.filter((x) => x !== reason)];
+    return reasonParts.length > 0 ? `partial (${reasonParts.join(", ")})` : "partial";
+  }
+  return String(metadata.completeness ?? "unknown");
+}
+
 export function validateNodeReadArguments(args: Record<string, any>): string | undefined {
   const grepError = grepArgumentError(args);
   if (grepError) return grepError;
   if (args.resultRef !== undefined) {
+    if (
+      !args.resultRef ||
+      typeof args.resultRef !== "object" ||
+      Array.isArray(args.resultRef) ||
+      typeof args.resultRef.node !== "string" ||
+      args.resultRef.node.trim().length === 0 ||
+      typeof args.resultRef.id !== "string" ||
+      args.resultRef.id.trim().length === 0
+    ) {
+      return "resultRef must be { node, id } with non-empty strings";
+    }
     if (
       args.node !== undefined ||
       args.path !== undefined ||
@@ -123,7 +177,7 @@ export function validateNodeReadArguments(args: Record<string, any>): string | u
       args.endLine !== undefined ||
       args.tailLines !== undefined
     ) {
-      return "resultRef and file path parameters are mutually exclusive";
+      return "resultRef cannot be combined with node, path, hash, text, sourceEncoding, startLine, endLine, or tailLines (omit top-level node/path and pass only resultRef + optional section/offset/limit/grep)";
     }
     if (args.offset !== undefined && (!Number.isInteger(args.offset) || args.offset < 0)) {
       return "offset must be a non-negative integer";
@@ -134,6 +188,9 @@ export function validateNodeReadArguments(args: Record<string, any>): string | u
     return undefined;
   }
 
+  if (typeof args.node !== "string" || args.node.trim().length === 0 || typeof args.path !== "string" || args.path.trim().length === 0) {
+    return "node_read requires either { node, path } or { resultRef }";
+  }
   if (args.section !== undefined) {
     return "section is only valid when reading a resultRef";
   }
@@ -184,27 +241,29 @@ export function createFileTools(commands: CommandLanes) {
     node_read: {
       name: "node_read",
       label: "Node Read",
-      description: "Read or search remote files and persisted command results. For byte or line pagination, continue with nextOffset or nextLine from the separate metadata block.",
+      description: "Read or search remote files/directories (node+path) and persisted command results (resultRef+section). Continue paging with nextOffset, nextLine, or matchOffset from the separate metadata block.",
       promptSnippet: "Read lines, tail logs, grep files/directories, or load images on a remote node",
-      parameters: Type.Union([Type.Object({
-        node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
-        path: Type.String({ description: "Absolute file path (or directory path when using grep)" }),
-        startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line for streaming line reads" })),
-        endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based inclusive end line (max 2000 lines / 24 KiB per page)" })),
-        tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Read last N lines of a file or log (1..2000)" })),
+      parameters: Type.Object({
+        node: Type.Optional(Type.String({ description: "Target node name (with path; call node_status to list configured nodes; mutually exclusive with resultRef)." })),
+        path: Type.Optional(Type.String({ description: "Absolute file path, or directory path when using grep (with node; mutually exclusive with resultRef)" })),
+        resultRef: Type.Optional(Type.Object(
+          {
+            node: Type.String({ minLength: 1, description: "Node owning the persisted result" }),
+            id: Type.String({ minLength: 1, description: "Persisted result id" }),
+          },
+          { additionalProperties: false, description: "Persisted command result reference (omit top-level node/path; mutually exclusive with node/path/startLine/endLine/tailLines/hash/text/sourceEncoding)" },
+        )),
+        section: Type.Optional(stringEnum(["payload", "stdout", "stderr"] as const, { description: "Result section for resultRef only (default payload)" })),
+        startLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based start line for streaming line reads (mutually exclusive with tailLines/grep/offset/limit/text:false/resultRef)" })),
+        endLine: Type.Optional(Type.Integer({ minimum: 1, description: "1-based inclusive end line, max 2000 lines / 24 KiB per page (mutually exclusive with tailLines/grep/offset/limit/text:false/resultRef)" })),
+        tailLines: Type.Optional(Type.Integer({ minimum: 1, maximum: 2000, description: "Read last N lines of a file or log, 1..2000 (mutually exclusive with startLine/endLine/grep/offset/limit/text:false/resultRef)" })),
         ...grepParameters,
-        offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset (UTF-8 rune-aligned when text=true)" })),
-        limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max bytes to read (default 24576 for text/resultRef, 65536 for raw bytes)" })),
-        hash: Type.Optional(Type.Boolean({ description: "Also return complete file SHA-256" })),
-        text: Type.Optional(Type.Boolean({ description: "Decode text as UTF-8 (default true on capable nodes unless raw offset/limit without text is passed); false forces raw base64/byte reads" })),
-        sourceEncoding: Type.Optional(Type.String({ description: "Source charset: auto, utf8, utf16le, utf16be, gbk, or gb18030" })),
-      }, { additionalProperties: false }), Type.Object({
-        resultRef: Type.Object({ node: Type.String(), id: Type.String({ minLength: 1 }) }, { additionalProperties: false }),
-        section: Type.Optional(Type.Union([Type.Literal("payload"), Type.Literal("stdout"), Type.Literal("stderr")])),
-        ...grepParameters,
-        offset: Type.Optional(Type.Integer({ minimum: 0 })),
-        limit: Type.Optional(Type.Integer({ minimum: 1, maximum: MODEL_RESULT_BYTES })),
-      }, { additionalProperties: false })]),
+        offset: Type.Optional(Type.Integer({ minimum: 0, description: "Byte offset for raw/text byte reads or resultRef, UTF-8 rune-aligned when text=true (mutually exclusive with startLine/endLine/tailLines/grep)" })),
+        limit: Type.Optional(Type.Integer({ minimum: 1, description: "Max bytes to read (default 24576 for text/resultRef, <=32768 for resultRef, 65536 for raw bytes; mutually exclusive with startLine/endLine/tailLines/grep)" })),
+        hash: Type.Optional(Type.Boolean({ description: "Also return complete file SHA-256 (mutually exclusive with grep/resultRef)" })),
+        text: Type.Optional(Type.Boolean({ description: "Decode text as UTF-8 (default true on capable nodes unless raw offset/limit without text is passed); false forces raw base64/byte reads (mutually exclusive with grep/resultRef; text:false exclusive with startLine/endLine/tailLines/sourceEncoding)" })),
+        sourceEncoding: Type.Optional(Type.String({ description: "Source charset: auto, utf8, utf16le, utf16be, gbk, or gb18030 (mutually exclusive with text:false/resultRef)" })),
+      }, { additionalProperties: false }),
       async execute(_toolCallId, params: any, _signal, _onUpdate, _ctx) {
         const argErr = validateNodeReadArguments(params ?? {});
         if (argErr) return toolResult(argErr, {}, true);
@@ -219,13 +278,22 @@ export function createFileTools(commands: CommandLanes) {
               if (!health.capabilities.includes("result-grep-v1")) {
                 return toolResult(`Node "${cfg.name}" does not support resultRef grep. Page through section "${section}" using node_read with the same resultRef and nextOffset, or update the node-agent with node_update({ node: ${JSON.stringify(cfg.name)} }).`, { resultRef, section }, true);
               }
+              const reqOffset = typeof params.matchOffset === "number" ? params.matchOffset : 0;
+              if (reqOffset > 0) {
+                await requireNodeCapability(cfg, "grep-pagination-v1", health);
+              }
               return await fitReadPage(async (maxBytes) => {
                 _signal?.throwIfAborted();
                 const r = await callNode(cfg, "/result/read", { resultId: resultRef.id, section, ...grepOptions(params), maxBytes });
                 const metadata = searchMetadata({ ...r, resultState: r.state }, true);
-                const text = `[${cfg.name}] result grep in ${section} (${r.matches} matches) — ${metadata.completeness}
+                const offsetNote = reqOffset > 0 ? `, from match #${reqOffset}` : "";
+                const countLabel = r.hasMore === true || r.truncated === true
+                  ? `${r.matches} match${r.matches === 1 ? "" : "es"} shown${offsetNote}`
+                  : `${r.matches} match${r.matches === 1 ? "" : "es"}${offsetNote}`;
+                const statusSuffix = formatGrepStatusSuffix(r, metadata, reqOffset);
+                const text = `[${cfg.name}] result grep in ${section} (${countLabel}) — ${statusSuffix}
 ${r.content || "(no matches returned)"}`;
-                return readPageResult(text, metadata, { resultRef, matches: r.matches, complete: r.complete });
+                return readPageResult(text, metadata, { resultRef, matches: r.matches, complete: r.complete }, true);
               });
             }
             return await fitReadPage(async (limit) => {
@@ -262,18 +330,28 @@ ${r.content || "(no matches returned)"}`;
             health = await requireNodeCapability(cfg, "text-encoding-v1", health);
           }
           const hasReadCompleteness = Boolean(health?.capabilities?.includes("read-completeness-v1"));
+          const hasGrepPagination = Boolean(health?.capabilities?.includes("grep-pagination-v1"));
 
           if (wantsGrep) {
+            const reqOffset = typeof params.matchOffset === "number" ? params.matchOffset : 0;
+            if (reqOffset > 0) {
+              health = await requireNodeCapability(cfg, "grep-pagination-v1", health);
+            }
             return await fitReadPage(async (maxBytes) => {
               _signal?.throwIfAborted();
               const r = await callNode(cfg, "/read", { path: params.path, ...grepOptions(params), sourceEncoding: params.sourceEncoding, maxBytes });
               const metadata = searchMetadata(r, hasReadCompleteness);
-              const header = `[${cfg.name}] grep ${JSON.stringify(params.grep)} in ${r.path} (${r.matches} match${r.matches === 1 ? "" : "es"}, ${r.filesScanned} file${r.filesScanned === 1 ? "" : "s"} scanned) — ${metadata.completeness}`;
+              const offsetNote = reqOffset > 0 ? `, from match #${reqOffset}` : "";
+              const countLabel = r.hasMore === true || r.truncated === true
+                ? `${r.matches} match${r.matches === 1 ? "" : "es"} shown${offsetNote}`
+                : `${r.matches} match${r.matches === 1 ? "" : "es"}${offsetNote}`;
+              const statusSuffix = formatGrepStatusSuffix(r, metadata, reqOffset);
+              const header = `[${cfg.name}] grep ${JSON.stringify(params.grep)} in ${r.path} (${countLabel}, ${r.filesScanned} file${r.filesScanned === 1 ? "" : "s"} scanned) — ${statusSuffix}`;
               return readPageResult(`${header}
 ${r.content || "(no matches returned)"}`, metadata, {
                 node: cfg.name, path: r.path, grep: params.grep, matches: r.matches, filesScanned: r.filesScanned,
                 ...(hasReadCompleteness ? { complete: r.complete } : {}),
-              });
+              }, true);
             });
           }
 
@@ -292,8 +370,18 @@ ${r.content || "(no matches returned)"}`, metadata, {
                   ? (r.endLine >= r.startLine ? `lines ${r.startLine}-${r.endLine}` : "0 lines")
                   : "lines";
                 const totalPart = typeof r.totalLines === "number" ? ` of ${r.totalLines}` : "";
+                const legacyCompleteTail =
+                  wantsTail &&
+                  !hasGrepPagination &&
+                  typeof r.startLine === "number" &&
+                  typeof r.endLine === "number" &&
+                  typeof r.totalLines === "number" &&
+                  r.endLine === r.totalLines &&
+                  (r.endLine - r.startLine + 1) >= Math.min(params.tailLines, r.totalLines) &&
+                  !r.truncationReason &&
+                  !String(r.content ?? "").includes("... [line truncated]");
                 const moreHint = r.hasMore && typeof r.nextLine === "number" ? ` — more available (next: startLine: ${r.nextLine})`
-                  : r.truncated ? " — truncated" : "";
+                  : (r.truncated && !legacyCompleteTail) ? " — truncated" : "";
                 header = `[${cfg.name}] ${r.path} (${rangePart}${totalPart}, ${r.bytes} bytes)${moreHint}`;
               }
               return readPageResult(`${header}
@@ -479,7 +567,7 @@ ${body}`, readMetadata(r), { ...resultMetadata(r, cfg.name), node: cfg.name, pat
         "rm refuses to remove / ; cp/mv of directories require recursive: true.",
       ],
       parameters: Type.Object({
-        action: StringEnum(["stat", "rm", "mv", "cp"] as const),
+        action: stringEnum(["stat", "rm", "mv", "cp"] as const),
         node: Type.String({ description: "Target node name (call node_status to list configured nodes)." }),
         path: Type.Optional(Type.String({ description: "Path (required for stat/rm)" })),
         src: Type.Optional(Type.String({ description: "Source path (required for mv/cp)" })),

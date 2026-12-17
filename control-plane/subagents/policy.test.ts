@@ -883,3 +883,81 @@ test("subagent gate allows valid node_recover during recovery (even past deadlin
   assert.equal(blocked?.block, true);
   assert.match(blocked?.reason ?? "", /only valid when recovering/);
 });
+
+test("subagent gate closes whole-file image bypass and maxTurns bypass under optional null arguments", async () => {
+  const nodeMap = new Map(sampleNodes.map((n) => [n.name, n]));
+  const sessionId = "subagent-null-safety-gate";
+  const textModel = { provider: "anthropic", id: "claude", input: ["text"] };
+  const gate = bindGateHarness({
+    gates: [
+      createSubagentGateHandler({
+        sessionId,
+        mode: "act",
+        allowedNodes: ["node-a"],
+        effectiveTools: ["node_read", "node_status", "node_exec"],
+        maxTurns: 2,
+        deadlineAt: Date.now() + 60_000,
+        getNodeConfig: (name) => nodeMap.get(name),
+      }),
+    ],
+  });
+  const baseCtx = { sessionId, model: textModel, getBranch: () => [] };
+
+  // 1. Whole-file image gate MUST block node_read on .png even when optional params are explicit null!
+  for (const args of [
+    { node: "node-a", path: "/secret.png", offset: null },
+    { node: "node-a", path: "/secret.png", grep: null, limit: null },
+    { node: "node-a", path: "/secret.png", resultRef: null, text: null },
+  ]) {
+    const verdict = await gate.runToolCall("node_read", args, baseCtx);
+    assert.equal(verdict?.block, true, `image gate must block ${JSON.stringify(args)}`);
+    assert.match(verdict?.reason ?? "", /image/i);
+  }
+
+  // 2. Valid optional null arguments on node_read, node_status, and node_exec must NOT be falsely blocked.
+  assert.equal(
+    await gate.runToolCall("node_read", { node: null, path: null, resultRef: { node: "node-a", id: "r1" } }, baseCtx),
+    undefined,
+  );
+  assert.equal(
+    await gate.runToolCall("node_status", { node: "node-a", operationRef: null, tracking: null }, baseCtx),
+    undefined,
+  );
+  assert.equal(
+    await gate.runToolCall("node_exec", { node: "node-a", command: "echo ok", sessionId: null, detached: null, keepStdin: null, timeout: null }, baseCtx),
+    undefined,
+  );
+
+  // 3. Committed assistant history with node_status({ node: "node-a", operationRef: null }) or recovery: null MUST consume maxTurns!
+  const historyWithNullOpRef = [
+    { role: "assistant", content: [{ type: "toolCall", id: "t1", name: "node_status", arguments: { node: "node-a", operationRef: null } }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "t2", name: "node_status", arguments: { node: "node-a", operationRef: null } }] },
+    { role: "assistant", content: [{ type: "toolCall", id: "t3", name: "node_read", arguments: { node: "node-a", path: "/a", recovery: null } }] },
+  ];
+  assert.equal(countUsedToolTurns(historyWithNullOpRef), 3, "operationRef: null and recovery: null must not be counted as free recovery turns");
+  const blockedNullRecovery = await gate.runToolCall("node_read", { node: "node-a", path: "/a", recovery: null }, baseCtx);
+  assert.equal(blockedNullRecovery?.block, true);
+  assert.match(blockedNullRecovery?.reason ?? "", /only valid when recovering/);
+  const overBudget = await gate.runToolCall(
+    "node_status",
+    { node: "node-a", operationRef: null },
+    { sessionId, model: textModel, getBranch: () => historyWithNullOpRef },
+  );
+  assert.equal(overBudget?.block, true);
+  assert.match(overBudget?.reason ?? "", /Tool budget exhausted/);
+
+  // 4. During recovery, node_status({ operationRef: "op-1", node: null }) and node_status({ node: "node-a", operationRef: null }) both succeed.
+  const offRecovering = registerSessionExecution(sessionId, { assertReady: () => {}, recovering: true });
+  try {
+    assert.equal(
+      await gate.runToolCall("node_status", { operationRef: "op-1", node: null }, baseCtx),
+      undefined,
+    );
+    assert.equal(
+      await gate.runToolCall("node_status", { node: "node-a", operationRef: null }, baseCtx),
+      undefined,
+    );
+  } finally {
+    offRecovering();
+  }
+});

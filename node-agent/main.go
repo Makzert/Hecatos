@@ -32,6 +32,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	unixpath "path"
 	"path/filepath"
 	"runtime"
 	"strconv"
@@ -229,22 +230,31 @@ func validateAllowlistStartupRoots(cfg *config) string {
 	return ""
 }
 
-func defaultExecPath() string {
-	current := os.Getenv("PATH")
-	parts := strings.Split(current, string(os.PathListSeparator))
-	seen := make(map[string]bool, len(parts)+4)
-	for _, part := range parts {
-		if part != "" {
-			seen[part] = true
+func buildDefaultUnixPath(current, home string, includeUserLocalBin bool) string {
+	rawParts := strings.Split(current, ":")
+	parts := make([]string, 0, len(rawParts)+5)
+	seen := make(map[string]bool, len(rawParts)+5)
+	add := func(dir string) {
+		if dir == "" {
+			return
 		}
+		key := unixpath.Clean(dir)
+		if seen[key] {
+			return
+		}
+		seen[key] = true
+		parts = append(parts, dir)
+	}
+	for _, part := range rawParts {
+		add(part)
 	}
 	for _, dir := range []string{"/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/bin"} {
-		if !seen[dir] {
-			parts = append(parts, dir)
-			seen[dir] = true
-		}
+		add(dir)
 	}
-	return strings.Join(parts, string(os.PathListSeparator))
+	if includeUserLocalBin && home != "" && unixpath.IsAbs(home) && !strings.ContainsAny(home, ":\x00") {
+		add(unixpath.Join(home, ".local", "bin"))
+	}
+	return strings.Join(parts, ":")
 }
 
 func randHex(n int) string {
@@ -272,10 +282,6 @@ func run() int {
 }
 
 func runWithArgs(args []string) int {
-	// Services launched by launchd/systemd often start with a minimal PATH.
-	// Add conventional package-manager locations once at process startup so
-	// direct argv calls resolve consistently with an interactive shell.
-	_ = os.Setenv("PATH", defaultExecPath())
 	fs := flag.NewFlagSet("node-agent", flag.ContinueOnError)
 	fs.SetOutput(os.Stderr)
 	port := fs.Int("port", 18789, "port to listen on")
@@ -400,6 +406,13 @@ func runWithArgs(args []string) int {
 		updatePubKey:           resolvedUpdatePubKey,
 	}
 	defer cfg.closeRoots()
+	if runtime.GOOS != "windows" {
+		// Services launched by launchd/systemd often start with a minimal PATH.
+		// Append conventional package-manager locations (and ~/.local/bin in open mode)
+		// after flag parsing so --allowlist isolation is preserved and Windows PATH is untouched.
+		home, _ := os.UserHomeDir()
+		_ = os.Setenv("PATH", buildDefaultUnixPath(os.Getenv("PATH"), home, cfg.allowlist == nil))
+	}
 	if warning := validateAllowlistStartupRoots(cfg); warning != "" {
 		fmt.Fprintln(os.Stderr, warning)
 	}

@@ -1,8 +1,7 @@
 import type { IncomingMessage } from "node:http";
-import { StringEnum } from "@earendil-works/pi-ai";
 import { Type } from "typebox";
 import { Value } from "typebox/value";
-import { createHecatosToolContext, type HecatosToolContext, type HecatosToolDefinition, type HecatosToolResult } from "../runtime/tool-contract.ts";
+import { createHecatosToolContext, stringEnum, type HecatosToolContext, type HecatosToolDefinition, type HecatosToolResult } from "../runtime/tool-contract.ts";
 import { MAX_ONE_SHOT_STDIN_BYTES } from "./execution.ts";
 import { MCP_EXEC_WAIT_DEFAULT_MS, MCP_EXEC_WAIT_MAX_MS } from "./execution-policy.ts";
 import { isJsonContentType } from "./http-json.ts";
@@ -67,8 +66,8 @@ const MCP_NODE_EXEC_ADVERTISED_SCHEMA = Type.Object({
   cwd: Type.Optional(Type.String({ description: "Working dir (absolute, or relative to sessionId)" })),
   env: Type.Optional(Type.Record(Type.String(), Type.String(), { description: "Environment overrides" })),
   sessionId: Type.Optional(Type.String({ minLength: 1, description: "Session id from node_session" })),
-  shellProfile: Type.Optional(StringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell" })),
-  timeout: Type.Optional(Type.Number({ description: "Lifetime ms (default 120000, max 600000; 0=unlimited)" })),
+  shellProfile: Type.Optional(stringEnum(["cmd", "powershell", "pwsh"] as const, { description: "Windows shell" })),
+  timeout: Type.Optional(Type.Number({ description: "Lifetime ms (default 120000, min 120000 w/o sessionId, max 600000; 0=unlimited)" })),
   detached: Type.Optional(Type.Boolean({ description: "Long-lived bg job with no timeout (implies timeout=0, waitTimeout=0)" })),
   waitTimeout: Type.Optional(Type.Number({
     minimum: 0,
@@ -79,7 +78,7 @@ const MCP_NODE_EXEC_ADVERTISED_SCHEMA = Type.Object({
 });
 
 const MCP_NODE_BG_ADVERTISED_SCHEMA = Type.Object({
-  action: StringEnum(["status", "read", "write", "kill", "list"] as const, {
+  action: stringEnum(["status", "read", "write", "kill", "list"] as const, {
     description: "kill requests termination. Use node_wait or status to verify the job reached a terminal state.",
   }),
   node: Type.String({ description: "Target node name" }),
@@ -91,7 +90,7 @@ const MCP_NODE_BG_ADVERTISED_SCHEMA = Type.Object({
 });
 
 const MCP_NODE_SESSION_ADVERTISED_SCHEMA = Type.Object({
-  action: StringEnum(["start", "state", "close", "list"] as const),
+  action: stringEnum(["start", "state", "close", "list"] as const),
   node: Type.String({ description: "Target node name" }),
   sessionId: Type.Optional(Type.String({ description: "Session id (required for state/close)" })),
   cwd: Type.Optional(Type.String({ description: "Initial working directory for start" })),

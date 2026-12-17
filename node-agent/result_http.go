@@ -50,8 +50,8 @@ func registerResultHandlers(mux *http.ServeMux, cfg *config, auth func(http.Resp
 				switch {
 				case body.Grep != nil:
 					result, status = cfg.journal.resultSearch(r.Context(), cfg, *body.ResultId, section, body)
-				case body.IsRegex != nil || body.CaseSensitive != nil || body.ContextLines != nil:
-					result, status = map[string]any{"errorCode": "invalid_read_params", "error": "isRegex, caseSensitive, and contextLines require grep"}, http.StatusBadRequest
+				case body.IsRegex != nil || body.CaseSensitive != nil || body.ContextLines != nil || body.MatchOffset != nil:
+					result, status = map[string]any{"errorCode": "invalid_read_params", "error": "isRegex, caseSensitive, contextLines, and matchOffset require grep"}, http.StatusBadRequest
 				default:
 					var offset, limit int64
 					if body.Offset != nil {

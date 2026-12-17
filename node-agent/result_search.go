@@ -83,6 +83,7 @@ func (j *commandJournal) resultSearch(ctx context.Context, cfg *config, id, sect
 	if status != 0 {
 		return payload, status
 	}
+	state.resultSearch = true
 	release, err := reserveTextFileCreditWithConfig(cfg, streamingGrepCredit)
 	if err != nil {
 		return textFileFailure(err, id)

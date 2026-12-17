@@ -505,3 +505,76 @@ func TestMediaAdvertisedURLsRespectTLSEnabled(t *testing.T) {
 		t.Fatalf("tls /media/ticket addresses = %#v", tlsTicket["addresses"])
 	}
 }
+
+func TestBuildDefaultUnixPath(t *testing.T) {
+	// Empty PATH must NEVER produce a leading ':' (CWD injection) and appends ~/.local/bin in open mode.
+	gotEmpty := buildDefaultUnixPath("", "/Users/alice", true)
+	if strings.HasPrefix(gotEmpty, ":") || gotEmpty != "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/Users/alice/.local/bin" {
+		t.Fatalf("empty open PATH = %q", gotEmpty)
+	}
+
+	// Allowlist mode (includeUserLocalBin=false) must NOT add user-writable ~/.local/bin.
+	gotAllow := buildDefaultUnixPath("/usr/bin/:/bin", "/Users/alice", false)
+	if strings.Contains(gotAllow, ".local/bin") {
+		t.Fatalf("allowlist PATH must omit ~/.local/bin: %q", gotAllow)
+	}
+	// Trailing slash deduplication: /usr/bin/ deduplicates /usr/bin.
+	if strings.Count(gotAllow, "/usr/bin") != 1 {
+		t.Fatalf("expected deduplicated /usr/bin, got %q", gotAllow)
+	}
+
+	// Malformed home (relative, colon, or NUL) must not inject relative segments into PATH.
+	for _, badHome := range []string{"relative/home", "/Users/a:b", "/Users/a\x00b"} {
+		got := buildDefaultUnixPath("/usr/bin", badHome, true)
+		if strings.Contains(got, ".local/bin") {
+			t.Fatalf("bad home %q must not append .local/bin: %q", badHome, got)
+		}
+	}
+}
+
+func TestApplyUnixDefaultUTF8Locale(t *testing.T) {
+	hasDarwinCUTF8 := func(p string) bool { return p == "/usr/share/locale/C.UTF-8" || p == "/usr/share/locale/UTF-8" }
+	hasDarwinLegacyUTF8 := func(p string) bool { return p == "/usr/share/locale/UTF-8" }
+	hasLinuxCUTF8 := func(p string) bool { return p == "/usr/lib/locale/C.utf8" }
+	hasNone := func(string) bool { return false }
+
+	base := []string{"PATH=/usr/bin:/bin", "HOME=/Users/alice"}
+
+	// Darwin with C.UTF-8 -> LANG=C.UTF-8
+	got := applyUnixDefaultUTF8Locale(base, nil, "darwin", hasDarwinCUTF8)
+	if !slices.Contains(got, "LANG=C.UTF-8") {
+		t.Fatalf("darwin C.UTF-8 fallback = %v", got)
+	}
+	// Darwin <=14 without C.UTF-8 -> LC_CTYPE=UTF-8
+	got = applyUnixDefaultUTF8Locale(base, nil, "darwin", hasDarwinLegacyUTF8)
+	if !slices.Contains(got, "LC_CTYPE=UTF-8") {
+		t.Fatalf("darwin legacy UTF-8 fallback = %v", got)
+	}
+	// Linux with C.utf8 -> LANG=C.UTF-8; minimal container without C.utf8 -> unchanged
+	got = applyUnixDefaultUTF8Locale(base, nil, "linux", hasLinuxCUTF8)
+	if !slices.Contains(got, "LANG=C.UTF-8") {
+		t.Fatalf("linux C.utf8 fallback = %v", got)
+	}
+	got = applyUnixDefaultUTF8Locale(base, nil, "linux", hasNone)
+	if !slices.Equal(got, base) {
+		t.Fatalf("minimal linux without locale must stay unchanged, got %v", got)
+	}
+	// Windows -> unchanged
+	got = applyUnixDefaultUTF8Locale(base, nil, "windows", hasDarwinCUTF8)
+	if !slices.Equal(got, base) {
+		t.Fatalf("windows must stay unchanged, got %v", got)
+	}
+	// Inherited non-empty LANG/LC_CTYPE/LC_ALL -> preserved
+	withLang := append(slices.Clone(base), "LANG=ja_JP.UTF-8")
+	got = applyUnixDefaultUTF8Locale(withLang, nil, "darwin", hasDarwinCUTF8)
+	if !slices.Equal(got, withLang) {
+		t.Fatalf("inherited LANG must be preserved, got %v", got)
+	}
+	// Explicit caller LANG="" override -> MUST NOT re-inject default locale!
+	cleared := append(slices.Clone(withLang), "LANG=")
+	got = applyUnixDefaultUTF8Locale(cleared, map[string]string{"LANG": ""}, "darwin", hasDarwinCUTF8)
+	if !slices.Equal(got, cleared) {
+		t.Fatalf("explicit caller LANG=\"\" must not be overridden, got %v", got)
+	}
+}
+

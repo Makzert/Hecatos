@@ -1,9 +1,11 @@
 package main
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -252,5 +254,110 @@ func TestBgStatusAndListDoNotBlockOnPersistMu(t *testing.T) {
 		}
 	case <-time.After(300 * time.Millisecond):
 		t.Fatal("handleBgList blocked while pending bg job held persistMu")
+	}
+}
+
+func TestBgStatusDoesNotExposeResultRefWhileFinalizingOrRunning(t *testing.T) {
+	j, err := openCommandJournal(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer j.close()
+
+	// Pre-commit durable command result in SQLite (simulating the race window between
+	// retryBgJournal finish() commit and job.done = true under bgMu).
+	h, err := j.begin(journalReq("node:bg-fin", "cmd-bg-fin", 1), "bg-start")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := j.finish(h, "succeeded", map[string]any{"bgId": "bg-fin-race", "status": "done", "stdout": strings.Repeat("x", 40_000)}, intPtr(0), false, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	srv := handler(&config{token: "tok", journal: j}, time.Now())
+	finID := "bg-fin-race"
+	finJob := &bgJob{
+		id:        finID,
+		commandId: "cmd-bg-fin",
+		status:    "done",
+		done:      false,
+		stdout:    newRingBuf(16 << 10),
+		stderr:    newRingBuf(16 << 10),
+		started:   time.Now().Add(-time.Second),
+		cj:        j,
+	}
+	// Fill ANSI escapes on both streams so /bg/status JSON genuinely exceeds 12 KiB inlineObservationBytes
+	// even after handleBgStatus slices each stream with Tail(4096).
+	ansiPayload := strings.Repeat("\x1b[m", 1400)
+	_, _ = finJob.stdout.Write([]byte(ansiPayload))
+	_, _ = finJob.stderr.Write([]byte(ansiPayload))
+
+	runID := "bg-running-ansi"
+	runJob := &bgJob{
+		id:        runID,
+		commandId: "cmd-bg-running-ansi",
+		status:    "running",
+		done:      false,
+		stdout:    newRingBuf(16 << 10),
+		stderr:    newRingBuf(16 << 10),
+		started:   time.Now().Add(-time.Second),
+		cj:        j,
+	}
+	_, _ = runJob.stdout.Write([]byte(ansiPayload))
+	_, _ = runJob.stderr.Write([]byte(ansiPayload))
+
+	bgMu.Lock()
+	bgJobs[finID] = finJob
+	bgJobs[runID] = runJob
+	bgMu.Unlock()
+	t.Cleanup(func() {
+		bgMu.Lock()
+		delete(bgJobs, finID)
+		delete(bgJobs, runID)
+		bgMu.Unlock()
+	})
+
+	// 1. Finalizing job must NOT leak resultRef/resultMode/resultState, nor write observation rows.
+	code, res := postTestJSONHandler(t, srv, "tok", "/bg/status", map[string]any{"bgId": finID})
+	if code != http.StatusOK || res["finalizing"] != true {
+		t.Fatalf("expected finalizing=true, got %d %+v", code, res)
+	}
+	if finRaw, err := json.Marshal(res); err != nil || len(finRaw) <= inlineObservationBytes {
+		t.Fatalf("finalizing payload must exceed inlineObservationBytes (%d) to test observation guard, got %d (err=%v)", inlineObservationBytes, len(finRaw), err)
+	}
+	for _, forbidden := range []string{"resultRef", "resultMode", "resultState"} {
+		if _, exists := res[forbidden]; exists {
+			t.Fatalf("finalizing /bg/status must not expose %s: %+v", forbidden, res)
+		}
+	}
+
+	// 2. Running job with >12 KiB ANSI payload must NOT be wrapped as an observation resultRef.
+	code, runRes := postTestJSONHandler(t, srv, "tok", "/bg/status", map[string]any{"bgId": runID})
+	if code != http.StatusOK || runRes["status"] != "running" {
+		t.Fatalf("expected running status, got %d %+v", code, runRes)
+	}
+	if runRaw, err := json.Marshal(runRes); err != nil || len(runRaw) <= inlineObservationBytes {
+		t.Fatalf("running payload must exceed inlineObservationBytes (%d) to test observation guard, got %d (err=%v)", inlineObservationBytes, len(runRaw), err)
+	}
+	for _, forbidden := range []string{"resultRef", "resultMode", "resultState"} {
+		if _, exists := runRes[forbidden]; exists {
+			t.Fatalf("running /bg/status must not expose %s: %+v", forbidden, runRes)
+		}
+	}
+	var obsCount int
+	if err := j.db.QueryRow(`SELECT COUNT(*) FROM result_objects WHERE source_kind='observation'`).Scan(&obsCount); err != nil {
+		t.Fatal(err)
+	}
+	if obsCount != 0 {
+		t.Fatalf("expected 0 observation rows for live/finalizing /bg/status polls, got %d", obsCount)
+	}
+
+	// 3. Once job.done = true, /bg/status exposes the authoritative command resultRef.
+	bgMu.Lock()
+	finJob.done = true
+	bgMu.Unlock()
+	code, doneRes := postTestJSONHandler(t, srv, "tok", "/bg/status", map[string]any{"bgId": finID})
+	if code != http.StatusOK || doneRes["finalizing"] != false || doneRes["resultRef"] == nil {
+		t.Fatalf("finalized /bg/status must expose command resultRef: %d %+v", code, doneRes)
 	}
 }

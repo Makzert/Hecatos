@@ -206,6 +206,8 @@ func buildCmd(spec commandSpec) *exec.Cmd {
 	}
 	if runtime.GOOS == "windows" {
 		cmd.Env = applyWindowsSafeEnv(cmd.Env)
+	} else {
+		cmd.Env = applyUnixDefaultUTF8Locale(cmd.Env, spec.env, runtime.GOOS, pathExists)
 	}
 	if spec.cwd != "" && spec.mode == "argv" {
 		cmd.Dir = spec.cwd
@@ -221,6 +223,53 @@ func buildCmd(spec commandSpec) *exec.Cmd {
 func applyWindowsSafeEnv(env []string) []string {
 	env = stripEnvKey(env, "NoDefaultCurrentDirectoryInExePath")
 	return append(env, "NoDefaultCurrentDirectoryInExePath=1")
+}
+
+func pathExists(p string) bool {
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+// applyUnixDefaultUTF8Locale sets a safe UTF-8 locale fallback when a Unix
+// daemon (e.g. launchd or minimal systemd) starts with LC_ALL, LC_CTYPE, and
+// LANG all unset. Explicit caller locale overrides (including empty strings)
+// and non-empty inherited locales are always preserved.
+func applyUnixDefaultUTF8Locale(env []string, explicitEnv map[string]string, goos string, exists func(string) bool) []string {
+	if goos == "windows" || exists == nil {
+		return env
+	}
+	for _, key := range []string{"LC_ALL", "LC_CTYPE", "LANG"} {
+		if _, ok := explicitEnv[key]; ok {
+			return env
+		}
+	}
+	effective := map[string]string{}
+	for _, entry := range env {
+		k, v, ok := strings.Cut(entry, "=")
+		if !ok {
+			continue
+		}
+		if k == "LC_ALL" || k == "LC_CTYPE" || k == "LANG" {
+			effective[k] = v
+		}
+	}
+	if effective["LC_ALL"] != "" || effective["LC_CTYPE"] != "" || effective["LANG"] != "" {
+		return env
+	}
+	switch goos {
+	case "darwin":
+		if exists("/usr/share/locale/C.UTF-8") {
+			return append(env, "LANG=C.UTF-8")
+		}
+		if exists("/usr/share/locale/UTF-8") {
+			return append(env, "LC_CTYPE=UTF-8")
+		}
+	case "linux":
+		if exists("/usr/lib/locale/C.utf8") || exists("/usr/lib/locale/C.UTF-8") {
+			return append(env, "LANG=C.UTF-8")
+		}
+	}
+	return env
 }
 
 // envSlice turns a map into KEY=VALUE lines for cmd.Env (later entries override

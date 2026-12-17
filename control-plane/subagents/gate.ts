@@ -27,8 +27,8 @@ function isPureRecoveryToolCallPart(part: any): boolean {
   if (part.name === "node_recover") return true;
   const args = part.arguments;
   if (!isPlainObject(args)) return false;
-  if (Object.hasOwn(args, "recovery")) return true;
-  if (part.name === "node_status" && Object.hasOwn(args, "operationRef")) return true;
+  if (args.recovery != null) return true;
+  if (part.name === "node_status" && args.operationRef != null) return true;
   return false;
 }
 
@@ -180,10 +180,10 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
           }
           return undefined;
         }
-        if (event.toolName === "node_status" && Object.hasOwn(input, "operationRef")) {
+        if (event.toolName === "node_status" && input.operationRef != null) {
           if (
             !effectiveTools.has("node_status") ||
-            Object.keys(input).length !== 1 ||
+            Object.keys(input).some((k) => k !== "operationRef" && input[k] != null) ||
             typeof input.operationRef !== "string" ||
             input.operationRef.trim().length === 0
           ) {
@@ -221,7 +221,7 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
         if (Object.hasOwn(input, "recovery")) {
           return { block: true, reason: "recovery action is only valid when recovering an unverified operation" };
         }
-        if (event.toolName === "node_status" && Object.hasOwn(input, "operationRef")) {
+        if (event.toolName === "node_status" && input.operationRef != null) {
           return {
             block: true,
             reason: "node_status({ operationRef }) is only valid when recovering an unverified operation",
@@ -243,13 +243,13 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
       // 5. Tool-specific action, node, approval, media, and budget rules
       switch (event.toolName) {
         case "node_status": {
-          if (input.tracking !== undefined) {
+          if (input.tracking != null) {
             return { block: true, reason: "node_status tracking control is forbidden in subagents." };
           }
-          if (input.node !== undefined) {
+          if (input.node != null) {
             const err = checkAllowedNode(input.node, "node");
             if (err) return { block: true, reason: err };
-          } else if (allowedNodes && input.operationRef === undefined) {
+          } else if (allowedNodes && input.operationRef == null) {
             return {
               block: true,
               reason: `node_status without node is not permitted when allowedNodes is restricted; specify node (${[...allowedNodes].join(", ")}).`,
@@ -259,12 +259,12 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
         }
 
         case "node_read": {
-          const hasNode = input.node !== undefined;
-          const hasResultRef = input.resultRef !== undefined;
+          const hasNode = input.node != null;
+          const hasResultRef = input.resultRef != null;
           if (hasNode && hasResultRef) {
             return { block: true, reason: "node_read cannot specify both node and resultRef." };
           }
-          if (hasResultRef && input.path !== undefined) {
+          if (hasResultRef && input.path != null) {
             return { block: true, reason: "node_read cannot specify both path and resultRef." };
           }
           const targetNode = hasResultRef ? input.resultRef?.node : input.node;
@@ -358,22 +358,22 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
           if (err) return { block: true, reason: err };
           const appErr = checkNoApproval(input.node);
           if (appErr) return { block: true, reason: appErr };
-          if (input.sessionId !== undefined) {
+          if (input.sessionId != null) {
             return { block: true, reason: "node_exec with sessionId is forbidden in subagents." };
           }
           if (input.detached === true) {
             return { block: true, reason: "node_exec detached:true (persistent background process) is forbidden in subagents." };
           }
-          if (input.detached !== undefined && typeof input.detached !== "boolean") {
+          if (input.detached != null && typeof input.detached !== "boolean") {
             return { block: true, reason: "node_exec detached must be a boolean." };
           }
           if (input.keepStdin === true) {
             return { block: true, reason: "node_exec keepStdin:true (background stdin pipe) is forbidden in subagents." };
           }
-          if (input.keepStdin !== undefined && typeof input.keepStdin !== "boolean") {
+          if (input.keepStdin != null && typeof input.keepStdin !== "boolean") {
             return { block: true, reason: "node_exec keepStdin must be a boolean." };
           }
-          if (input.stdin !== undefined) {
+          if (input.stdin != null) {
             if (typeof input.stdin !== "string") {
               return { block: true, reason: "node_exec stdin must be a string." };
             }
@@ -384,7 +384,7 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
           if (input.exclusive === true && input.concurrent === true) {
             return { block: true, reason: "node_exec exclusive and concurrent cannot both be true." };
           }
-          if (input.shellProfile !== undefined) {
+          if (input.shellProfile != null) {
             if (
               typeof input.shellProfile !== "string" ||
               (input.shellProfile !== "cmd" && input.shellProfile !== "powershell" && input.shellProfile !== "pwsh")
@@ -397,33 +397,33 @@ export function createSubagentGateHandler(options: SubagentGateOptions): Subagen
             }
           }
           if (
-            input.timeout !== undefined &&
+            input.timeout != null &&
             (typeof input.timeout !== "number" || !Number.isFinite(input.timeout) || input.timeout < 1)
           ) {
             return { block: true, reason: "node_exec timeout must be a finite number >= 1ms in subagents." };
           }
           if (
-            input.waitTimeout !== undefined &&
+            input.waitTimeout != null &&
             (typeof input.waitTimeout !== "number" || !Number.isFinite(input.waitTimeout) || input.waitTimeout < 1)
           ) {
             return { block: true, reason: "node_exec waitTimeout<1 (backgrounding) is forbidden in subagents." };
           }
           if (
-            input.waitTimeoutMs !== undefined &&
+            input.waitTimeoutMs != null &&
             (typeof input.waitTimeoutMs !== "number" || !Number.isFinite(input.waitTimeoutMs) || input.waitTimeoutMs < 1)
           ) {
             return { block: true, reason: "node_exec waitTimeoutMs<1 (backgrounding) is forbidden in subagents." };
           }
           const budget = Math.max(1, remainingMs);
-          if (input.timeout !== undefined) {
+          if (input.timeout != null) {
             input.timeout = Math.max(1, Math.min(Math.floor(input.timeout), budget));
           } else {
             input.timeout = budget;
           }
-          if (input.waitTimeout !== undefined) {
+          if (input.waitTimeout != null) {
             input.waitTimeout = Math.max(1, Math.min(Math.floor(input.waitTimeout), budget));
           }
-          if (input.waitTimeoutMs !== undefined) {
+          if (input.waitTimeoutMs != null) {
             input.waitTimeoutMs = Math.max(1, Math.min(Math.floor(input.waitTimeoutMs), budget));
           }
           return undefined;

@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -831,5 +832,256 @@ func TestDiskFullBypassAndReadSliceEdgeCases(t *testing.T) {
 	})
 	if code != http.StatusOK || res["content"] != legitFFFD {
 		t.Fatalf("expected valid UTF-8 containing literal U+FFFD to succeed, got %d %+v", code, res)
+	}
+}
+
+func TestReadGrepPaginationAndBudgetRollback(t *testing.T) {
+	dir := t.TempDir()
+	srv := handler(&config{token: "tok", roots: []string{dir}}, time.Now())
+
+	// 1. Single-file 450 matches -> exact 3-page pagination via matchOffset (200 + 200 + 50).
+	bigPath := filepath.Join(dir, "big.log")
+	var bigBuf bytes.Buffer
+	for i := 1; i <= 450; i++ {
+		fmt.Fprintf(&bigBuf, "needle-%03d\n", i)
+	}
+	if err := os.WriteFile(bigPath, bigBuf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	code, p1 := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": bigPath, "grep": "needle-"})
+	if code != http.StatusOK || p1["matches"] != float64(200) || p1["hasMore"] != true || p1["nextMatchOffset"] != float64(200) || p1["truncated"] != true || p1["truncationReason"] != "max_matches" {
+		t.Fatalf("page 1 mismatch: %d %+v", code, p1)
+	}
+	if _, hasOffset := p1["matchOffset"]; hasOffset {
+		t.Fatalf("page 1 should omit matchOffset when 0: %+v", p1)
+	}
+
+	code, p2 := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": bigPath, "grep": "needle-", "matchOffset": 200})
+	if code != http.StatusOK || p2["matches"] != float64(200) || p2["matchOffset"] != float64(200) || p2["hasMore"] != true || p2["nextMatchOffset"] != float64(400) {
+		t.Fatalf("page 2 mismatch: %d %+v", code, p2)
+	}
+	if !strings.Contains(p2["content"].(string), "201: needle-201") || !strings.Contains(p2["content"].(string), "400: needle-400") {
+		t.Fatalf("page 2 content range unexpected: %.120q", p2["content"])
+	}
+
+	code, p3 := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": bigPath, "grep": "needle-", "matchOffset": 400})
+	if code != http.StatusOK || p3["matches"] != float64(50) || p3["matchOffset"] != float64(400) || p3["hasMore"] != false || p3["truncated"] != false || p3["complete"] != true {
+		t.Fatalf("page 3 mismatch: %d %+v", code, p3)
+	}
+	if _, hasNext := p3["nextMatchOffset"]; hasNext {
+		t.Fatalf("final page must omit nextMatchOffset: %+v", p3)
+	}
+	if !strings.Contains(p3["content"].(string), "401: needle-401") || !strings.Contains(p3["content"].(string), "450: needle-450") {
+		t.Fatalf("page 3 content range unexpected: %.120q", p3["content"])
+	}
+
+	// 2. Directory grep with contextLines preserves skipped match as before-context for next page.
+	subDir := filepath.Join(dir, "dirgrep")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "a.txt"), []byte("hit-1\nhit-2\ntail\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(subDir, "b.txt"), []byte("ctx-b\nhit-3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, ctxPage := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
+		"path": subDir, "grep": "hit-", "contextLines": 1, "matchOffset": 1,
+	})
+	if code != http.StatusOK || ctxPage["matches"] != float64(2) || ctxPage["hasMore"] != false {
+		t.Fatalf("dir ctx page mismatch: %d %+v", code, ctxPage)
+	}
+	ctxText := ctxPage["content"].(string)
+	if !strings.Contains(ctxText, "a.txt:1- hit-1") || !strings.Contains(ctxText, "a.txt:2: hit-2") || !strings.Contains(ctxText, "b.txt:2: hit-3") {
+		t.Fatalf("expected skipped hit-1 as before-context for hit-2, got:\n%s", ctxText)
+	}
+
+	// 3. Atomic before-context rollback + single-match retry preserving max_line_bytes + zero-progress guard.
+	ctxPath := filepath.Join(dir, "ctx-budget.log")
+	megaMatch := strings.Repeat("a", maxStreamingLineBuf+100) + "\n"
+	// Sized so prev-1 (21B) and prev-2 (+23B=44B) genuinely write into outBuilder under maxBytes=45
+	// before match-alpha (+16B=60B > 45B) overflows and triggers Truncate(mOutLen) rollback;
+	// similarly prev-3 (21B) writes under maxBytes=30 before match-beta (+15B=36B > 30B) overflows.
+	ctxContent := "prev-1-aaaaaaaaaaa\nprev-2-bbbbbbbbbbb\nmatch-alpha\n" + megaMatch + "prev-3-ccccccccccc\nmatch-beta\n"
+	if err := os.WriteFile(ctxPath, []byte(ctxContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// Budget fits prev-1 + prev-2 (44B <= 45B) and match-alpha alone (14B <= 45B), but NOT all three (60B > 45B)
+	// -> rolls back emitted before-context, retries match-alpha, discloses output_budget, no orphaned "- " lines.
+	code, retryRes := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
+		"path": ctxPath, "grep": "match-", "contextLines": 2, "maxBytes": 45,
+	})
+	if code != http.StatusOK || retryRes["matches"] != float64(1) || retryRes["hasMore"] != true || retryRes["nextMatchOffset"] != float64(1) || retryRes["truncated"] != true {
+		t.Fatalf("before-context rollback retry mismatch: %d %+v", code, retryRes)
+	}
+	if strings.Contains(retryRes["content"].(string), "prev-1-") || strings.Contains(retryRes["content"].(string), "prev-2-") {
+		t.Fatalf("orphaned before-context lines leaked into content: %q", retryRes["content"])
+	}
+	if retryRes["content"].(string) != "3: match-alpha" {
+		t.Fatalf("unexpected retry content after before-context rollback: %q", retryRes["content"])
+	}
+	// Multi-match rollback (g.matches >= 1): match #1 + after-context fit (22B), then "--" (+4B=26B)
+	// and match #2's before-context (+13B=39B) genuinely write into outBuilder under maxBytes=42 before
+	// match #2 itself (+27B=66B > 42B) overflows -> both "--" and before-context must roll back cleanly.
+	multiCtxPath := filepath.Join(dir, "multi-ctx-rollback.log")
+	multiCtxContent := "match-one\ngap-1\ngap-2\nprev-two\nmatch-two-long-payload\n"
+	if err := os.WriteFile(multiCtxPath, []byte(multiCtxContent), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, multiRollRes := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
+		"path": multiCtxPath, "grep": "match-", "contextLines": 1, "maxBytes": 42,
+	})
+	if code != http.StatusOK || multiRollRes["matches"] != float64(1) || multiRollRes["hasMore"] != true || multiRollRes["nextMatchOffset"] != float64(1) || multiRollRes["truncated"] != true {
+		t.Fatalf("multi-match before-context rollback mismatch: %d %+v", code, multiRollRes)
+	}
+	if multiRollRes["content"].(string) != "1: match-one\n2- gap-1" {
+		t.Fatalf("multi-match rollback leaked separator or before-context: %q", multiRollRes["content"])
+	}
+	// Budget smaller than even the match line -> matches=0, hasMore=true, NO nextMatchOffset (prevents infinite loop).
+	code, zeroRes := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
+		"path": ctxPath, "grep": "match-", "maxBytes": 4,
+	})
+	if code != http.StatusOK || zeroRes["matches"] != float64(0) || zeroRes["hasMore"] != true {
+		t.Fatalf("zero-progress budget mismatch: %d %+v", code, zeroRes)
+	}
+	if _, hasNext := zeroRes["nextMatchOffset"]; hasNext {
+		t.Fatalf("zero-progress grep must omit nextMatchOffset: %+v", zeroRes)
+	}
+	// Verify max_line_bytes from earlier line in same file is preserved when later match rolls back prev-3 and retries.
+	code, megaRetry := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{
+		"path": ctxPath, "grep": "match-beta", "contextLines": 1, "maxBytes": 30,
+	})
+	if code != http.StatusOK || megaRetry["matches"] != float64(1) || megaRetry["truncated"] != true {
+		t.Fatalf("megaRetry mismatch: %d %+v", code, megaRetry)
+	}
+	if megaRetry["content"].(string) != "6: match-beta" {
+		t.Fatalf("megaRetry leaked before-context after rollback: %q", megaRetry["content"])
+	}
+	reasonsAny, _ := megaRetry["partialReasons"].([]any)
+	reasonStrs := make([]string, 0, len(reasonsAny))
+	for _, item := range reasonsAny {
+		if s, ok := item.(string); ok {
+			reasonStrs = append(reasonStrs, s)
+		}
+	}
+	if !slices.Contains(reasonStrs, "max_line_bytes") || !slices.Contains(reasonStrs, "output_budget") {
+		t.Fatalf("expected both max_line_bytes and output_budget in partialReasons, got %v", reasonStrs)
+	}
+
+	// 4. Validation: matchOffset without grep or out of bounds -> 400 invalid_read_params.
+	for _, bad := range []map[string]any{
+		{"path": bigPath, "matchOffset": 10},
+		{"path": bigPath, "grep": "needle-", "matchOffset": -1},
+		{"path": bigPath, "grep": "needle-", "matchOffset": maxGrepMatchOffset + 1},
+	} {
+		code, errRes := postTestJSONHandler(t, srv, "tok", "/read", bad)
+		if code != http.StatusBadRequest || errRes["errorCode"] != "invalid_read_params" {
+			t.Fatalf("expected 400 invalid_read_params for %+v, got %d %+v", bad, code, errRes)
+		}
+	}
+
+	// 5. Ceiling guard: nextMatchOffset > maxGrepMatchOffset omits nextMatchOffset and records max_match_offset.
+	ceilState := &grepState{
+		matchOffset:      maxGrepMatchOffset,
+		matches:          1,
+		hasMore:          true,
+		nextMatchOffset:  maxGrepMatchOffset + 1,
+		truncated:        true,
+		truncationReason: "output_budget",
+		partialReasons:   []string{"output_budget"},
+	}
+	ceilRes := ceilState.result()
+	if _, hasNext := ceilRes["nextMatchOffset"]; hasNext {
+		t.Fatalf("nextMatchOffset > maxGrepMatchOffset must be omitted: %+v", ceilRes)
+	}
+	ceilReasons, _ := ceilRes["partialReasons"].([]string)
+	if !slices.Contains(ceilReasons, "max_match_offset") {
+		t.Fatalf("expected max_match_offset in partialReasons, got %+v", ceilRes)
+	}
+}
+
+func TestReadSliceTruncatedSemantics(t *testing.T) {
+	dir := t.TempDir()
+	srv := handler(&config{token: "tok", roots: []string{dir}}, time.Now())
+
+	// 1. Line range returning all requested lines intact -> hasMore=true, truncated=false.
+	linesPath := filepath.Join(dir, "fifty.txt")
+	var lb bytes.Buffer
+	for i := 1; i <= 50; i++ {
+		fmt.Fprintf(&lb, "line-%02d\n", i)
+	}
+	if err := os.WriteFile(linesPath, lb.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, res := postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": linesPath, "startLine": 1, "endLine": 10})
+	if code != http.StatusOK || res["hasMore"] != true || res["nextLine"] != float64(11) || res["truncated"] != false {
+		t.Fatalf("complete requested line slice must have hasMore=true, truncated=false: %d %+v", code, res)
+	}
+
+	// 2. Single mega-line at EOF (> maxOut) -> hasMore=false, truncated=true.
+	megaEOFPath := filepath.Join(dir, "mega-eof.txt")
+	if err := os.WriteFile(megaEOFPath, []byte(strings.Repeat("M", 90_000)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": megaEOFPath, "startLine": 1, "endLine": 1})
+	if code != http.StatusOK || res["hasMore"] != false || res["truncated"] != true || !strings.Contains(res["content"].(string), "[line truncated]") {
+		t.Fatalf("mega-line at EOF must report truncated=true: %d %+v", code, res)
+	}
+
+	// 3. tailLines returning all requested tail lines intact -> truncated=false.
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": linesPath, "tailLines": 10})
+	if code != http.StatusOK || res["startLine"] != float64(41) || res["endLine"] != float64(50) || res["totalLines"] != float64(50) || res["truncated"] != false {
+		t.Fatalf("complete tailLines slice must report truncated=false: %d %+v", code, res)
+	}
+
+	// 4. tailLines where early lines were huge (evicted from ring) but final 10 lines are tiny -> truncated=false!
+	agedTailPath := filepath.Join(dir, "aged-tail.log")
+	var aged bytes.Buffer
+	for i := 1; i <= 10; i++ {
+		fmt.Fprintf(&aged, "EARLY-%02d-%s\n", i, strings.Repeat("E", 10_000))
+	}
+	for i := 11; i <= 20; i++ {
+		fmt.Fprintf(&aged, "LATE-%02d\n", i)
+	}
+	if err := os.WriteFile(agedTailPath, aged.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": agedTailPath, "tailLines": 10})
+	if code != http.StatusOK || res["startLine"] != float64(11) || res["endLine"] != float64(20) || res["truncated"] != false {
+		t.Fatalf("aged-out early large lines must not poison tailLines truncated flag: %d %+v", code, res)
+	}
+
+	// 5. tailLines=1 on a 30 KiB final line -> truncated=true!
+	megaTailPath := filepath.Join(dir, "mega-tail.log")
+	if err := os.WriteFile(megaTailPath, []byte("short-1\n"+strings.Repeat("T", 30_000)+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": megaTailPath, "tailLines": 1})
+	if code != http.StatusOK || res["truncated"] != true || !strings.Contains(res["content"].(string), "[line truncated]") {
+		t.Fatalf("single clipped tail line must report truncated=true: %d %+v", code, res)
+	}
+
+	// 6. Text byte-range reads: limit < maxOut -> truncated=false; limit > maxOut (clamped) with !eof -> truncated=true; limit > maxOut at EOF -> truncated=false.
+	bytePath := filepath.Join(dir, "bytes-50k.txt")
+	if err := os.WriteFile(bytePath, []byte(strings.Repeat("B", 50_000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": bytePath, "text": true, "offset": 0, "limit": 100})
+	if code != http.StatusOK || res["eof"] != false || res["nextOffset"] != float64(100) || res["truncated"] != false {
+		t.Fatalf("exact small text byte slice must report truncated=false: %d %+v", code, res)
+	}
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": bytePath, "text": true, "offset": 0, "limit": 50_000})
+	if code != http.StatusOK || res["eof"] != false || res["truncated"] != true {
+		t.Fatalf("clamped limit > maxPagedReadBytes with !eof must report truncated=true: %d %+v", code, res)
+	}
+	smallBytePath := filepath.Join(dir, "bytes-10k.txt")
+	if err := os.WriteFile(smallBytePath, []byte(strings.Repeat("S", 10_000)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, res = postTestJSONHandler(t, srv, "tok", "/read", map[string]any{"path": smallBytePath, "text": true, "offset": 0, "limit": 50_000})
+	if code != http.StatusOK || res["eof"] != true || res["truncated"] != false {
+		t.Fatalf("clamped limit reaching EOF must report truncated=false: %d %+v", code, res)
 	}
 }

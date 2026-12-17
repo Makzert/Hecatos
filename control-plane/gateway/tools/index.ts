@@ -1,8 +1,7 @@
-import { StringEnum } from "@earendil-works/pi-ai";
 import { allowsLocalResources, assertManagedExecution, assertNodeOutcomeKnown, isDirectGatewayExecution, isProductionManagedExecution, managedNativeCallId, sessionIsRecovering, withToolStageContext } from "../../brain/managed-runtime.ts";
 import { assertRecoveryActionAllowed, getRecoveryOperation, RecoveryValidationError } from "../../brain/recovery-actions.ts";
 import { Type } from "typebox";
-import type { HecatosToolDefinition, HecatosToolRegistry } from "../../runtime/tool-contract.ts";
+import { stringEnum, type HecatosToolDefinition, type HecatosToolRegistry } from "../../runtime/tool-contract.ts";
 import { executeRecovery, recoveryParameter } from "../recovery.ts";
 import { withNodeResultContext } from "../result-envelope.ts";
 import { toolErrorResult, toolResult } from "../tool-result.ts";
@@ -72,7 +71,7 @@ export function buildGatewayTools(
     return {
       ...registered,
       modelView: (scope) => gatewayToolModelView(registered, scope),
-      ...(recoverable ? { parameters: Type.Union([registered.parameters, recoveryParameter]) } : {}),
+      ...(recoverable ? { legacyRecoveryParameters: recoveryParameter } : {}),
       execute(toolCallId, params, signal, onUpdate, ctx) {
         const sessionId = String(ctx.sessionId ?? "");
         return withToolStageContext(sessionId, toolCallId, () => withNodeRequestSignal(signal, () => withNodeResultContext(async () => {
@@ -116,7 +115,7 @@ export function buildGatewayTools(
     parameters: Type.Object(
       {
         operationRef: Type.String({ minLength: 1, description: "Pending recovery operationRef" }),
-        action: StringEnum(["retry", "adopt", "cancel"] as const, { description: "Recovery decision" }),
+        action: stringEnum(["retry", "adopt", "cancel"] as const, { description: "Recovery decision" }),
       },
       { additionalProperties: false },
     ),

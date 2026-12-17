@@ -214,6 +214,36 @@ export function createBackgroundWatchers(deps: WatcherDependencies, delivery: De
     };
   }
 
+  function buildTerminalBgResult(nodeName: string, status: any) {
+    const statusName = String(status.status ?? "unknown");
+    const stdoutBytes = Number.isFinite(Number(status.stdoutBytes)) ? Number(status.stdoutBytes) : undefined;
+    const stderrBytes = Number.isFinite(Number(status.stderrBytes)) ? Number(status.stderrBytes) : undefined;
+    const normalized = bgStatusToExecResult(status);
+    const terminalState: Exclude<BgWatcherState, "watching" | "lost" | "watcher_timeout"> =
+      statusName === "canceled" ? "canceled" : statusName === "timed_out" ? "timed_out" : statusName === "killed" ? "killed" : "done";
+    return {
+      terminalState,
+      result: {
+        ...resultMetadata(status, nodeName),
+        status: statusName,
+        error: typeof status.error === "string" ? status.error : undefined,
+        exitCode: status.exitCode === undefined ? null : status.exitCode,
+        runningMs: Number.isFinite(Number(status.runningMs)) ? Number(status.runningMs) : undefined,
+        stdout: typeof status.stdout === "string" ? status.stdout : undefined,
+        stderr: typeof status.stderr === "string" ? status.stderr : undefined,
+        stdoutHead: normalized.stdoutHead,
+        stderrHead: normalized.stderrHead,
+        stdoutBytes,
+        stderrBytes,
+        stdoutTextBytes: normalized.stdoutTextBytes,
+        stderrTextBytes: normalized.stderrTextBytes,
+        outputTruncated: normalized.truncated,
+        tailTruncated: normalized.tailTruncated,
+        stopReason: typeof status.stopReason === "string" ? status.stopReason : undefined,
+      },
+    };
+  }
+
   async function pollBgWatcher(record: BgWatcherRecord, epoch: number): Promise<void> {
     try { assertSessionExecution(record.commandSessionId); } catch { return; }
     const pollKey = `${record.key}:${epoch}`;
@@ -262,27 +292,8 @@ export function createBackgroundWatchers(deps: WatcherDependencies, delivery: De
       const stderrBytes = Number.isFinite(Number(status.stderrBytes)) ? Number(status.stderrBytes) : undefined;
       if (isTerminalBgStatus(statusName) && status.finalizing !== true && status.journalPending !== true) {
         if (status.stopReason === "lease_expired") record.deliverySuppressed = true;
-        const normalized = bgStatusToExecResult(status);
-        const terminalState: Exclude<BgWatcherState, "watching" | "lost" | "watcher_timeout"> =
-          statusName === "canceled" ? "canceled" : statusName === "timed_out" ? "timed_out" : statusName === "killed" ? "killed" : "done";
-        finishBgWatcher(record, terminalState, {
-          ...resultMetadata(status, cfg.name),
-          status: statusName,
-          error: typeof status.error === "string" ? status.error : undefined,
-          exitCode: status.exitCode === undefined ? null : status.exitCode,
-          runningMs: Number.isFinite(Number(status.runningMs)) ? Number(status.runningMs) : undefined,
-          stdout: typeof status.stdout === "string" ? status.stdout : undefined,
-          stderr: typeof status.stderr === "string" ? status.stderr : undefined,
-          stdoutHead: normalized.stdoutHead,
-          stderrHead: normalized.stderrHead,
-          stdoutBytes,
-          stderrBytes,
-          stdoutTextBytes: normalized.stdoutTextBytes,
-          stderrTextBytes: normalized.stderrTextBytes,
-          outputTruncated: normalized.truncated,
-          tailTruncated: normalized.tailTruncated,
-          stopReason: typeof status.stopReason === "string" ? status.stopReason : undefined,
-        });
+        const { terminalState, result } = buildTerminalBgResult(cfg.name, status);
+        finishBgWatcher(record, terminalState, result);
         return;
       }
       const progressed = record.lastStatus !== statusName || record.lastStdoutBytes !== stdoutBytes || record.lastStderrBytes !== stderrBytes;
@@ -435,8 +446,12 @@ export function createBackgroundWatchers(deps: WatcherDependencies, delivery: De
         }, { ...recovered, bgId: recovered.bgId || `command:${pending.commandId}` }, pending.command, pending.cwd, false);
         if (record && !record.notified && !isTerminalBgWatcher(record)) {
           const status = String(recovered.status);
-          if (status === "unknown" || isTerminalBgStatus(status)) {
-            finishBgWatcher(record, status === "unknown" ? "unknown" : status === "canceled" ? "canceled" : status === "timed_out" ? "timed_out" : "done", recovered);
+          if (status === "unknown") {
+            finishBgWatcher(record, "unknown", recovered);
+          } else if (isTerminalBgStatus(status)) {
+            if (recovered.stopReason === "lease_expired") record.deliverySuppressed = true;
+            const { terminalState, result } = buildTerminalBgResult(cfg.name, recovered);
+            finishBgWatcher(record, terminalState, result);
           } else {
             scheduleBgWatcher(record, BG_WATCHER_BASE_DELAY_MS, epoch);
           }

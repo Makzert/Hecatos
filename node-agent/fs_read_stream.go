@@ -36,6 +36,7 @@ const (
 	maxGrepSingleFileSize = 256 << 20
 	maxGrepTotalScanBytes = 64 << 20
 	maxGrepMatches        = 200
+	maxGrepMatchOffset    = 100_000
 )
 
 // jsonEscapedBodyBytes computes the exact UTF-8 byte length that Go's
@@ -239,11 +240,14 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		reqOffset = *b.Offset
 	}
 	limit := int64(maxPagedReadBytes)
+	limitClamped := false
 	if b.Limit != nil {
 		if *b.Limit <= 0 {
 			return map[string]any{"error": "limit must be >= 1", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 		}
-		if *b.Limit < limit {
+		if *b.Limit > limit {
+			limitClamped = true
+		} else {
 			limit = *b.Limit
 		}
 	}
@@ -308,7 +312,7 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		for end > aligned && end < textLen && !utf8.RuneStart(text[end]) {
 			end--
 		}
-		sliced, _ := trimUTF8ToJsonBudget(text[aligned:end], maxOut)
+		sliced, jsonTrimmed := trimUTF8ToJsonBudget(text[aligned:end], maxOut)
 		if len(sliced) == 0 && aligned < textLen {
 			return map[string]any{"error": "limit is smaller than the UTF-8 character at offset", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 		}
@@ -316,7 +320,7 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		eof := nextOff >= textLen
 		out := map[string]any{
 			"path": p, "offset": aligned, "bytes": len(sliced), "textBytes": textLen,
-			"nextOffset": nextOff, "eof": eof, "truncated": !eof,
+			"nextOffset": nextOff, "eof": eof, "truncated": jsonTrimmed || ((b.Limit == nil || limitClamped) && !eof),
 			"encoding": "utf8", "sourceEncoding": doc.SourceEncoding, "bom": len(doc.BOM) > 0, "content": sliced,
 		}
 		if b.Hash != nil && *b.Hash {
@@ -399,7 +403,7 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		return map[string]any{"error": "file slice is not valid UTF-8; specify sourceEncoding (e.g. gbk) or text:false", "errorCode": "text_decode_failed", "path": p}, http.StatusUnsupportedMediaType
 	}
 
-	slicedStr, _ := trimUTF8ToJsonBudget(string(rawSlice), maxOut)
+	slicedStr, jsonTrimmed := trimUTF8ToJsonBudget(string(rawSlice), maxOut)
 	if len(slicedStr) == 0 && alignedOffset < fileSize {
 		return map[string]any{"error": "limit is smaller than the UTF-8 character at offset", "errorCode": "invalid_read_params"}, http.StatusBadRequest
 	}
@@ -412,7 +416,7 @@ func handleReadTextByteRange(ctx context.Context, cfg *config, p string, b reqBo
 		"fileBytes":      fileSize,
 		"nextOffset":     nextOffset,
 		"eof":            eof,
-		"truncated":      !eof,
+		"truncated":      jsonTrimmed || ((b.Limit == nil || limitClamped) && !eof),
 		"encoding":       "utf8",
 		"sourceEncoding": "utf8",
 		"bom":            hasBOM,
@@ -604,6 +608,7 @@ func handleReadStreamingLines(ctx context.Context, cfg *config, p string, b reqB
 	collectedCount := 0
 	lastCollectedLine := startLine - 1
 	budgetStopped := false
+	lineClipped := false
 	countAllLines := fileSize <= exactTotalLinesMaxBytes
 
 	emitter := &decodedLineEmitter{}
@@ -632,9 +637,13 @@ func handleReadStreamingLines(ctx context.Context, cfg *config, p string, b reqB
 				usedJsonBytes = jsonEscapedBodyBytes(formatted)
 				collectedCount = 1
 				lastCollectedLine = lineNo
+				lineClipped = true
 			}
 			budgetStopped = true
 			return countAllLines
+		}
+		if emitter.lastLineTruncated {
+			lineClipped = true
 		}
 		if collectedCount > 0 {
 			outBuilder.WriteByte('\n')
@@ -701,6 +710,10 @@ func handleReadStreamingLines(ctx context.Context, cfg *config, p string, b reqB
 		hasMore = true
 	}
 
+	requestedTruncated := budgetStopped || lineClipped ||
+		(b.EndLine != nil && collectedCount > 0 && lastCollectedLine < *b.EndLine && hasMore) ||
+		(b.EndLine == nil && hasMore)
+
 	res := map[string]any{
 		"path":           p,
 		"bytes":          fileSize,
@@ -710,7 +723,7 @@ func handleReadStreamingLines(ctx context.Context, cfg *config, p string, b reqB
 		"startLine":      startLine,
 		"endLine":        lastCollectedLine,
 		"hasMore":        hasMore,
-		"truncated":      hasMore,
+		"truncated":      requestedTruncated,
 		"lineNumbered":   true,
 		"content":        outBuilder.String(),
 	}
@@ -876,8 +889,9 @@ func handleReadExactHeadPage(ctx context.Context, cfg *config, p string, b reqBo
 }
 
 type numberedTailItem struct {
-	lineNo int
-	text   string
+	lineNo  int
+	text    string
+	clipped bool
 }
 
 func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, normalized string, tailLines, maxOut int) (map[string]any, int) {
@@ -908,6 +922,7 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 
 	var windowStart int64 = 0
 	knowExactLineNumbers := true
+	windowCapped := false
 
 	// For > 16 MiB UTF-8 files, locate tail window backward using a single 64 KiB scratch buffer.
 	if fileSize > exactTotalLinesMaxBytes && detectedEnc == "utf8" {
@@ -951,6 +966,7 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 		} else if minPos > 0 {
 			windowStart = minPos
 			knowExactLineNumbers = false
+			windowCapped = true
 			// Align forward to first verified UTF-8 rune start (and skip split \n after \r).
 			var align [8]byte
 			an, _ := f.ReadAt(align[:], windowStart)
@@ -986,7 +1002,7 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 	ringRawBytes := 0
 	emitter := &decodedLineEmitter{}
 	onLine := func(lineNo int, text string) bool {
-		ring = append(ring, numberedTailItem{lineNo: lineNo, text: text})
+		ring = append(ring, numberedTailItem{lineNo: lineNo, text: text, clipped: emitter.lastLineTruncated})
 		ringRawBytes += len(text)
 		for (len(ring)-headIdx) > tailLines || ((len(ring)-headIdx) > 1 && ringRawBytes-len(ring[headIdx].text) >= maxOut) {
 			ringRawBytes -= len(ring[headIdx].text)
@@ -1050,6 +1066,7 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 	selected := make([]string, 0, len(ordered))
 	usedJson := 0
 	budgetDropped := false
+	lineClipped := false
 	firstKeptIdx := len(ordered)
 	for i := len(ordered) - 1; i >= 0; i-- {
 		item := ordered[i]
@@ -1074,9 +1091,13 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 				lineStr, _ = trimUTF8ToJsonBudget(lineStr, maxOut)
 				selected = append(selected, lineStr)
 				firstKeptIdx = i
+				lineClipped = true
 			}
 			budgetDropped = true
 			break
+		}
+		if item.clipped {
+			lineClipped = true
 		}
 		selected = append(selected, lineStr)
 		usedJson += sepCost + cJson
@@ -1087,6 +1108,7 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 	}
 
 	content := strings.Join(selected, "\n")
+	tailTruncated := len(selected) < min(tailLines, emitter.lineNo) || budgetDropped || lineClipped || windowCapped
 	res := map[string]any{
 		"path":           p,
 		"bytes":          fileSize,
@@ -1094,6 +1116,7 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 		"sourceEncoding": decoder.SourceEncoding(),
 		"bom":            bomLen > 0,
 		"lineNumbered":   knowExactLineNumbers,
+		"truncated":      tailTruncated,
 		"content":        content,
 	}
 	if knowExactLineNumbers {
@@ -1104,15 +1127,12 @@ func handleReadTailLines(ctx context.Context, cfg *config, p string, b reqBody, 
 			eLine := ordered[len(ordered)-1].lineNo
 			res["startLine"] = sLine
 			res["endLine"] = eLine
-			res["truncated"] = sLine > 1 || budgetDropped
 		} else {
 			res["startLine"] = 1
 			res["endLine"] = 0
-			res["truncated"] = false
 		}
 	} else {
 		res["tailWindowOffset"] = windowStart
-		res["truncated"] = true
 	}
 	if b.Hash != nil && *b.Hash {
 		sum, herr := computeFileSHA256WithContext(ctx, f)
@@ -1132,6 +1152,11 @@ type grepState struct {
 	findMatchFn      func(string) (int, int, bool)
 	isRegex          bool
 	contextLines     int
+	matchOffset      int
+	seenMatches      int
+	hasMore          bool
+	nextMatchOffset  int
+	resultSearch     bool
 	maxOut           int
 	outBuilder       bytes.Buffer
 	usedJsonBytes    int
@@ -1229,6 +1254,9 @@ func (g *grepState) scan(r io.Reader, relDisplay string, scanLimit int64, comple
 	savedLen := g.outBuilder.Len()
 	savedJson := g.usedJsonBytes
 	savedMatches := g.matches
+	savedSeenMatches := g.seenMatches
+	savedHasMore := g.hasMore
+	savedNextMatchOffset := g.nextMatchOffset
 	savedTrunc := g.truncated
 	savedReason := g.truncationReason
 	savedStop := g.stopWalk
@@ -1240,6 +1268,9 @@ func (g *grepState) scan(r io.Reader, relDisplay string, scanLimit int64, comple
 		g.outBuilder.Truncate(savedLen)
 		g.usedJsonBytes = savedJson
 		g.matches = savedMatches
+		g.seenMatches = savedSeenMatches
+		g.hasMore = savedHasMore
+		g.nextMatchOffset = savedNextMatchOffset
 		g.truncated = savedTrunc
 		g.truncationReason = savedReason
 		g.stopWalk = savedStop
@@ -1270,35 +1301,101 @@ func (g *grepState) scan(r io.Reader, relDisplay string, scanLimit int64, comple
 			mStart, _, matched = g.findMatchFn(text)
 		}
 		if matched {
+			if g.seenMatches < g.matchOffset {
+				g.seenMatches++
+				if g.contextLines > 0 {
+					if len(beforeRing) < g.contextLines {
+						beforeRing = append(beforeRing, ctxLine{lineNo: lineNo, text: text})
+					} else {
+						copy(beforeRing, beforeRing[1:])
+						beforeRing[len(beforeRing)-1] = ctxLine{lineNo: lineNo, text: text}
+					}
+				}
+				return true
+			}
 			if g.matches >= maxGrepMatches {
+				g.hasMore = true
+				g.nextMatchOffset = g.matchOffset + g.matches
 				g.triggerHardStop("max_matches")
 				return false
 			}
+			// Snapshot per-match state AFTER max_line_bytes check so an output_budget
+			// failure never leaves orphaned before-context lines or wipes prior soft reasons.
+			mOutLen := g.outBuilder.Len()
+			mJson := g.usedJsonBytes
+			mLastEmitted := lastEmittedLine
+			mFileMatched := fileMatched
+			mTrunc := g.truncated
+			mReason := g.truncationReason
+			mStop := g.stopWalk
+			mReasonsLen := len(g.partialReasons)
+
+			emitOK := true
 			if fileMatched && g.contextLines > 0 && lastEmittedLine > 0 && lineNo-len(beforeRing) > lastEmittedLine+1 {
 				if !g.appendOutputLine("--") {
-					return false
+					emitOK = false
 				}
 			}
-			for _, prev := range beforeRing {
-				if prev.lineNo > lastEmittedLine {
-					if !g.appendOutputLine(formatGrepEntryLine(relDisplay, prev.lineNo, "- ", prev.text, -1)) {
-						return false
+			if emitOK {
+				for _, prev := range beforeRing {
+					if prev.lineNo > lastEmittedLine {
+						if !g.appendOutputLine(formatGrepEntryLine(relDisplay, prev.lineNo, "- ", prev.text, -1)) {
+							emitOK = false
+							break
+						}
+						lastEmittedLine = prev.lineNo
 					}
-					lastEmittedLine = prev.lineNo
 				}
 			}
-			beforeRing = beforeRing[:0]
-			if !g.appendOutputLine(formatGrepEntryLine(relDisplay, lineNo, ": ", text, mStart)) {
+			matchLine := formatGrepEntryLine(relDisplay, lineNo, ": ", text, mStart)
+			if emitOK {
+				if !g.appendOutputLine(matchLine) {
+					emitOK = false
+				}
+			}
+			if !emitOK {
+				g.outBuilder.Truncate(mOutLen)
+				g.usedJsonBytes = mJson
+				lastEmittedLine = mLastEmitted
+				fileMatched = mFileMatched
+				if g.matches == 0 && len(beforeRing) > 0 {
+					// Retry emitting only the match line without before-context so
+					// pages with contextLines still make forward progress when possible.
+					g.truncated = mTrunc
+					g.truncationReason = mReason
+					g.stopWalk = mStop
+					g.partialReasons = g.partialReasons[:mReasonsLen]
+					if g.appendOutputLine(matchLine) {
+						g.markSoftTruncated("output_budget")
+						beforeRing = beforeRing[:0]
+						lastEmittedLine = lineNo
+						fileMatched = true
+						g.matches++
+						g.seenMatches++
+						afterRemaining = g.contextLines
+						return true
+					}
+				}
+				g.hasMore = true
+				if g.matches > 0 {
+					g.nextMatchOffset = g.matchOffset + g.matches
+				}
 				return false
 			}
+			beforeRing = beforeRing[:0]
 			lastEmittedLine = lineNo
 			fileMatched = true
 			g.matches++
+			g.seenMatches++
 			afterRemaining = g.contextLines
 			return true
 		}
 		if afterRemaining > 0 {
 			if !g.appendOutputLine(formatGrepEntryLine(relDisplay, lineNo, "- ", text, -1)) {
+				g.hasMore = true
+				if g.matches > 0 {
+					g.nextMatchOffset = g.matchOffset + g.matches
+				}
 				return false
 			}
 			lastEmittedLine = lineNo
@@ -1330,7 +1427,7 @@ func (g *grepState) scan(r io.Reader, relDisplay string, scanLimit int64, comple
 			return "", err
 		}
 		if remaining == 0 && n > 0 {
-			if relDisplay != "" && g.bytesScanned >= maxGrepTotalScanBytes {
+			if (relDisplay != "" || g.resultSearch) && g.bytesScanned >= maxGrepTotalScanBytes {
 				g.triggerHardStop("max_scan_bytes")
 			} else {
 				g.markSoftTruncated("max_file_bytes")
@@ -1525,6 +1622,13 @@ func prepareGrep(ctx context.Context, b reqBody) (*grepState, map[string]any, in
 		}
 		contextLines = *b.ContextLines
 	}
+	matchOffset := 0
+	if b.MatchOffset != nil {
+		if *b.MatchOffset < 0 || *b.MatchOffset > maxGrepMatchOffset {
+			return nil, map[string]any{"error": fmt.Sprintf("matchOffset must be between 0 and %d", maxGrepMatchOffset), "errorCode": "invalid_read_params"}, http.StatusBadRequest
+		}
+		matchOffset = *b.MatchOffset
+	}
 	maxOut := maxPagedReadBytes
 	if b.MaxBytes != nil {
 		if *b.MaxBytes < 1 || *b.MaxBytes > maxPagedReadBytes {
@@ -1585,14 +1689,28 @@ func prepareGrep(ctx context.Context, b reqBody) (*grepState, map[string]any, in
 
 	return &grepState{
 		ctx: ctx, sourceEncoding: normalized, findMatchFn: findMatchFn,
-		isRegex: isRegex, contextLines: contextLines, maxOut: maxOut,
+		isRegex: isRegex, contextLines: contextLines, matchOffset: matchOffset, maxOut: maxOut,
 	}, nil, 0
 }
 
 func (g *grepState) result() map[string]any {
+	emitNextOffset := false
+	if g.hasMore && g.matches > 0 {
+		if g.nextMatchOffset <= maxGrepMatchOffset {
+			emitNextOffset = true
+		} else {
+			g.markSoftTruncated("max_match_offset")
+		}
+	}
 	res := map[string]any{
 		"matches": g.matches, "filesScanned": g.filesScanned, "truncated": g.truncated,
-		"complete": !g.truncated, "encoding": "utf8", "content": g.outBuilder.String(),
+		"complete": !g.truncated, "hasMore": g.hasMore, "encoding": "utf8", "content": g.outBuilder.String(),
+	}
+	if g.matchOffset > 0 {
+		res["matchOffset"] = g.matchOffset
+	}
+	if emitNextOffset {
+		res["nextMatchOffset"] = g.nextMatchOffset
 	}
 	if g.truncationReason != "" {
 		res["truncationReason"] = g.truncationReason

@@ -38,17 +38,17 @@ export function imageMimeType(path: string, data?: Buffer): string | undefined {
 
 export function isWholeFileImageRead(params: Record<string, any>): boolean {
   return (
-    params.resultRef === undefined &&
+    params.resultRef == null &&
     typeof params.path === "string" &&
     imageMimeType(params.path) !== undefined &&
-    params.offset === undefined &&
-    params.limit === undefined &&
-    params.startLine === undefined &&
-    params.endLine === undefined &&
-    params.tailLines === undefined &&
-    params.grep === undefined &&
-    params.text === undefined &&
-    params.sourceEncoding === undefined
+    params.offset == null &&
+    params.limit == null &&
+    params.startLine == null &&
+    params.endLine == null &&
+    params.tailLines == null &&
+    params.grep == null &&
+    params.text == null &&
+    params.sourceEncoding == null
   );
 }
 

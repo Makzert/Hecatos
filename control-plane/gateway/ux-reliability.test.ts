@@ -9,11 +9,11 @@ import test from "node:test";
 import { createCommandLanes } from "./command-lanes.ts";
 import { createExecution } from "./execution.ts";
 import { callNode } from "./node-client.ts";
-import { boundedToolResult, MODEL_RESULT_BYTES, rememberNodeResult, withNodeResultContext } from "./result-envelope.ts";
+import { boundedToolResult, fitUnreferencedToolText, MODEL_RESULT_BYTES, rememberNodeResult, withNodeResultContext } from "./result-envelope.ts";
 import { createOperationsTools } from "./tools/operations.ts";
 import { assertSafeEntryName, downloadTransferToLocal, listRemoteTransferFiles, MAX_TRANSFER_DIR_DEPTH, remoteJoin } from "./transfer.ts";
 import { nodeAgentUpdatePath } from "./update.ts";
-import { collapseCarriageReturns, formatBgWatcherMessage, formatTerminalExecResult } from "./watchers/bg-format.ts";
+import { collapseCarriageReturns, formatBgWatcherMessage, formatCombinedStreams, formatTerminalExecResult, formatTruncationFooter } from "./watchers/bg-format.ts";
 import { createWatchers } from "./watchers/index.ts";
 import { createSubagentGateHandler } from "../subagents/gate.ts";
 
@@ -566,4 +566,235 @@ test("remoteJoin, nodeAgentUpdatePath, and 10MiB downloadTransferToLocal backpre
   assert.ok(resumedOffsets.every((off) => off >= partialStat.size), `resume re-fetched already persisted prefix: ${JSON.stringify(resumedOffsets)}`);
   const written = await readFile(localPath);
   assert.equal(Buffer.compare(written, payload), 0);
+});
+
+test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results, and node_bg status metadata", async (t) => {
+  // 1. formatCombinedStreams preserves [stderr] label when stdout is empty.
+  assert.equal(formatCombinedStreams("", "permission denied\n"), "[stderr]\npermission denied");
+  assert.equal(formatCombinedStreams("ok\n", ""), "ok");
+  assert.equal(formatCombinedStreams("", ""), "(no output)");
+
+  // 2. formatBgWatcherMessage marks empty stdout when stderr is present and uses stderr section / expired notice.
+  const pushMsg = formatBgWatcherMessage({
+    key: "bogon\u0000bg-err",
+    node: "bogon",
+    bgId: "bg-err",
+    commandId: "cmd-err",
+    commandSessionId: "s-err",
+    executionStreamId: "node:bogon",
+    commandSeq: 1,
+    command: "agy --mode plan",
+    state: "done",
+    result: {
+      status: "done",
+      exitCode: 0,
+      runningMs: 1200,
+      stdout: "",
+      stderr: "auto-denied command permission",
+      stderrTextBytes: 50_000,
+      outputTruncated: true,
+      resultRef: { id: "res-err" },
+      resultBytes: 50_000,
+    },
+  } as any);
+  assert.match(pushMsg, /stdout: \(empty\)\nstderr:\nauto-denied command permission/);
+  assert.match(pushMsg, /section: "stderr"/);
+  assert.match(
+    formatTruncationFooter("bogon", true, { id: "res-exp" }, 1024, "stdout", "expired"),
+    /full output expired.*res-exp/,
+  );
+
+  // 2b. formatBgWatcherMessage enforces 32 KiB JSON budget (both with and without resultRef, verified through boundedToolResult)
+  //     and preserves resultRef + preview notices on reference-only journal-recovered results (ready and expired).
+  const watcherAnsiWithRef = formatBgWatcherMessage({
+    node: "Odin",
+    bgId: "bg-ansi-ref",
+    state: "done",
+    result: {
+      status: "done",
+      exitCode: 0,
+      runningMs: 500,
+      stdout: "\x1b[31mA\x1b[0m".repeat(2_000), // JSON-escaped > 40 KiB
+      stderr: "",
+      outputTruncated: false,
+      tailTruncated: false,
+      resultRef: { id: "res-push-ansi" },
+      resultBytes: 20_000,
+      resultState: "ready",
+    },
+  } as any);
+  assert.ok(Buffer.byteLength(JSON.stringify([{ type: "text", text: watcherAnsiWithRef }]), "utf8") <= MODEL_RESULT_BYTES);
+  assert.match(watcherAnsiWithRef, /【NODE_BG_FINAL_RESULT】/);
+  assert.match(watcherAnsiWithRef, /res-push-ansi/);
+  const deliveredWithRef = boundedToolResult(watcherAnsiWithRef, {
+    node: "Odin",
+    bgId: "bg-ansi-ref",
+    resultMode: "reference",
+    resultRef: { node: "Odin", id: "res-push-ansi" },
+    previewIncludesRef: true,
+    result: { stdout: "\x1b[31mA\x1b[0m".repeat(2_000) },
+  });
+  assert.equal(deliveredWithRef.isError, false);
+  assert.equal(deliveredWithRef.content[0].text, watcherAnsiWithRef);
+
+  const watcherAnsiNoRef = formatBgWatcherMessage({
+    node: "Odin",
+    bgId: "bg-ansi-noref",
+    state: "done",
+    result: {
+      status: "done",
+      exitCode: 0,
+      runningMs: 500,
+      stdout: "\x1b[31mB\x1b[0m".repeat(2_000),
+      stderr: "",
+      outputTruncated: false,
+      tailTruncated: false,
+    },
+  } as any);
+  assert.ok(Buffer.byteLength(JSON.stringify([{ type: "text", text: watcherAnsiNoRef }]), "utf8") <= MODEL_RESULT_BYTES);
+  assert.match(watcherAnsiNoRef, /【NODE_BG_FINAL_RESULT】/);
+  assert.match(watcherAnsiNoRef, /outputTruncated: true/);
+  const deliveredNoRef = boundedToolResult(watcherAnsiNoRef, {
+    node: "Odin",
+    bgId: "bg-ansi-noref",
+    result: { stdout: "\x1b[31mB\x1b[0m".repeat(2_000) },
+  });
+  assert.equal(deliveredNoRef.isError, false);
+  assert.equal(deliveredNoRef.content[0].text, watcherAnsiNoRef);
+
+  const watcherRefReady = formatBgWatcherMessage({
+    node: "Odin",
+    bgId: "bg-rec-ready",
+    state: "done",
+    result: {
+      status: "done",
+      exitCode: 0,
+      resultMode: "reference",
+      resultRef: { node: "Odin", id: "res-rec-ready" },
+      resultBytes: 80_000,
+      resultState: "ready",
+    },
+  } as any);
+  assert.match(watcherRefReady, /output stored in resultRef; no inline preview/);
+  assert.match(watcherRefReady, /outputTruncated: true/);
+  assert.match(watcherRefReady, /res-rec-ready/);
+
+  const watcherRefExpired = formatBgWatcherMessage({
+    node: "Odin",
+    bgId: "bg-rec-exp",
+    state: "done",
+    result: {
+      status: "done",
+      exitCode: 0,
+      resultMode: "reference",
+      resultRef: { node: "Odin", id: "res-rec-exp" },
+      resultBytes: 80_000,
+      resultState: "expired",
+    },
+  } as any);
+  assert.match(watcherRefExpired, /output expired; no inline preview/);
+  assert.match(watcherRefExpired, /full output expired.*res-rec-exp/);
+
+  // 3. fitUnreferencedToolText NEVER drops suffix even in the boundary window where header+body <= 32256 < header+body+suffix!
+  const boundaryBody = "a".repeat(31_900);
+  const mandatorySuffix = `[full output stored: resultRef={"node":"Odin","id":"res-bound"} — ${"x".repeat(500)}]`;
+  const fitted = fitUnreferencedToolText("[Odin] status: done, exit code: 0", boundaryBody, "... [trimmed]", mandatorySuffix);
+  assert.ok(fitted.endsWith(mandatorySuffix), "mandatory suffix must never be silently dropped in boundary window");
+  assert.ok(Buffer.byteLength(JSON.stringify([{ type: "text", text: fitted }]), "utf8") <= MODEL_RESULT_BYTES);
+
+  // 4. Reference-only post-eviction terminal envelope never prints "(no output)" without resultRef.
+  const refOnly = formatTerminalExecResult("Odin", {
+    status: "done",
+    exitCode: 0,
+    resultMode: "reference",
+    resultRef: { id: "res-evicted" },
+    resultBytes: 80_000,
+    resultState: "ready",
+  });
+  assert.equal(refOnly.result.truncated, true);
+  assert.match(refOnly.text, /output stored in resultRef; no inline preview/);
+  assert.match(refOnly.text, /res-evicted/);
+
+  // 5. Heavy ANSI output with resultRef (non-truncated originally) stays <= 32 KiB and preserves resultRef footer!
+  const ansiHeavy = formatTerminalExecResult("Odin", {
+    status: "done",
+    exitCode: 0,
+    stdout: "\x1b[31mA\x1b[0m".repeat(2_000), // JSON-escaped > 32 KiB
+    stderr: "",
+    outputTruncated: false,
+    tailTruncated: false,
+    resultRef: { id: "res-ansi" },
+    resultBytes: 20_000,
+    resultState: "ready",
+  });
+  assert.ok(Buffer.byteLength(JSON.stringify([{ type: "text", text: ansiHeavy.text }]), "utf8") <= MODEL_RESULT_BYTES);
+  assert.match(ansiHeavy.text, /res-ansi/);
+
+  // 6. node_bg action=status surfaces full terminal metadata + resultRef and guards finalizing / oversized live responses.
+  let bgResponse: any = {};
+  const srv = http.createServer((req, res) => {
+    res.setHeader("content-type", "application/json");
+    if (req.url === "/bg/status") {
+      res.end(JSON.stringify(bgResponse));
+      return;
+    }
+    res.end("{}");
+  });
+  await new Promise<void>((r) => srv.listen(0, "127.0.0.1", r));
+  t.after(() => new Promise<void>((r) => srv.close(() => r())));
+  const port = (srv.address() as any).port;
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-bg-status-ux-"));
+  const oldCfg = process.env.PI_NODES_CONFIG;
+  const cfgPath = join(dir, "nodes.json");
+  await writeFile(cfgPath, JSON.stringify({ nodes: [{ name: "bogon", url: `http://127.0.0.1:${port}`, token: "tok", allowInsecureHttp: true, transport: "legacy-http" }] }));
+  process.env.PI_NODES_CONFIG = cfgPath;
+  t.after(async () => {
+    if (oldCfg === undefined) delete process.env.PI_NODES_CONFIG;
+    else process.env.PI_NODES_CONFIG = oldCfg;
+    await rm(dir, { recursive: true, force: true });
+  });
+
+  const lanes = createCommandLanes();
+  const watchers = createWatchers({ callNode, getNode: () => undefined });
+  t.after(() => watchers.reset());
+  const exec = createExecution(lanes, watchers);
+  const ctx: any = { sessionId: "s-bg-status", getBranch: () => [] };
+
+  bgResponse = {
+    bgId: "bg-full-id-12345678",
+    osPid: 4242,
+    status: "done",
+    exitCode: 0,
+    runningMs: 8700,
+    stdout: "tick 1\ntick 2\n",
+    stderr: "",
+    finalizing: false,
+    resultRef: { id: "res-small" },
+    resultMode: "inline",
+  };
+  const termRes = await withNodeResultContext(() => exec.node_bg("bg-st-1", { action: "status", node: "bogon", bgId: "bg-full-id-12345678" }, undefined, undefined, ctx));
+  const termText = (termRes.content[0] as any).text;
+  assert.match(termText, /\[bogon\] status: done, exit code: 0 \(8\.7s, pid 4242, bgId bg-full-id-12345678\)/);
+  assert.match(termText, /res-small/);
+  assert.equal((termRes.details as any).runningMs, 8700);
+  assert.equal((termRes.details as any).osPid, 4242);
+  assert.deepEqual((termRes.details as any).resultRef, { node: "bogon", id: "res-small" });
+
+  bgResponse = {
+    bgId: "bg-fin-12345678",
+    status: "done",
+    exitCode: 0,
+    finalizing: true,
+    journalPending: true,
+    stdout: "\x1b[32mX\x1b[0m".repeat(2_000),
+    stderr: "",
+    resultRef: { id: "res-fin" },
+    resultMode: "reference",
+  };
+  const finRes = await withNodeResultContext(() => exec.node_bg("bg-st-2", { action: "status", node: "bogon", bgId: "bg-fin-12345678" }, undefined, undefined, ctx));
+  const finText = (finRes.content[0] as any).text;
+  assert.match(finText, /Job bg-fin-1: DONE \(\?s\), exit 0 \[finalizing\] \[journal pending\]/);
+  assert.match(finText, /res-fin/);
+  assert.doesNotMatch(finText, /NaN|undefined/);
+  assert.ok(Buffer.byteLength(JSON.stringify(finRes.content), "utf8") <= MODEL_RESULT_BYTES);
 });
