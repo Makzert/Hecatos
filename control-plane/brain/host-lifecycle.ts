@@ -16,7 +16,8 @@ import type {
 } from "./http-stage-store.ts";
 import type { LlmProvider } from "./llm-provider.ts";
 import { sessionIsRecovering } from "./managed-runtime.ts";
-import { isMcpExecSessionInFlight, isMcpInternalSessionId } from "./mcp-fencing.ts";
+import { isMcpExecSessionInFlight, isMcpInternalSessionId, OperatorInputError } from "./mcp-fencing.ts";
+import { isValidProviderId } from "./provider-management.ts";
 import type { ReplicaRuntime } from "./replica-runtime.ts";
 import { StageCommitUnavailableError, StageConflictError } from "./stage-store.ts";
 import type { BrainHostOptions, HostedSession } from "./host.ts";
@@ -27,6 +28,62 @@ export const DEFAULT_HOST_TOOLS = [
   "node_transfer", "node_list", "node_update", "node_status", "session_wait", "node_recover", "subagent",
 ];
 export const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
+
+export const RUNTIME_SETTINGS_SESSION_ID = "runtime:settings";
+
+export interface DefaultModelRef {
+  provider: string;
+  id: string;
+}
+
+const IMAGE_MODEL_ID_RE = /(?:^|[-_/])(?:image|imagen|dall-e|flux|midjourney|banana)(?:[-_/]|$)/i;
+const FORBIDDEN_DEFAULT_MODEL_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+const DEFAULT_MODEL_CONTROL_CHAR_RE = /[\u0000-\u001f\u007f]/;
+
+export function isImageGenerationModelId(modelId: string): boolean {
+  const trimmed = modelId.trim();
+  const slashIdx = trimmed.lastIndexOf("/");
+  const base = (slashIdx >= 0 && slashIdx + 1 < trimmed.length ? trimmed.slice(slashIdx + 1) : trimmed).toLowerCase();
+  return base.length > 0 && IMAGE_MODEL_ID_RE.test(base);
+}
+
+export function pickPreferredFallbackModel<T extends { id: string }>(models: readonly T[]): T | undefined {
+  return models.find((model) => !isImageGenerationModelId(model.id)) ?? models[0];
+}
+
+export function tryParseDefaultModelRef(
+  raw: unknown,
+): { ok: true; value: DefaultModelRef | null } | { ok: false } {
+  if (raw === null) return { ok: true, value: null };
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { ok: false };
+  const proto = Object.getPrototypeOf(raw);
+  if (proto !== Object.prototype && proto !== null) return { ok: false };
+  if (!Object.hasOwn(raw, "provider") || !Object.hasOwn(raw, "id")) return { ok: false };
+  const rawProvider = (raw as Record<string, unknown>).provider;
+  const rawId = (raw as Record<string, unknown>).id;
+  if (typeof rawProvider !== "string" || typeof rawId !== "string") return { ok: false };
+  if (DEFAULT_MODEL_CONTROL_CHAR_RE.test(rawProvider) || DEFAULT_MODEL_CONTROL_CHAR_RE.test(rawId)) {
+    return { ok: false };
+  }
+  const provider = rawProvider.trim();
+  const id = rawId.trim();
+  if (!isValidProviderId(provider)) return { ok: false };
+  if (id.length === 0 || id.length > 256 || FORBIDDEN_DEFAULT_MODEL_KEYS.has(id)) {
+    return { ok: false };
+  }
+  return { ok: true, value: { provider, id } };
+}
+
+export function parseDefaultModelRef(raw: unknown): DefaultModelRef | null {
+  const parsed = tryParseDefaultModelRef(raw);
+  if (!parsed.ok) throw new OperatorInputError("invalid_default_model");
+  return parsed.value;
+}
+
+export function sameDefaultModelRef(a: DefaultModelRef | null, b: DefaultModelRef | null): boolean {
+  if (a === null || b === null) return a === b;
+  return a.provider === b.provider && a.id === b.id;
+}
 
 export interface HostLifecycleState {
   evictingHot?: Promise<string[]>;
@@ -57,6 +114,7 @@ export interface HostLifecycleContext {
   syncCatalogConfig(sessionId: string, config: Record<string, any>, branchId?: string): void;
   nextSequence(sessionId: string): number;
   resolveLlmProvider(): Promise<LlmProvider>;
+  getDefaultModelRef?(): Promise<DefaultModelRef | null>;
   buildSession(view: BrainRecoveryView, token: string): Promise<HostedSession>;
   activate(hosted: HostedSession, takeover: boolean): Promise<void>;
   publish(event: unknown): void;
@@ -465,6 +523,7 @@ export async function compactEligibleHostHistory(ctx: HostLifecycleContext): Pro
 export async function resolveHostSessionModel(
   llmProvider: LlmProvider,
   config: Record<string, any>,
+  defaultModelRef?: DefaultModelRef | null,
 ): Promise<Model<Api> | undefined> {
   if (config.model && typeof config.model === "object") {
     const m = config.model;
@@ -481,7 +540,13 @@ export async function resolveHostSessionModel(
     return lookedUp;
   }
   const available = await llmProvider.listAvailableModels();
-  return available[0] ?? llmProvider.listModels()[0];
+  if (defaultModelRef) {
+    const configured = available.find(
+      (model) => model.provider === defaultModelRef.provider && model.id === defaultModelRef.id,
+    );
+    if (configured) return configured;
+  }
+  return pickPreferredFallbackModel(available) ?? pickPreferredFallbackModel(llmProvider.listModels());
 }
 
 export async function createHostSessionNow(
@@ -507,11 +572,19 @@ export async function createHostSessionNow(
   // Resolve and validate the model BEFORE persisting the session to Raft
   // so an invalid or model-less createSession call never leaves behind an orphaned session.
   const llmProvider = await ctx.resolveLlmProvider();
+  const hasExplicitModel = Boolean(
+    (config?.model &&
+      typeof config.model === "object" &&
+      typeof config.model.provider === "string" &&
+      typeof config.model.id === "string") ||
+      (config?.modelRef && typeof config.modelRef === "object"),
+  );
+  const defaultModelRef = !hasExplicitModel && ctx.getDefaultModelRef ? await ctx.getDefaultModelRef() : null;
   ctx.runtime.assertExecution();
   if (ctx.runtime.ownerToken !== token) {
     throw new StageCommitUnavailableError("host-incarnation", new Error("Host changed during session creation"));
   }
-  const resolvedModel = await resolveHostSessionModel(llmProvider, config);
+  const resolvedModel = await resolveHostSessionModel(llmProvider, config, defaultModelRef);
   if (!resolvedModel) throw new Error("managed session needs an available model before execution");
   const cwd = config.cwd ?? ctx.cwd;
   if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("committed session cwd must be an absolute project identity");

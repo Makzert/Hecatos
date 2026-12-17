@@ -14,6 +14,7 @@ import {
   classifyModelFamily,
   closeSettingsMenu,
   filterCatalogByProviders,
+  formatDefaultModelError,
   formatProviderAuthError,
   formatProviderMutationError,
   formatTokenCount,
@@ -36,7 +37,9 @@ import {
   openSettingsMenu,
   parseCustomModelList,
   parseOptionalTokenLimit,
+  pickFallbackChatModel,
   removeProviderStatus,
+  resolveNewSessionModelRef,
   saveDisabledProviders,
   saveWelcomeBgPattern,
   setProviderEnabled,
@@ -423,6 +426,10 @@ test("isProviderConfigured, isProviderEnabled, and filterCatalogByProviders hide
   assert.equal(preLoadFiltered?.defaultModel, null);
   assert.equal(preLoadFiltered?.models?.["openai:gpt-5"], undefined);
 
+  // When providers is loaded and defaultModel's provider is enabled, defaultModel is preserved
+  const preserved = filterCatalogByProviders(catalog, providers, []);
+  assert.deepEqual(preserved?.defaultModel, { provider: "openai", id: "gpt-5", name: "GPT-5" });
+
   // When providers is loaded, unconfigured built-in ("anthropic") AND disabled ("openai", "openrouter") are excluded, while custom-local stays
   const filtered = filterCatalogByProviders(catalog, providers, ["openai", "openrouter"]);
   assert.deepEqual(filtered?.modelList.map((m) => `${m.provider}:${m.id}`), [
@@ -583,3 +590,119 @@ test("formatTokenCount and parseOptionalTokenLimit handle binary/decimal presets
   );
 });
 
+test("pickFallbackChatModel skips image models and resolveNewSessionModelRef respects explicit default precedence", () => {
+  const models = [
+    { provider: "relay", id: "gpt-image-2", name: "GPT Image 2" },
+    { provider: "relay", id: "google/imagen-3", name: "Imagen 3" },
+    { provider: "relay", id: "deepseek-v4.1-flash", name: "DeepSeek V4.1 Flash" },
+    { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4" },
+  ];
+
+  assert.deepEqual(pickFallbackChatModel(models), models[2]);
+  assert.deepEqual(pickFallbackChatModel([models[0], models[1]]), models[0]);
+  assert.equal(pickFallbackChatModel([]), undefined);
+
+  // Explicit configured defaultModel ALWAYS wins over preferredModel (current session model).
+  const withDefault = {
+    modelList: models,
+    thinkingLevels: {},
+    defaultModel: models[3],
+  };
+  assert.deepEqual(
+    resolveNewSessionModelRef(withDefault, { provider: "relay", id: "deepseek-v4.1-flash" }),
+    { provider: "anthropic", id: "claude-sonnet-4" },
+  );
+
+  // When defaultModel is not in visible modelList (e.g. stale/hidden), falls back to preferredModel then chat fallback.
+  const withMissingDefault = {
+    modelList: models,
+    thinkingLevels: {},
+    defaultModel: { provider: "openai", id: "gpt-5", name: "GPT-5" },
+  };
+  assert.deepEqual(
+    resolveNewSessionModelRef(withMissingDefault, { provider: "relay", id: "deepseek-v4.1-flash" }),
+    { provider: "relay", id: "deepseek-v4.1-flash" },
+  );
+
+  // Auto mode (defaultModel === null): preferredModel wins when present; otherwise pickFallbackChatModel skips images.
+  const autoCatalog = {
+    modelList: models,
+    thinkingLevels: {},
+    defaultModel: null,
+  };
+  assert.deepEqual(
+    resolveNewSessionModelRef(autoCatalog, { provider: "anthropic", id: "claude-sonnet-4" }),
+    { provider: "anthropic", id: "claude-sonnet-4" },
+  );
+  assert.deepEqual(
+    resolveNewSessionModelRef(autoCatalog, { provider: "removed", id: "gone" }),
+    { provider: "relay", id: "deepseek-v4.1-flash" },
+  );
+  assert.deepEqual(resolveNewSessionModelRef(autoCatalog), {
+    provider: "relay",
+    id: "deepseek-v4.1-flash",
+  });
+  assert.equal(resolveNewSessionModelRef(null), undefined);
+});
+
+test("formatDefaultModelError maps auth, network, timeout, legacy host, validation, and 503 errors", () => {
+  assert.match(
+    formatDefaultModelError(new WebBrainAuthError(401, "unauthorized", "unauthorized")),
+    /authentication|token|unauthorized/i,
+  );
+  assert.equal(
+    formatDefaultModelError(new WebBrainConnectError("Brain Host unreachable", false)),
+    "Brain Host unreachable",
+  );
+  const timeoutErr = new Error("timed out");
+  timeoutErr.name = "TimeoutError";
+  assert.match(formatDefaultModelError(timeoutErr), /timed out/i);
+
+  // Legacy Brain Host (404 not_found / empty code, 405, 501) vs non-legacy 404
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(404, "not_found", "not_found")),
+    /Upgrade the Brain Host/i,
+  );
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(404, "Not Found")),
+    /Upgrade the Brain Host/i,
+  );
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(405, "Method Not Allowed")),
+    /Upgrade the Brain Host/i,
+  );
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(501, "default_model_unsupported", "default_model_unsupported")),
+    /Upgrade the Brain Host/i,
+  );
+  assert.equal(
+    formatDefaultModelError(new WebBrainHttpError(404, "unknown session", "unknown session")),
+    "Could not update default model. Retry in a moment.",
+  );
+
+  // Validation & availability errors
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(400, "model_not_available", "model_not_available")),
+    /no longer available/i,
+  );
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(400, "invalid_default_model", "invalid_default_model")),
+    /Invalid default model/i,
+  );
+
+  // 503 leader_not_ready and generic Raft 503
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(503, "leader_not_ready", "leader_not_ready")),
+    /cluster leader is currently unavailable/i,
+  );
+  assert.match(
+    formatDefaultModelError(new WebBrainHttpError(503, "stage commit unavailable")),
+    /cluster leader is currently unavailable/i,
+  );
+
+  // Generic fallback
+  assert.equal(
+    formatDefaultModelError(new Error("boom")),
+    "Could not update default model. Retry in a moment.",
+  );
+});

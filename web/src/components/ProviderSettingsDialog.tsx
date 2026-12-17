@@ -1,6 +1,6 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Eye, Globe, KeyRound, Minus, Moon, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sun, X } from "lucide-react";
+import { Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Eye, Globe, KeyRound, Loader2, Minus, Moon, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sun, X } from "lucide-react";
 import type {
   BrainCatalog,
   BrainModelInfo,
@@ -14,9 +14,11 @@ import type {
 import type { ConnectionState } from "../conn-status.ts";
 import {
   filterProviderEntries,
+  formatDefaultModelError,
   formatProviderMutationError,
   formatTokenCount,
   groupModelsByFamily,
+  groupModelsByProvider,
   isDiscoveryFallbackError,
   isProviderConfigured,
   isProviderEnabled,
@@ -26,6 +28,7 @@ import {
   MODEL_MAX_TOKENS_MIN,
   parseCustomModelList,
   parseOptionalTokenLimit,
+  pickFallbackChatModel,
   shouldRestoreSettingsOpener,
   validateCustomBaseUrl,
   WELCOME_BG_OPTIONS,
@@ -67,7 +70,8 @@ type BusyAction =
   | "add_model"
   | "edit_model"
   | "remove_model"
-  | "toggle_model_cap";
+  | "toggle_model_cap"
+  | "set_default_model";
 
 function canFocusOpener(opener: HTMLButtonElement | null): boolean {
   const openerRect = opener?.getBoundingClientRect();
@@ -105,6 +109,7 @@ export interface ProviderSettingsDialogProps {
   modelsRefreshError: string | null;
   connectionEpoch: number;
   catalog: BrainCatalog | null;
+  hiddenDefaultModel?: BrainModelInfo | null;
   currentModel?: { provider: string; id: string; name?: string };
   onLoadProviders: (signal: AbortSignal) => Promise<void>;
   onToggleProviderEnabled: (providerId: string, enabled: boolean) => void;
@@ -121,6 +126,10 @@ export interface ProviderSettingsDialogProps {
     signal: AbortSignal,
   ) => Promise<{ provider: BrainProviderStatus; truncated?: boolean }>;
   onRetryModelsRefresh: (signal: AbortSignal) => Promise<void>;
+  onSetDefaultModel: (
+    modelRef: { provider: string; id: string } | null,
+    signal: AbortSignal,
+  ) => Promise<void>;
 }
 
 const DEFAULT_SUPPORTED_APIS = ["openai-completions"];
@@ -146,6 +155,7 @@ export function ProviderSettingsDialog({
   modelsRefreshError,
   connectionEpoch,
   catalog,
+  hiddenDefaultModel,
   currentModel,
   onLoadProviders,
   onToggleProviderEnabled,
@@ -156,13 +166,27 @@ export function ProviderSettingsDialog({
   onDiscoverCustomProviderModels,
   onRefreshCustomProviderModels,
   onRetryModelsRefresh,
+  onSetDefaultModel,
 }: ProviderSettingsDialogProps) {
+  const defaultPickerId = useId();
+  const defaultListboxId = useId();
+  const defaultGroupIdPrefix = useId();
   const dialogRef = useRef<HTMLDialogElement>(null);
   const searchRef = useRef<HTMLInputElement>(null);
+  const defaultTriggerRef = useRef<HTMLButtonElement>(null);
+  const defaultPanelRef = useRef<HTMLDivElement>(null);
+  const defaultSearchRef = useRef<HTMLInputElement>(null);
+  const defaultListRef = useRef<HTMLDivElement>(null);
+  const pendingDefaultScrollIdxRef = useRef<number | null>(null);
+  const pendingDefaultTriggerFocusRef = useRef(false);
   const requestControllerRef = useRef<AbortController | null>(null);
   const requestGenerationRef = useRef(0);
   const prevOpenRef = useRef(false);
   const [section, setSection] = useState<AllSettingsSection>("general");
+  const [defaultPickerOpen, setDefaultPickerOpen] = useState(false);
+  const [defaultModelSearch, setDefaultModelSearch] = useState("");
+  const [defaultModelError, setDefaultModelError] = useState("");
+  const [defaultActiveIndex, setDefaultActiveIndex] = useState(0);
   const [mobileProviderDetailOpen, setMobileProviderDetailOpen] = useState(false);
   const [search, setSearch] = useState("");
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
@@ -365,7 +389,57 @@ export function ProviderSettingsDialog({
   );
   const defaultManageFamilyExpanded = groupedManageModels.length <= 2 || manageMergedModels.length <= 12;
 
-  const defaultModel = catalog?.defaultModel ?? modelList[0];
+  const configuredDefaultModel = catalog?.defaultModel ?? null;
+  const fallbackDefaultModel = useMemo(() => pickFallbackChatModel(modelList) ?? null, [modelList]);
+  const effectiveAutoModel = useMemo(
+    () =>
+      currentModel && modelList.some((model) => model.provider === currentModel.provider && model.id === currentModel.id)
+        ? currentModel
+        : fallbackDefaultModel,
+    [currentModel, modelList, fallbackDefaultModel],
+  );
+  const groupedDefaultModels = useMemo(
+    () => groupModelsByProvider(modelList, defaultModelSearch),
+    [modelList, defaultModelSearch],
+  );
+  const showAutoDefaultOption = useMemo(() => {
+    const query = defaultModelSearch.trim().toLowerCase();
+    if (!query) return true;
+    return "auto follow current session reset default".includes(query);
+  }, [defaultModelSearch]);
+  const flatDefaultOptions = useMemo(() => {
+    const entries: Array<
+      | { kind: "auto"; key: "__auto__"; flatIndex: number }
+      | { kind: "model"; key: string; model: BrainModelInfo; flatIndex: number }
+    > = [];
+    if (showAutoDefaultOption) {
+      entries.push({ kind: "auto", key: "__auto__", flatIndex: 0 });
+    }
+    for (const group of groupedDefaultModels) {
+      for (const model of group.models) {
+        entries.push({
+          kind: "model",
+          key: `${model.provider}:${model.id}`,
+          model,
+          flatIndex: entries.length,
+        });
+      }
+    }
+    return entries;
+  }, [showAutoDefaultOption, groupedDefaultModels]);
+  const flatIndexByDefaultKey = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const entry of flatDefaultOptions) {
+      map.set(entry.key, entry.flatIndex);
+    }
+    return map;
+  }, [flatDefaultOptions]);
+  const safeDefaultActiveIndex =
+    flatDefaultOptions.length > 0 ? Math.min(defaultActiveIndex, flatDefaultOptions.length - 1) : 0;
+  const activeDefaultOptionId =
+    defaultPickerOpen && flatDefaultOptions.length > 0
+      ? `${defaultListboxId}-opt-${safeDefaultActiveIndex}`
+      : undefined;
   const currentModelAvailable = !catalog || !currentModel || modelList.some((model) => model.provider === currentModel.provider && model.id === currentModel.id);
 
   const clearDiscoveredModels = () => {
@@ -468,6 +542,10 @@ export function ProviderSettingsDialog({
       setBusyAction(null);
       setFeedback("");
       setRefreshFeedback("");
+      pendingDefaultTriggerFocusRef.current = false;
+      setDefaultPickerOpen(false);
+      setDefaultModelSearch("");
+      setDefaultModelError("");
       setMobileProviderDetailOpen(false);
       resetCreationState();
       resetModelManagementState();
@@ -482,6 +560,10 @@ export function ProviderSettingsDialog({
     setBusyAction(null);
     setFeedback("");
     setRefreshFeedback("");
+    pendingDefaultTriggerFocusRef.current = false;
+    setDefaultPickerOpen(false);
+    setDefaultModelSearch("");
+    setDefaultModelError("");
     setMobileProviderDetailOpen(false);
     resetCreationState();
     resetModelManagementState();
@@ -554,6 +636,63 @@ export function ProviderSettingsDialog({
     }
   }, [open, section, creating]);
 
+  useEffect(() => {
+    if (!defaultPickerOpen) {
+      setDefaultModelSearch("");
+      return;
+    }
+    const configuredKey = configuredDefaultModel
+      ? `${configuredDefaultModel.provider}:${configuredDefaultModel.id}`
+      : "__auto__";
+    const initialIdx = flatDefaultOptions.findIndex((entry) => entry.key === configuredKey);
+    const targetIdx = initialIdx >= 0 ? initialIdx : 0;
+    pendingDefaultScrollIdxRef.current = targetIdx;
+    setDefaultActiveIndex(targetIdx);
+    defaultSearchRef.current?.focus();
+    // Only run initialization when defaultPickerOpen transitions to true.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [defaultPickerOpen]);
+
+  useEffect(() => {
+    if (!defaultPickerOpen || busy) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      if (
+        event.target instanceof Node &&
+        (defaultTriggerRef.current?.contains(event.target) || defaultPanelRef.current?.contains(event.target))
+      ) {
+        return;
+      }
+      pendingDefaultTriggerFocusRef.current = false;
+      setDefaultPickerOpen(false);
+    };
+    document.addEventListener("pointerdown", handlePointerDown);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown);
+    };
+  }, [defaultPickerOpen, busy]);
+
+  useEffect(() => {
+    if (!pendingDefaultTriggerFocusRef.current || defaultPickerOpen || busy || !open || section !== "general") {
+      return;
+    }
+    pendingDefaultTriggerFocusRef.current = false;
+    const active = document.activeElement;
+    if (!active || active === document.body || active === dialogRef.current) {
+      defaultTriggerRef.current?.focus();
+    }
+  }, [defaultPickerOpen, busy, open, section]);
+
+  useEffect(() => {
+    if (!defaultPickerOpen) return;
+    const scrollIdx = pendingDefaultScrollIdxRef.current;
+    if (scrollIdx === null) return;
+    pendingDefaultScrollIdxRef.current = null;
+    const optionEl = defaultListRef.current?.querySelector<HTMLElement>(
+      `[id="${defaultListboxId}-opt-${Math.min(scrollIdx, Math.max(0, flatDefaultOptions.length - 1))}"]`,
+    );
+    optionEl?.scrollIntoView({ block: "nearest" });
+  }, [defaultPickerOpen, safeDefaultActiveIndex, defaultModelSearch, defaultListboxId, flatDefaultOptions.length]);
+
   const switchSection = (next: AllSettingsSection) => {
     if (busy || next === section) return;
     const hasNonSecretDraft =
@@ -569,6 +708,10 @@ export function ProviderSettingsDialog({
     setPendingDiscardTarget(null);
     setFeedback("");
     setRefreshFeedback("");
+    pendingDefaultTriggerFocusRef.current = false;
+    setDefaultPickerOpen(false);
+    setDefaultModelSearch("");
+    setDefaultModelError("");
     setMobileProviderDetailOpen(false);
     resetModelManagementState();
     if (creating && !hasNonSecretDraft) {
@@ -608,6 +751,7 @@ export function ProviderSettingsDialog({
     setPendingDiscardTarget(null);
     setFeedback("");
     setRefreshFeedback("");
+    setDefaultModelError("");
     setMobileProviderDetailOpen(false);
     resetModelManagementState();
     clearDiscoveredModels();
@@ -628,6 +772,7 @@ export function ProviderSettingsDialog({
     setConfirmAction(null);
     setFeedback("");
     setRefreshFeedback("");
+    setDefaultModelError("");
     resetCreationState();
   };
 
@@ -641,6 +786,7 @@ export function ProviderSettingsDialog({
     setConfirmAction(null);
     setFeedback("");
     setRefreshFeedback("");
+    setDefaultModelError("");
     resetCreationState();
     resetModelManagementState();
     setSelectedProviderId(providerId);
@@ -663,6 +809,7 @@ export function ProviderSettingsDialog({
     setConfirmAction(null);
     setFeedback("");
     setRefreshFeedback("");
+    setDefaultModelError("");
     resetCreationState();
     resetModelManagementState();
     if (target.kind === "select-provider") {
@@ -678,6 +825,47 @@ export function ProviderSettingsDialog({
 
   const actionSignal = () => requestControllerRef.current?.signal ?? new AbortController().signal;
 
+  const applyDefaultModel = async (
+    modelRef: { provider: string; id: string } | null,
+    options?: { closePicker?: boolean; restoreTriggerFocus?: boolean },
+  ) => {
+    if (busy) return;
+    const alreadyMatches =
+      modelRef === null
+        ? configuredDefaultModel === null && !hiddenDefaultModel
+        : configuredDefaultModel !== null &&
+          configuredDefaultModel.provider === modelRef.provider &&
+          configuredDefaultModel.id === modelRef.id;
+    if (alreadyMatches) {
+      setDefaultModelError("");
+      if (options?.closePicker) {
+        if (options.restoreTriggerFocus) pendingDefaultTriggerFocusRef.current = true;
+        setDefaultPickerOpen(false);
+      }
+      return;
+    }
+    const generation = requestGenerationRef.current;
+    setBusyAction("set_default_model");
+    setDefaultModelError("");
+    try {
+      await onSetDefaultModel(modelRef, actionSignal());
+      if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
+        if (options?.closePicker) {
+          if (options.restoreTriggerFocus) pendingDefaultTriggerFocusRef.current = true;
+          setDefaultPickerOpen(false);
+        }
+      }
+    } catch (error) {
+      if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
+        setDefaultModelError(formatDefaultModelError(error));
+      }
+    } finally {
+      if (generation === requestGenerationRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
   const saveKey = async () => {
     if (!selectedProvider || !apiKey.trim() || busy) return;
     const targetProviderId = selectedProvider.providerId;
@@ -691,7 +879,8 @@ export function ProviderSettingsDialog({
         selectedProviderIdRef.current === targetProviderId &&
         !requestControllerRef.current?.signal.aborted
       ) {
-            setFeedback("API key saved.");
+        setDefaultModelError("");
+        setFeedback("API key saved.");
       }
     } catch (error) {
       if (
@@ -718,7 +907,8 @@ export function ProviderSettingsDialog({
     try {
       await onDeleteProvider(targetProviderId, actionSignal());
       if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
-            setFeedback("Credential deleted.");
+        setDefaultModelError("");
+        setFeedback("Credential deleted.");
       }
     } catch (error) {
       if (
@@ -750,7 +940,8 @@ export function ProviderSettingsDialog({
         resetCreationState();
         setSelectedProviderId(targetId);
         setMobileProviderDetailOpen(true);
-            setFeedback("Provider added.");
+        setDefaultModelError("");
+        setFeedback("Provider added.");
       }
     } catch (error) {
       if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
@@ -846,7 +1037,8 @@ export function ProviderSettingsDialog({
         resetCreationState();
         setSelectedProviderId(trimmedId);
         setMobileProviderDetailOpen(true);
-            setFeedback("Custom provider created.");
+        setDefaultModelError("");
+        setFeedback("Custom provider created.");
       }
     } catch (error) {
       if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
@@ -877,7 +1069,8 @@ export function ProviderSettingsDialog({
         selectedProviderIdRef.current === targetId &&
         !requestControllerRef.current?.signal.aborted
       ) {
-            const count = result.provider.models?.length ?? result.provider.modelCount;
+        setDefaultModelError("");
+        const count = result.provider.models?.length ?? result.provider.modelCount;
         setRefreshFeedback(
           result.truncated
             ? `Refreshed ${count} models (capped at ${count}).`
@@ -911,7 +1104,8 @@ export function ProviderSettingsDialog({
         setSelectedProviderId(null);
         setMobileProviderDetailOpen(false);
         setRefreshFeedback("");
-            resetModelManagementState();
+        setDefaultModelError("");
+        resetModelManagementState();
         setFeedback("Custom provider removed.");
       }
     } catch (error) {
@@ -966,7 +1160,8 @@ export function ProviderSettingsDialog({
         selectedProviderIdRef.current === targetId &&
         !requestControllerRef.current?.signal.aborted
       ) {
-            onSuccess?.();
+        setDefaultModelError("");
+        onSuccess?.();
         setRefreshFeedback(doneMessage);
       }
     } catch (error) {
@@ -1275,11 +1470,14 @@ export function ProviderSettingsDialog({
       aria-labelledby="provider-settings-title"
       aria-describedby="provider-settings-description"
       onKeyDown={(event) => {
-        if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+        if (event.key === "Escape" && !event.nativeEvent.isComposing && event.keyCode !== 229) {
           event.preventDefault();
           event.stopPropagation();
           if (pendingDiscardTarget !== null) {
             setPendingDiscardTarget(null);
+          } else if (defaultPickerOpen) {
+            pendingDefaultTriggerFocusRef.current = true;
+            setDefaultPickerOpen(false);
           } else if (!busy && (addingModel || managingModels || editingModelId !== null)) {
             requestCloseModelPanel();
           } else {
@@ -1291,6 +1489,9 @@ export function ProviderSettingsDialog({
         event.preventDefault();
         if (pendingDiscardTarget !== null) {
           setPendingDiscardTarget(null);
+        } else if (defaultPickerOpen) {
+          pendingDefaultTriggerFocusRef.current = true;
+          setDefaultPickerOpen(false);
         } else if (!busy && (addingModel || managingModels || editingModelId !== null)) {
           requestCloseModelPanel();
         } else {
@@ -1422,9 +1623,216 @@ export function ProviderSettingsDialog({
                 </div>
 
                 <div className="provider-settings-model-summary">
-                  <div><span>New session default</span><strong>{defaultModel?.name ?? defaultModel?.id ?? "No available model"}</strong></div>
+                  <button
+                    ref={defaultTriggerRef}
+                    type="button"
+                    className={`default-model-trigger ${defaultPickerOpen ? "default-model-trigger-open" : ""}`}
+                    aria-haspopup="dialog"
+                    aria-expanded={defaultPickerOpen}
+                    aria-controls={defaultPickerOpen ? defaultPickerId : undefined}
+                    disabled={busy || (modelList.length === 0 && !configuredDefaultModel && !hiddenDefaultModel)}
+                    onClick={() => setDefaultPickerOpen((prev) => !prev)}
+                  >
+                    <span className="default-model-trigger-head">
+                      <span className="default-model-trigger-label">New session default</span>
+                      <span className="default-model-trigger-tag">
+                        {configuredDefaultModel ? configuredDefaultModel.provider : "Auto"}
+                      </span>
+                    </span>
+                    <span className="default-model-trigger-value">
+                      <strong>
+                        {configuredDefaultModel
+                          ? configuredDefaultModel.name || configuredDefaultModel.id
+                          : effectiveAutoModel
+                            ? `Auto (${effectiveAutoModel.name || effectiveAutoModel.id})`
+                            : "No available model"}
+                      </strong>
+                      {busyAction === "set_default_model" ? (
+                        <Loader2 size={14} className="spin default-model-chevron" aria-hidden="true" />
+                      ) : (
+                        <ChevronDown
+                          size={14}
+                          className={`default-model-chevron ${defaultPickerOpen ? "default-model-chevron-open" : ""}`}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </span>
+                  </button>
                   <div><span>Current session model</span><strong>{currentModel?.name ?? currentModel?.id ?? "None for this session"}</strong></div>
                 </div>
+
+                {hiddenDefaultModel && (
+                  <div className="settings-notice">
+                    Saved default model ({hiddenDefaultModel.provider} / {hiddenDefaultModel.name || hiddenDefaultModel.id}) belongs to a locally disabled provider. New sessions here fall back to Auto until you re-enable that provider or choose another default.
+                  </div>
+                )}
+
+                {defaultModelError && (
+                  <div className="settings-provider-error" role="alert">
+                    <span>{defaultModelError}</span>
+                  </div>
+                )}
+
+                {defaultPickerOpen && (
+                  <div
+                    id={defaultPickerId}
+                    ref={defaultPanelRef}
+                    className="default-model-panel"
+                    role="dialog"
+                    aria-label="Choose default model for new sessions"
+                  >
+                    <div className="default-model-search">
+                      <Search size={13} aria-hidden="true" />
+                      <input
+                        ref={defaultSearchRef}
+                        type="search"
+                        role="combobox"
+                        aria-autocomplete="list"
+                        aria-expanded={flatDefaultOptions.length > 0}
+                        aria-controls={flatDefaultOptions.length > 0 ? defaultListboxId : undefined}
+                        aria-activedescendant={activeDefaultOptionId}
+                        value={defaultModelSearch}
+                        onChange={(event) => {
+                          setDefaultModelSearch(event.target.value);
+                          pendingDefaultScrollIdxRef.current = 0;
+                          setDefaultActiveIndex(0);
+                        }}
+                        onKeyDown={(event) => {
+                          if (event.nativeEvent.isComposing || event.keyCode === 229) return;
+                          if (event.key === "ArrowDown") {
+                            event.preventDefault();
+                            if (flatDefaultOptions.length === 0) return;
+                            const nextIdx = (safeDefaultActiveIndex + 1) % flatDefaultOptions.length;
+                            pendingDefaultScrollIdxRef.current = nextIdx;
+                            setDefaultActiveIndex(nextIdx);
+                            return;
+                          }
+                          if (event.key === "ArrowUp") {
+                            event.preventDefault();
+                            if (flatDefaultOptions.length === 0) return;
+                            const nextIdx =
+                              (safeDefaultActiveIndex - 1 + flatDefaultOptions.length) % flatDefaultOptions.length;
+                            pendingDefaultScrollIdxRef.current = nextIdx;
+                            setDefaultActiveIndex(nextIdx);
+                            return;
+                          }
+                          if (event.key === "Enter") {
+                            event.preventDefault();
+                            event.stopPropagation();
+                            if (busy) return;
+                            const entry = flatDefaultOptions[safeDefaultActiveIndex];
+                            if (!entry) return;
+                            if (entry.kind === "auto") {
+                              void applyDefaultModel(null, { closePicker: true, restoreTriggerFocus: true });
+                            } else {
+                              void applyDefaultModel(
+                                { provider: entry.model.provider, id: entry.model.id },
+                                { closePicker: true, restoreTriggerFocus: true },
+                              );
+                            }
+                          }
+                        }}
+                        placeholder="Search models…"
+                        aria-label="Search default models"
+                      />
+                    </div>
+                    {flatDefaultOptions.length === 0 ? (
+                      <div className="settings-empty">
+                        {modelList.length === 0 ? "No available models" : "No matching models"}
+                      </div>
+                    ) : (
+                      <div
+                        id={defaultListboxId}
+                        ref={defaultListRef}
+                        className="default-model-list"
+                        role="listbox"
+                        aria-label="Default models"
+                      >
+                        {showAutoDefaultOption && (() => {
+                          const autoIdx = flatIndexByDefaultKey.get("__auto__") ?? 0;
+                          const autoSelected = configuredDefaultModel === null && !hiddenDefaultModel;
+                          const autoActive = safeDefaultActiveIndex === autoIdx;
+                          return (
+                            <button
+                              id={`${defaultListboxId}-opt-${autoIdx}`}
+                              type="button"
+                              role="option"
+                              aria-selected={autoSelected}
+                              disabled={busy}
+                              className={`default-model-option ${autoSelected ? "default-model-option-selected" : ""} ${autoActive ? "default-model-option-active" : ""}`}
+                              onMouseEnter={() => setDefaultActiveIndex(autoIdx)}
+                              onClick={() =>
+                                void applyDefaultModel(null, { closePicker: true, restoreTriggerFocus: true })
+                              }
+                            >
+                              <span className="default-model-option-main">
+                                <span className="default-model-option-name">Auto — follow current session</span>
+                                {fallbackDefaultModel && (
+                                  <span className="default-model-option-sub">
+                                    Fallback: {fallbackDefaultModel.name || fallbackDefaultModel.id}
+                                  </span>
+                                )}
+                              </span>
+                              {autoSelected && <Check size={14} className="default-model-option-check" aria-hidden="true" />}
+                            </button>
+                          );
+                        })()}
+                        {groupedDefaultModels.map((group, groupIdx) => {
+                          const groupHeadingId = `${defaultGroupIdPrefix}-${groupIdx}`;
+                          return (
+                            <div
+                              key={group.provider}
+                              className="default-model-group"
+                              role="group"
+                              aria-labelledby={groupHeadingId}
+                            >
+                              <div id={groupHeadingId} className="default-model-group-label">
+                                {group.provider}
+                              </div>
+                              {group.models.map((model) => {
+                                const key = `${model.provider}:${model.id}`;
+                                const idx = flatIndexByDefaultKey.get(key) ?? 0;
+                                const selected =
+                                  configuredDefaultModel?.provider === model.provider &&
+                                  configuredDefaultModel.id === model.id;
+                                const active = safeDefaultActiveIndex === idx;
+                                return (
+                                  <button
+                                    key={key}
+                                    id={`${defaultListboxId}-opt-${idx}`}
+                                    type="button"
+                                    role="option"
+                                    aria-selected={selected}
+                                    disabled={busy}
+                                    className={`default-model-option ${selected ? "default-model-option-selected" : ""} ${active ? "default-model-option-active" : ""}`}
+                                    onMouseEnter={() => setDefaultActiveIndex(idx)}
+                                    onClick={() =>
+                                      void applyDefaultModel(
+                                        { provider: model.provider, id: model.id },
+                                        { closePicker: true, restoreTriggerFocus: true },
+                                      )
+                                    }
+                                  >
+                                    <span className="default-model-option-main">
+                                      <span className="default-model-option-name">{model.name || model.id}</span>
+                                      {model.name && model.name !== model.id && (
+                                        <span className="default-model-option-sub">{model.id}</span>
+                                      )}
+                                    </span>
+                                    {selected && (
+                                      <Check size={14} className="default-model-option-check" aria-hidden="true" />
+                                    )}
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {!currentModelAvailable && (
                   <div className="settings-notice">
                     The current session model is no longer available. Its session configuration has not changed.
@@ -1435,6 +1843,7 @@ export function ProviderSettingsDialog({
                   <button
                     type="button"
                     className="all-settings-link-row"
+                    disabled={busy}
                     onClick={() => switchSection("providers")}
                   >
                     <div>
@@ -1532,7 +1941,7 @@ export function ProviderSettingsDialog({
                 {providersError ? (
                   <div className="settings-provider-error" role="alert">
                     <span>{providersError}</span>
-                    <button type="button" onClick={() => void onLoadProviders(actionSignal())}>Retry</button>
+                    <button type="button" disabled={busy} onClick={() => void onLoadProviders(actionSignal())}>Retry</button>
                   </div>
                 ) : providersLoading && !providers ? (
                   <div className="settings-empty" role="status">Loading providers…</div>
@@ -2043,7 +2452,13 @@ export function ProviderSettingsDialog({
                         {modelsRefreshError && (
                           <div className="settings-provider-error" role="alert">
                             <span>Provider settings were updated, but the model directory could not be refreshed.</span>
-                            <button type="button" onClick={() => void onRetryModelsRefresh(actionSignal())}>Retry models</button>
+                            <button type="button" disabled={busy} onClick={() => void onRetryModelsRefresh(actionSignal())}>Retry models</button>
+                          </div>
+                        )}
+
+                        {defaultModelError && (
+                          <div className="settings-provider-error" role="alert">
+                            <span>{defaultModelError}</span>
                           </div>
                         )}
 
@@ -2415,8 +2830,13 @@ export function ProviderSettingsDialog({
                                               : undefined;
                                           const isCurrent =
                                             currentModel?.provider === model.provider && currentModel.id === model.id;
-                                          const isDefault =
-                                            defaultModel?.provider === model.provider && defaultModel.id === model.id;
+                                          const isConfiguredDefault =
+                                            configuredDefaultModel?.provider === model.provider &&
+                                            configuredDefaultModel.id === model.id;
+                                          const isAutoFallback =
+                                            !configuredDefaultModel &&
+                                            fallbackDefaultModel?.provider === model.provider &&
+                                            fallbackDefaultModel.id === model.id;
                                           return (
                                             <li key={`${model.provider}:${model.id}`}>
                                               <div className="provider-model-row">
@@ -2426,7 +2846,49 @@ export function ProviderSettingsDialog({
                                                 </div>
                                                 <div className="provider-model-controls">
                                                   {isCurrent && <span className="provider-model-current">Current session</span>}
-                                                  {isDefault && <span className="provider-model-default">New session default</span>}
+                                                  {selectedConfigured && selectedEnabled && (
+                                                    isConfiguredDefault ? (
+                                                      <button
+                                                        type="button"
+                                                        className="provider-default-btn provider-default-btn-active"
+                                                        aria-pressed={true}
+                                                        aria-label={`Reset default model (${model.id})`}
+                                                        title="New session default (click to reset to auto)"
+                                                        disabled={busy}
+                                                        onClick={() => void applyDefaultModel(null)}
+                                                      >
+                                                        <Check size={11} aria-hidden="true" />
+                                                        <span>Default</span>
+                                                      </button>
+                                                    ) : (
+                                                      <>
+                                                        {isAutoFallback && (
+                                                          <span
+                                                            className="provider-model-default"
+                                                            title="Used automatically when no default or current session model applies"
+                                                          >
+                                                            Auto fallback
+                                                          </span>
+                                                        )}
+                                                        <button
+                                                          type="button"
+                                                          className="provider-default-btn"
+                                                          aria-pressed={false}
+                                                          aria-label={`Set ${model.id} as default model`}
+                                                          title={`Set ${model.name || model.id} as default for new sessions`}
+                                                          disabled={busy}
+                                                          onClick={() =>
+                                                            void applyDefaultModel({
+                                                              provider: model.provider,
+                                                              id: model.id,
+                                                            })
+                                                          }
+                                                        >
+                                                          <span>Set default</span>
+                                                        </button>
+                                                      </>
+                                                    )
+                                                  )}
                                                   {ctxLabel && (
                                                     <span className="provider-ctx-badge" title={ctxTitle}>
                                                       {ctxLabel}

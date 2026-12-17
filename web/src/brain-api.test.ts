@@ -1355,3 +1355,112 @@ test("WebBrainClient.upgradeNodes posts to /nodes/upgrade and treats 403 managed
   }
 });
 
+test("WebBrainClient.setDefaultModel posts to /models/default and enforces strict acknowledgment validation", async () => {
+  const originalFetch = globalThis.fetch;
+  let responder: (body: string | undefined) => Response = () =>
+    new Response(JSON.stringify({ defaultModel: null }), {
+      status: 200,
+      headers: { "content-type": "application/json" },
+    });
+  const seen: Array<{ method?: string; body?: string }> = [];
+
+  globalThis.fetch = (async (input, init) => {
+    const url = String(input);
+    if (url.endsWith("/health")) {
+      return new Response(JSON.stringify({ executable: true, activationId: "act-dm" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }
+    if (url.endsWith("/models/default")) {
+      const bodyStr = typeof init?.body === "string" ? init.body : undefined;
+      seen.push({ method: init?.method, body: bodyStr });
+      return responder(bodyStr);
+    }
+    return new Response(JSON.stringify({ error: "not_found" }), { status: 404 });
+  }) as typeof fetch;
+
+  try {
+    const client = new WebBrainClient({ baseUrl: "http://127.0.0.1:9080", token: "tok" });
+
+    // Valid non-null acknowledgment (trimmed provider/id match)
+    responder = () =>
+      new Response(
+        JSON.stringify({
+          defaultModel: { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4" },
+        }),
+        { status: 200, headers: { "content-type": "application/json" } },
+      );
+    const saved = await client.setDefaultModel({ provider: " anthropic ", id: " claude-sonnet-4 " });
+    assert.deepEqual(saved, { provider: "anthropic", id: "claude-sonnet-4", name: "Claude Sonnet 4" });
+    assert.equal(seen[0].method, "POST");
+    assert.deepEqual(JSON.parse(seen[0].body ?? "{}"), {
+      modelRef: { provider: " anthropic ", id: " claude-sonnet-4 " },
+    });
+
+    // Valid null reset acknowledgment
+    responder = () =>
+      new Response(JSON.stringify({ defaultModel: null }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    assert.equal(await client.setDefaultModel(null), null);
+
+    // Rejects missing defaultModel key, mismatched provider/id, missing name, or non-null ack on null reset
+    const badPayloads: Array<{ ref: { provider: string; id: string } | null; body: unknown }> = [
+      { ref: null, body: {} },
+      { ref: null, body: { defaultModel: { provider: "anthropic", id: "claude-sonnet-4", name: "Claude" } } },
+      { ref: { provider: "anthropic", id: "claude-sonnet-4" }, body: {} },
+      { ref: { provider: "anthropic", id: "claude-sonnet-4" }, body: { defaultModel: null } },
+      {
+        ref: { provider: "anthropic", id: "claude-sonnet-4" },
+        body: { defaultModel: { provider: "openai", id: "claude-sonnet-4", name: "Wrong Provider" } },
+      },
+      {
+        ref: { provider: "anthropic", id: "claude-sonnet-4" },
+        body: { defaultModel: { provider: "anthropic", id: "other", name: "Wrong Id" } },
+      },
+      {
+        ref: { provider: "anthropic", id: "claude-sonnet-4" },
+        body: { defaultModel: { provider: "anthropic", id: "claude-sonnet-4" } },
+      },
+    ];
+    for (const tc of badPayloads) {
+      responder = () =>
+        new Response(JSON.stringify(tc.body), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      await assert.rejects(() => client.setDefaultModel(tc.ref), /acknowledgment is missing/i);
+    }
+
+    // Auth 401 -> WebBrainAuthError
+    responder = () =>
+      new Response(JSON.stringify({ error: "unauthorized" }), {
+        status: 401,
+        headers: { "content-type": "application/json" },
+      });
+    await assert.rejects(
+      () => client.setDefaultModel(null),
+      (err: unknown) => err instanceof WebBrainAuthError && err.status === 401,
+    );
+
+    // Legacy 404 / 501 -> WebBrainHttpError
+    for (const [status, code] of [
+      [404, "not_found"],
+      [501, "default_model_unsupported"],
+    ] as const) {
+      responder = () =>
+        new Response(JSON.stringify({ error: code }), {
+          status,
+          headers: { "content-type": "application/json" },
+        });
+      await assert.rejects(
+        () => client.setDefaultModel(null),
+        (err: unknown) => err instanceof WebBrainHttpError && err.status === status && err.code === code,
+      );
+    }
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

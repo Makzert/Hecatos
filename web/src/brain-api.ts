@@ -647,6 +647,40 @@ export class WebBrainClient {
     return this.jsonRequest<BrainCatalog>("/models", undefined, false, signal);
   }
 
+  async setDefaultModel(
+    modelRef: { provider: string; id: string } | null,
+    signal?: AbortSignal,
+  ): Promise<BrainModelInfo | null> {
+    const result = await this.jsonRequest<{ defaultModel?: unknown }>(
+      "/models/default",
+      { modelRef },
+      false,
+      signal,
+    );
+    if (!result || typeof result !== "object" || Array.isArray(result) || !Object.hasOwn(result, "defaultModel")) {
+      throw new Error("Default model update acknowledgment is missing");
+    }
+    const ack = result.defaultModel;
+    if (modelRef === null) {
+      if (ack !== null) {
+        throw new Error("Default model update acknowledgment is missing");
+      }
+      return null;
+    }
+    if (!ack || typeof ack !== "object" || Array.isArray(ack)) {
+      throw new Error("Default model update acknowledgment is missing");
+    }
+    const candidate = ack as Record<string, unknown>;
+    if (
+      candidate.provider !== modelRef.provider.trim() ||
+      candidate.id !== modelRef.id.trim() ||
+      typeof candidate.name !== "string"
+    ) {
+      throw new Error("Default model update acknowledgment is missing");
+    }
+    return ack as BrainModelInfo;
+  }
+
   async fetchProviders(signal?: AbortSignal): Promise<BrainProviders> {
     return this.jsonRequest<BrainProviders>("/providers", undefined, false, signal);
   }

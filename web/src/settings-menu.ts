@@ -509,12 +509,60 @@ export function formatProviderMutationError(
   }
 }
 
+export function formatDefaultModelError(error: unknown): string {
+  if (error instanceof WebBrainAuthError) {
+    return formatProviderAuthError(error);
+  }
+  if (error instanceof WebBrainConnectError) {
+    return error.message;
+  }
+  if (error instanceof Error && error.name === "TimeoutError") {
+    return "Request timed out while saving default model. Retry in a moment.";
+  }
+  if (error instanceof WebBrainHttpError) {
+    if (
+      error.status === 405 ||
+      error.status === 501 ||
+      (error.status === 404 && (!error.code || error.code === "not_found"))
+    ) {
+      return "This Brain Host does not support saving a default model yet. Upgrade the Brain Host and retry.";
+    }
+    if (error.code === "model_not_available") {
+      return "That model is no longer available on the Brain Host. Refresh models and try again.";
+    }
+    if (error.code === "invalid_default_model") {
+      return "Invalid default model selection.";
+    }
+    if (error.status === 503) {
+      return "Brain cluster leader is currently unavailable. Retry in a moment.";
+    }
+  }
+  return "Could not update default model. Retry in a moment.";
+}
+
+export function pickFallbackChatModel<T extends { id: string }>(models: readonly T[]): T | undefined {
+  return models.find((model) => classifyModelFamily(model.id) !== "Image") ?? models[0];
+}
+
 export function resolveNewSessionModelRef(
   visibleCatalog: BrainCatalog | null,
   preferredModel?: { provider: string; id: string } | null,
 ): { provider: string; id: string } | undefined {
   const list = visibleCatalog?.modelList;
   if (!visibleCatalog || !Array.isArray(list) || list.length === 0) return undefined;
+  if (
+    visibleCatalog.defaultModel &&
+    list.some(
+      (m) =>
+        m.provider === visibleCatalog.defaultModel!.provider &&
+        m.id === visibleCatalog.defaultModel!.id,
+    )
+  ) {
+    return {
+      provider: visibleCatalog.defaultModel.provider,
+      id: visibleCatalog.defaultModel.id,
+    };
+  }
   if (
     preferredModel &&
     list.some(
@@ -523,14 +571,8 @@ export function resolveNewSessionModelRef(
   ) {
     return { provider: preferredModel.provider, id: preferredModel.id };
   }
-  if (visibleCatalog.defaultModel) {
-    return {
-      provider: visibleCatalog.defaultModel.provider,
-      id: visibleCatalog.defaultModel.id,
-    };
-  }
-  const first = list[0];
-  return first ? { provider: first.provider, id: first.id } : undefined;
+  const fallback = pickFallbackChatModel(list);
+  return fallback ? { provider: fallback.provider, id: fallback.id } : undefined;
 }
 
 export type WelcomeBgPattern = "none" | "dots" | "grid" | "mesh";

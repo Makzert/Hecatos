@@ -3,6 +3,7 @@ import { homedir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { isDeepStrictEqual } from "node:util";
+import type { Api, Model } from "@earendil-works/pi-ai";
 import {
   activateManagedGatewaySession,
   attachManagedGatewaySession,
@@ -13,7 +14,7 @@ import {
 } from "../node-gateway.ts";
 import { assembleHecatosSystemPrompt, DEFAULT_BASE_PROMPT } from "../hecatos-context.ts";
 import { sleep } from "../gateway/execution-policy.ts";
-import { callNode } from "../gateway/node-client.ts";
+import { callNode, exitAllRuntimeContexts } from "../gateway/node-client.ts";
 import { getNode } from "../gateway/nodes-config.ts";
 import { registerHecatosGatewayTools } from "../gateway/tools/index.ts";
 import { HecatosToolRegistry } from "../runtime/tool-contract.ts";
@@ -45,12 +46,18 @@ import {
   disposeSingleHostSession,
   ensureHostSessionLoaded,
   evictIdleHostSessions,
+  parseDefaultModelRef,
   resolveHostSessionModel,
+  RUNTIME_SETTINGS_SESSION_ID,
+  sameDefaultModelRef,
+  tryParseDefaultModelRef,
   VALID_THINKING_LEVELS,
   withSessionPin,
+  type DefaultModelRef,
   type HostLifecycleContext,
   type HostLifecycleState,
 } from "./host-lifecycle.ts";
+import { hasReplicatedStageStore, LeaderActivationUnavailableError } from "./host-mcp-sync.ts";
 import { CommittedProjection, committedMessageReceipt, formalMessageId } from "./committed-projection.ts";
 import {
   applyHostFact,
@@ -70,6 +77,7 @@ import type {
 import {
   isMcpExecSessionInFlight,
   isMcpInternalSessionId,
+  OperatorInputError,
   reconcileMcpExecSession,
   withMcpNodeLock,
 } from "./mcp-fencing.ts";
@@ -87,7 +95,14 @@ import { NodeOutcomeUnknownError, registerSessionExecution, registerSessionStage
 import { toolInvocations } from "./tool-invocations.ts";
 import { buildRecoveryContext } from "./recovery-context.ts";
 import { clearOriginalRecoveryCalls, getOriginalRecoveryCalls, recoveryOperations, setOriginalRecoveryCalls } from "./recovery-actions.ts";
-import { StageCommitUnavailableError, StageConflictError } from "./stage-store.ts";
+import {
+  confirmStage,
+  StageCommitUnavailableError,
+  StageConflictError,
+  stageHash,
+  type Stage,
+  type StageStore,
+} from "./stage-store.ts";
 import { AppliedFeed, type AppliedFact } from "./applied-feed.ts";
 import { ReplicaRuntime, type ReplicaRuntimeOptions } from "./replica-runtime.ts";
 import { StageCoordinator, StageHeadConflictError } from "./stage-coordinator.ts";
@@ -107,6 +122,34 @@ import {
 } from "../subagents/types.ts";
 
 const RECOVERY_SAFE_CONFIG_FIELDS = new Set(["modelRef", "thinkingLevel", "title"]);
+const STALE_OWNER_CONFLICT_RE = /stale (?:owner|execution) token|host activation lease has expired/i;
+
+export interface CatalogModelEntry {
+  provider: string;
+  id: string;
+  name: string;
+  reasoning: boolean;
+  vision: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
+}
+
+function formatCatalogModel(model: Model<Api>): CatalogModelEntry {
+  return {
+    provider: model.provider,
+    id: model.id,
+    name: model.name,
+    reasoning: Boolean(model.reasoning),
+    vision: Array.isArray(model.input) && model.input.includes("image"),
+    ...(typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) && model.contextWindow > 0
+      ? { contextWindow: model.contextWindow }
+      : {}),
+    ...(typeof model.maxTokens === "number" && Number.isFinite(model.maxTokens) && model.maxTokens > 0
+      ? { maxTokens: model.maxTokens }
+      : {}),
+  };
+}
+
 export interface HostedSession {
   session: BrainSession;
   projection: CommittedProjection;
@@ -182,6 +225,12 @@ export class ManagedBrainHost {
   private mcpReconcileTimer?: ReturnType<typeof setInterval>;
   private mcpReconciling?: Promise<void>;
   private readonly unresolvedMcpSessions = new Set<string>();
+  private defaultModelRef: DefaultModelRef | null = null;
+  private settingsSyncedKey?: string;
+  private settingsSessionKnownKey?: string;
+  private settingsHydrating?: Promise<void>;
+  private settingsWriteVersion = 0;
+  private settingsQueue: Promise<void> = Promise.resolve();
   private incarnationEpoch = 0;
   private listeners = new Set<(event: unknown) => void>();
   private readonly sequences = new Map<string, number>();
@@ -241,6 +290,7 @@ export class ManagedBrainHost {
       syncCatalogConfig: (sessionId, config, branchId) => this.syncCatalogConfig(sessionId, config, branchId),
       nextSequence: (sessionId) => this.nextSequence(sessionId),
       resolveLlmProvider: () => this.credentials.resolveLlmProvider(),
+      getDefaultModelRef: () => this.getDefaultModelRef(),
       buildSession: (view, token) => this.buildSession(view, token),
       activate: (hosted, takeover) => this.activate(hosted, takeover),
       publish: (event) => this.publish(event),
@@ -714,6 +764,7 @@ export class ManagedBrainHost {
   private requestReconcile(info = this.runtime.leadership): void {
     if (this.stopped) return;
     this.incarnationEpoch++;
+    this.resetSettingsForIncarnation();
     this.credentials.clearCapabilitiesRetryTimer();
     if (this.reconcileTimer) clearTimeout(this.reconcileTimer);
     this.reconcileTimer = undefined;
@@ -744,6 +795,7 @@ export class ManagedBrainHost {
     this.unresolvedMcpSessions.clear();
     this.nodes.unmount();
     this.appliedFeed.reset();
+    this.resetSettingsForIncarnation();
     this.credentials.resetForReconcile(info);
     this.nodes.syncClusterModeForReconcile(this.stopped, info);
     if (this.stopped || !info || info.role !== "leader" || info.retiring || !this.runtime.ownerToken || info.term !== this.runtime.leadership?.term || info.index !== this.runtime.leadership?.index) return;
@@ -1589,10 +1641,223 @@ export class ManagedBrainHost {
     });
   }
 
-  async catalog(): Promise<unknown> {
+  private resetSettingsForIncarnation(): void {
+    this.settingsSyncedKey = undefined;
+    this.settingsSessionKnownKey = undefined;
+    this.settingsHydrating = undefined;
+    this.defaultModelRef = null;
+    this.settingsWriteVersion += 1;
+  }
+
+  private assertExecutableSettingsIncarnation(): {
+    epoch: number;
+    activationId: string;
+    ownerToken: string;
+    key: string;
+  } {
+    if (this.stopped || !this.runtime.executable || !this.runtime.activationId || !this.runtime.ownerToken) {
+      throw new LeaderActivationUnavailableError();
+    }
     this.runtime.assertExecution();
+    const epoch = this.incarnationEpoch;
+    const activationId = this.runtime.activationId;
+    const ownerToken = this.runtime.ownerToken;
+    return { epoch, activationId, ownerToken, key: `${epoch}:${activationId}` };
+  }
+
+  private isSameSettingsIncarnation(inc: { epoch: number; activationId: string; ownerToken: string }): boolean {
+    return (
+      !this.stopped &&
+      this.incarnationEpoch === inc.epoch &&
+      this.runtime.executable &&
+      this.runtime.activationId === inc.activationId &&
+      this.runtime.ownerToken === inc.ownerToken
+    );
+  }
+
+  private hasSettingsStageStore(): boolean {
+    const store = this.options.store as unknown as Record<string, unknown> | undefined;
+    return hasReplicatedStageStore(this) && Boolean(store && typeof store.get === "function");
+  }
+
+  private mapSettingsStoreError(error: unknown, stageId: string): Error {
+    if (error instanceof LeaderActivationUnavailableError || error instanceof StageCommitUnavailableError) {
+      return error;
+    }
+    if (error instanceof StageConflictError) {
+      if (STALE_OWNER_CONFLICT_RE.test(error.message)) {
+        return new LeaderActivationUnavailableError();
+      }
+      return error;
+    }
+    return new StageCommitUnavailableError(stageId, error);
+  }
+
+  private async ensureSettingsHydrated(): Promise<DefaultModelRef | null> {
+    while (true) {
+      const inc = this.assertExecutableSettingsIncarnation();
+      if (!this.hasSettingsStageStore()) {
+        this.settingsSyncedKey = inc.key;
+        return this.defaultModelRef ? { ...this.defaultModelRef } : null;
+      }
+      if (this.settingsSyncedKey === inc.key) {
+        return this.defaultModelRef ? { ...this.defaultModelRef } : null;
+      }
+      if (this.settingsHydrating) {
+        await this.settingsHydrating;
+        continue;
+      }
+      const startWriteVersion = this.settingsWriteVersion;
+      const store = this.options.store;
+      const task = exitAllRuntimeContexts(async () => {
+        try {
+          const sessions = await store.listSessions();
+          if (!sessions.some((item) => item.sessionId === RUNTIME_SETTINGS_SESSION_ID)) {
+            if (this.isSameSettingsIncarnation(inc) && this.settingsWriteVersion === startWriteVersion) {
+              this.defaultModelRef = null;
+              this.settingsSyncedKey = inc.key;
+            }
+            return;
+          }
+          const stages = await store.readStages(RUNTIME_SETTINGS_SESSION_ID, "main");
+          let latest: DefaultModelRef | null = null;
+          for (const { stage } of stages) {
+            const payload = stage.payload as Record<string, unknown> | undefined;
+            if (stage.kind === "context_change" && payload?.action === "set_default_model") {
+              const parsed = tryParseDefaultModelRef(payload.modelRef);
+              if (parsed.ok) latest = parsed.value;
+            }
+          }
+          if (this.isSameSettingsIncarnation(inc) && this.settingsWriteVersion === startWriteVersion) {
+            this.defaultModelRef = latest;
+            this.settingsSessionKnownKey = inc.key;
+            this.settingsSyncedKey = inc.key;
+          }
+        } catch (error) {
+          throw this.mapSettingsStoreError(error, "runtime-settings-hydrate");
+        }
+      });
+      this.settingsHydrating = task;
+      try {
+        await task;
+      } finally {
+        if (this.settingsHydrating === task) {
+          this.settingsHydrating = undefined;
+        }
+      }
+    }
+  }
+
+  async getDefaultModelRef(): Promise<DefaultModelRef | null> {
+    return this.ensureSettingsHydrated();
+  }
+
+  async setDefaultModel(rawRef: unknown): Promise<CatalogModelEntry | null> {
+    const modelRef = parseDefaultModelRef(rawRef);
+    const run = this.settingsQueue.then(async (): Promise<CatalogModelEntry | null> => {
+      const inc = this.assertExecutableSettingsIncarnation();
+      let matched: Model<Api> | undefined;
+      if (modelRef !== null) {
+        const llmProvider = await this.credentials.resolveLlmProvider();
+        const available = await llmProvider.listAvailableModels();
+        if (!this.isSameSettingsIncarnation(inc)) {
+          throw new LeaderActivationUnavailableError();
+        }
+        matched = available.find((model) => model.provider === modelRef.provider && model.id === modelRef.id);
+        if (!matched) {
+          throw new OperatorInputError("model_not_available");
+        }
+      }
+      if (this.settingsSyncedKey === inc.key && sameDefaultModelRef(this.defaultModelRef, modelRef)) {
+        return matched ? formatCatalogModel(matched) : null;
+      }
+      if (this.hasSettingsStageStore()) {
+        const store = this.options.store as unknown as StageStore & {
+          listSessions(): Promise<Array<{ sessionId: string }>>;
+          createSession(sessionId: string, config: Record<string, unknown>, ownerToken: string): Promise<unknown>;
+          readHistory(sessionId: string, branchId: string): Promise<{ head: number }>;
+        };
+        this.settingsWriteVersion += 1;
+        let currentStageId = "runtime-settings-commit";
+        try {
+          if (this.settingsSessionKnownKey !== inc.key) {
+            const sessions = await store.listSessions();
+            if (!sessions.some((item) => item.sessionId === RUNTIME_SETTINGS_SESSION_ID)) {
+              if (!this.isSameSettingsIncarnation(inc)) {
+                throw new LeaderActivationUnavailableError();
+              }
+              currentStageId = "runtime-settings-create";
+              try {
+                await store.createSession(RUNTIME_SETTINGS_SESSION_ID, { kind: "runtime_settings" }, inc.ownerToken);
+              } catch (createErr) {
+                if (
+                  createErr instanceof StageConflictError &&
+                  !STALE_OWNER_CONFLICT_RE.test(createErr.message)
+                ) {
+                  const recheck = await store.listSessions();
+                  if (!recheck.some((item) => item.sessionId === RUNTIME_SETTINGS_SESSION_ID)) {
+                    throw createErr;
+                  }
+                } else {
+                  throw createErr;
+                }
+              }
+            }
+            if (this.isSameSettingsIncarnation(inc)) {
+              this.settingsSessionKnownKey = inc.key;
+            }
+          }
+          currentStageId = "runtime-settings-history";
+          const history = await store.readHistory(RUNTIME_SETTINGS_SESSION_ID, "main");
+          const unsigned: Omit<Stage, "contentHash"> = {
+            schemaVersion: 1,
+            stageId: randomUUID(),
+            sessionId: RUNTIME_SETTINGS_SESSION_ID,
+            branchId: "main",
+            kind: "context_change",
+            payload: { action: "set_default_model", modelRef },
+          };
+          const stage: Stage = { ...unsigned, contentHash: stageHash(unsigned) };
+          currentStageId = stage.stageId;
+          if (!this.isSameSettingsIncarnation(inc)) {
+            throw new LeaderActivationUnavailableError();
+          }
+          await confirmStage(store, stage, history.head, inc.ownerToken);
+        } catch (error) {
+          if (this.incarnationEpoch === inc.epoch) {
+            this.settingsSyncedKey = undefined;
+            this.settingsSessionKnownKey = undefined;
+            this.settingsWriteVersion += 1;
+          }
+          throw this.mapSettingsStoreError(error, currentStageId);
+        }
+      }
+      if (!this.isSameSettingsIncarnation(inc)) {
+        throw new LeaderActivationUnavailableError();
+      }
+      this.settingsWriteVersion += 1;
+      this.defaultModelRef = modelRef ? { ...modelRef } : null;
+      this.settingsSyncedKey = inc.key;
+      return matched ? formatCatalogModel(matched) : null;
+    });
+    this.settingsQueue = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  async catalog(): Promise<unknown> {
+    const inc = this.assertExecutableSettingsIncarnation();
     const llmProvider = await this.credentials.resolveLlmProvider();
     const available = await llmProvider.listAvailableModels();
+    const configuredDefault = await this.getDefaultModelRef();
+    if (!this.isSameSettingsIncarnation(inc)) {
+      throw new LeaderActivationUnavailableError();
+    }
+    const matchedDefault = configuredDefault
+      ? available.find((model) => model.provider === configuredDefault.provider && model.id === configuredDefault.id)
+      : undefined;
     const names: Record<string, string> = {}, thinkingLevels: Record<string, string[]> = {}, thinkingLevelMaps: Record<string, unknown> = {};
     for (const model of available) {
       const key = `${model.provider}:${model.id}`;
@@ -1602,20 +1867,8 @@ export class ManagedBrainHost {
     }
     return {
       models: names,
-      modelList: available.map((model) => ({
-        provider: model.provider,
-        id: model.id,
-        name: model.name,
-        reasoning: Boolean(model.reasoning),
-        vision: Array.isArray(model.input) && model.input.includes("image"),
-        ...(typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) && model.contextWindow > 0
-          ? { contextWindow: model.contextWindow }
-          : {}),
-        ...(typeof model.maxTokens === "number" && Number.isFinite(model.maxTokens) && model.maxTokens > 0
-          ? { maxTokens: model.maxTokens }
-          : {}),
-      })),
-      defaultModel: null,
+      modelList: available.map((model) => formatCatalogModel(model)),
+      defaultModel: matchedDefault ? formatCatalogModel(matchedDefault) : null,
       thinkingLevels,
       thinkingLevelMaps,
       thinkingLevelPins: {},
@@ -1731,6 +1984,7 @@ export class ManagedBrainHost {
 
   async stop(): Promise<void> {
     this.stopped = true;
+    this.resetSettingsForIncarnation();
     this.stopRoleListener?.();
     this.stopRoleListener = undefined;
     this.stopCapabilitiesListener?.();

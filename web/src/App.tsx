@@ -29,11 +29,12 @@ import {
 import {
   WebBrainAuthError,
   WebBrainClient,
+  WebBrainHttpError,
   type BrainCatalog,
   type BrainNodeInfo,
   type BrainProviderStatus,
   type BrainSessionSummary,
-  type CustomProviderDiscoveryDirectInput,
+  type CustomProviderDiscoveryInput,
   type CustomProviderDiscoveryResult,
 } from "./brain-api.ts";
 import { NodesDrawer } from "./components/NodesDrawer.tsx";
@@ -283,6 +284,8 @@ export function App() {
     });
   }, [client, connectEpoch]);
   const [catalog, setCatalog] = useState<BrainCatalog | null>(null);
+  const catalogRef = useRef<BrainCatalog | null>(null);
+  catalogRef.current = catalog;
   const [providers, setProviders] = useState<BrainProviders | null>(null);
   const [allSettingsOpen, setAllSettingsOpen] = useState(false);
   const [allSettingsInitialSection, setAllSettingsInitialSection] = useState<AllSettingsSection>("general");
@@ -292,6 +295,7 @@ export function App() {
   const [modelsRefreshError, setModelsRefreshError] = useState<string | null>(null);
   const providerRequestSequenceRef = useRef(0);
   const modelRefreshSequenceRef = useRef(0);
+  const inFlightModelRefreshCountRef = useRef(0);
   const [nodesOpen, setNodesOpen] = useState(false);
   const [nodes, setNodes] = useState<BrainNodeInfo[]>([]);
   const [nodesLoaded, setNodesLoaded] = useState(false);
@@ -391,6 +395,7 @@ export function App() {
   const refreshCatalogAfterProviderChange = useCallback(async (signal?: AbortSignal) => {
     const epoch = connectEpoch;
     const sequence = ++modelRefreshSequenceRef.current;
+    inFlightModelRefreshCountRef.current += 1;
     setModelsRefreshError(null);
     try {
       const nextCatalog = await client.fetchModels(signal);
@@ -403,6 +408,8 @@ export function App() {
         }
         setModelsRefreshError("Models could not be refreshed. Retry the model directory request.");
       }
+    } finally {
+      inFlightModelRefreshCountRef.current = Math.max(0, inFlightModelRefreshCountRef.current - 1);
     }
   }, [client, connectEpoch]);
 
@@ -551,6 +558,46 @@ export function App() {
     await refreshCatalogAfterProviderChange(signal);
   }, [refreshCatalogAfterProviderChange]);
 
+  const handleSetDefaultModel = useCallback(
+    async (modelRef: { provider: string; id: string } | null, signal: AbortSignal) => {
+      const epoch = connectEpoch;
+      const refreshWasInFlight = inFlightModelRefreshCountRef.current > 0;
+      const seq = ++modelRefreshSequenceRef.current;
+      let saved;
+      try {
+        saved = await client.setDefaultModel(modelRef, signal);
+      } catch (err) {
+        if (!signal.aborted && connectEpochRef.current === epoch) {
+          if (err instanceof WebBrainAuthError) {
+            dispatchConn({ type: "auth_failure", error: err });
+          } else if (
+            refreshWasInFlight ||
+            (err instanceof WebBrainHttpError && err.code === "model_not_available")
+          ) {
+            void refreshCatalogAfterProviderChange();
+          }
+        }
+        throw err;
+      }
+      if (connectEpochRef.current !== epoch) return;
+      if (modelRefreshSequenceRef.current === seq && !refreshWasInFlight) {
+        if (catalogRef.current === null) {
+          void refreshCatalogAfterProviderChange();
+        } else {
+          setCatalog((prev) => (prev ? { ...prev, defaultModel: saved } : prev));
+        }
+      } else {
+        void refreshCatalogAfterProviderChange();
+      }
+    },
+    [client, connectEpoch, refreshCatalogAfterProviderChange],
+  );
+
+  const hiddenDefaultModel = useMemo(
+    () => (catalog?.defaultModel && !visibleCatalog?.defaultModel ? catalog.defaultModel : null),
+    [catalog, visibleCatalog],
+  );
+
   useEffect(() => {
     const epoch = connectEpoch;
     if (connectEpochRef.current !== epoch) return;
@@ -564,6 +611,7 @@ export function App() {
         const h = await client.locate();
         if (isStale()) return;
         dispatchConn({ type: "locate_success", health: h });
+        const bootModelSeq = ++modelRefreshSequenceRef.current;
         const [cat, provResp, rawList] = await Promise.all([
           client.fetchModels().catch(() => null),
           client.fetchProviders().catch(() => null),
@@ -571,7 +619,7 @@ export function App() {
         ]);
         if (isStale()) return;
         const list = sortSessions(rawList);
-        if (cat) setCatalog(cat);
+        if (cat && modelRefreshSequenceRef.current === bootModelSeq) setCatalog(cat);
         if (provResp) setProviders(provResp);
         sessionsSeqRef.current += 1;
         setSessions(list);
@@ -1510,6 +1558,7 @@ export function App() {
         modelsRefreshError={modelsRefreshError}
         connectionEpoch={connectEpoch}
         catalog={visibleCatalog}
+        hiddenDefaultModel={hiddenDefaultModel}
         currentModel={sessionState?.model}
         onLoadProviders={loadProviders}
         onToggleProviderEnabled={handleToggleProviderEnabled}
@@ -1520,6 +1569,7 @@ export function App() {
         onDiscoverCustomProviderModels={discoverCustomProviderModels}
         onRefreshCustomProviderModels={refreshCustomProviderModels}
         onRetryModelsRefresh={retryModelsRefresh}
+        onSetDefaultModel={handleSetDefaultModel}
       />
 
       <main className="main-pane" tabIndex={-1}>

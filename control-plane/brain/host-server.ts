@@ -22,6 +22,7 @@ import {
   isSubagentSessionId,
   type ManagedSubagentConfigMeta,
 } from "../subagents/types.ts";
+import { parseDefaultModelRef, type DefaultModelRef } from "./host-lifecycle.ts";
 import { createHostSseController, MAX_SESSION_SSE_SUBSCRIBERS, MAX_SSE_SUBSCRIBERS } from "./host-sse.ts";
 import type { BrainLeadership, BrainSessionInfo, BrainStageStore } from "./http-stage-store.ts";
 import { sessionIsRecovering } from "./managed-runtime.ts";
@@ -105,6 +106,7 @@ export interface BrainHostServerHost extends ProviderRouteHost {
   configure(sessionId: string, changes: Record<string, any>): Promise<Record<string, any>>;
   clearQueue(sessionId: string, operationId?: string): Promise<unknown>;
   catalog(): Promise<unknown>;
+  setDefaultModel?(modelRef: DefaultModelRef | null): Promise<unknown>;
 }
 
 export {
@@ -448,6 +450,21 @@ export function createBrainHostServer(
 
       if (request.method === "GET" && url.pathname === "/models") {
         send(200, await host.catalog());
+        return;
+      }
+
+      if (request.method === "POST" && url.pathname === "/models/default") {
+        const body = await readJsonObject(request, send, { invalidJsonEnvelope: "simple" });
+        if (!body) return;
+        if (!host.setDefaultModel) {
+          send(501, { error: "default_model_unsupported" });
+          return;
+        }
+        if (!Object.hasOwn(body, "modelRef")) {
+          throw new OperatorInputError("invalid_default_model");
+        }
+        const defaultModel = await host.setDefaultModel(parseDefaultModelRef(body.modelRef));
+        send(200, { defaultModel });
         return;
       }
 
