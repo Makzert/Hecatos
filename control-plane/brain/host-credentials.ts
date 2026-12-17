@@ -17,6 +17,8 @@ import {
 import {
   discoverProviderModels,
   getBuiltinProviderManagementInfo,
+  isValidContextWindow,
+  isValidMaxTokens,
   isValidProviderId,
   validateBaseUrl,
   type CustomProviderDiscoveryInput,
@@ -178,6 +180,54 @@ export class HostCredentialsController {
     }
   }
 
+  private sanitizeModelInput(raw: unknown): CustomProviderModelInput | undefined {
+    if (!raw || typeof raw !== "object" || Array.isArray(raw)) return undefined;
+    const rec = raw as Record<string, unknown>;
+    const id = typeof rec.id === "string" ? rec.id.trim() : "";
+    if (!id) return undefined;
+    const name = typeof rec.name === "string" && rec.name.trim() ? rec.name.trim() : undefined;
+    const reasoning = typeof rec.reasoning === "boolean" ? rec.reasoning : undefined;
+    let input: ("text" | "image")[] | undefined;
+    if (Array.isArray(rec.input)) {
+      const deduped: ("text" | "image")[] = [];
+      for (const modality of rec.input) {
+        if ((modality === "text" || modality === "image") && !deduped.includes(modality)) {
+          deduped.push(modality);
+        }
+      }
+      if (deduped.length > 0) input = deduped;
+    }
+    const contextWindow = isValidContextWindow(rec.contextWindow) ? rec.contextWindow : undefined;
+    let maxTokens = isValidMaxTokens(rec.maxTokens) ? rec.maxTokens : undefined;
+    if (contextWindow !== undefined && maxTokens !== undefined && maxTokens > contextWindow) {
+      maxTokens = undefined;
+    }
+    return {
+      id,
+      ...(name ? { name } : {}),
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      ...(input ? { input } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    };
+  }
+
+  private serializeModelInput(model: CustomProviderModelInput): Record<string, unknown> {
+    const contextWindow = isValidContextWindow(model.contextWindow) ? model.contextWindow : undefined;
+    let maxTokens = isValidMaxTokens(model.maxTokens) ? model.maxTokens : undefined;
+    if (contextWindow !== undefined && maxTokens !== undefined && maxTokens > contextWindow) {
+      maxTokens = undefined;
+    }
+    return {
+      id: model.id,
+      ...(model.name ? { name: model.name } : {}),
+      ...(typeof model.reasoning === "boolean" ? { reasoning: model.reasoning } : {}),
+      ...(Array.isArray(model.input) && model.input.length > 0 ? { input: [...model.input] } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    };
+  }
+
   async listCustomProviders(): Promise<CustomProviderSummary[]> {
     let providers: Record<string, Record<string, unknown>>;
     try {
@@ -193,14 +243,8 @@ export class HostCredentialsController {
       const models: CustomProviderModelInput[] = [];
       if (Array.isArray(cfg.models)) {
         for (const item of cfg.models) {
-          if (!item || typeof item !== "object" || Array.isArray(item)) continue;
-          const id = typeof (item as Record<string, unknown>).id === "string"
-            ? ((item as Record<string, unknown>).id as string).trim()
-            : "";
-          if (!id) continue;
-          const rawName = (item as Record<string, unknown>).name;
-          const name = typeof rawName === "string" && rawName.trim() ? rawName.trim() : undefined;
-          models.push(name ? { id, name } : { id });
+          const sanitized = this.sanitizeModelInput(item);
+          if (sanitized) models.push(sanitized);
         }
       }
       const name = typeof cfg.name === "string" && cfg.name.trim() ? cfg.name.trim() : undefined;
@@ -398,7 +442,7 @@ export class HostCredentialsController {
         ...(input.name ? { name: input.name } : {}),
         api: input.api,
         baseUrl: input.baseUrl,
-        models: resolvedModels.map((m) => (m.name ? { id: m.id, name: m.name } : { id: m.id })),
+        models: resolvedModels.map((m) => this.serializeModelInput(m)),
       };
       const nextRoot: Record<string, unknown> = {
         ...snapshot.root,
@@ -428,6 +472,7 @@ export class HostCredentialsController {
     const discovered = await discoverProviderModels({ ...target, signal, fetchFn });
 
     // Phase 3 (inside modelsQueue): re-verify provider still exists and endpoint did not change, then commit.
+    let mergedModels: CustomProviderModelInput[] = discovered.models;
     await this.enqueueModels(async () => {
       await this.resolveLlmProviderOrCorruptModels();
       if (this.llmProviderMode !== "local-file") {
@@ -443,13 +488,44 @@ export class HostCredentialsController {
       if (currentApi !== target.api || currentBaseUrl !== target.baseUrl) {
         throw new Error("custom_provider_changed");
       }
+      const existingById = new Map<string, CustomProviderModelInput>();
+      if (Array.isArray(current.models)) {
+        for (const rawModel of current.models) {
+          const sanitized = this.sanitizeModelInput(rawModel);
+          if (sanitized) existingById.set(sanitized.id, sanitized);
+        }
+      }
+      mergedModels = discovered.models.map((m) => {
+        const existing = existingById.get(m.id);
+        const reasoning = typeof existing?.reasoning === "boolean" ? existing.reasoning : m.reasoning;
+        const input = existing?.input && existing.input.length > 0 ? [...existing.input] : m.input;
+        let contextWindow = existing?.contextWindow ?? m.contextWindow;
+        let maxTokens = existing?.maxTokens ?? m.maxTokens;
+        if (contextWindow !== undefined && maxTokens !== undefined && maxTokens > contextWindow) {
+          if (existing?.contextWindow !== undefined && existing?.maxTokens === undefined) {
+            maxTokens = undefined;
+          } else if (existing?.maxTokens !== undefined && existing?.contextWindow === undefined) {
+            contextWindow = undefined;
+          } else {
+            maxTokens = undefined;
+          }
+        }
+        return {
+          id: m.id,
+          ...(m.name ? { name: m.name } : {}),
+          ...(reasoning !== undefined ? { reasoning } : {}),
+          ...(input ? { input } : {}),
+          ...(contextWindow !== undefined ? { contextWindow } : {}),
+          ...(maxTokens !== undefined ? { maxTokens } : {}),
+        };
+      });
       const nextProviders: Record<string, unknown> = Object.create(null);
       for (const [k, v] of Object.entries(snapshot.providers)) {
         if (Object.hasOwn(snapshot.providers, k)) nextProviders[k] = v;
       }
       nextProviders[providerId] = {
         ...current,
-        models: discovered.models.map((m) => (m.name ? { id: m.id, name: m.name } : { id: m.id })),
+        models: mergedModels.map((m) => this.serializeModelInput(m)),
       };
       const nextRoot: Record<string, unknown> = {
         ...snapshot.root,
@@ -458,7 +534,7 @@ export class HostCredentialsController {
       await this.writeModelsFileAtomic(nextRoot);
       await this.reloadLocalLlmProviderLocked();
     });
-    return discovered;
+    return discovered.truncated ? { models: mergedModels, truncated: true } : { models: mergedModels };
   }
 
   async deleteCustomProvider(providerId: string, signal?: AbortSignal): Promise<"deleted" | "missing"> {

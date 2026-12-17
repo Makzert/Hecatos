@@ -41,6 +41,7 @@ export interface AgUiRunFinishedEvent extends AgUiEventBase {
   type: "RUN_FINISHED";
   threadId: string;
   runId: string;
+  recovering?: boolean;
 }
 
 export interface AgUiRunErrorEvent extends AgUiEventBase {
@@ -416,7 +417,13 @@ export function createAgUiEventTranslator(sessionId: string) {
         closeOpenStreams(meta, out);
         startedToolCalls.clear();
         toolCallIdByIndex.clear();
-        out.push({ ...meta, type: "RUN_FINISHED", threadId: sessionId, runId: runId || `run-${randomUUID()}` });
+        out.push({
+          ...meta,
+          type: "RUN_FINISHED",
+          threadId: sessionId,
+          runId: runId || `run-${randomUUID()}`,
+          ...(typeof raw.recovering === "boolean" ? { recovering: raw.recovering } : {}),
+        });
         runId = "";
         return out;
       }
@@ -437,6 +444,16 @@ export function createAgUiEventTranslator(sessionId: string) {
           type: "CUSTOM",
           name: "operation_unknown",
           value: { operationRef: raw.operationRef },
+        });
+        return out;
+      }
+
+      if (raw.type === "recovery_state_changed" && typeof raw.recovering === "boolean") {
+        out.push({
+          ...meta,
+          type: "CUSTOM",
+          name: "recovery_state_changed",
+          value: { recovering: raw.recovering },
         });
         return out;
       }

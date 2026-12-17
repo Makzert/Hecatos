@@ -8,6 +8,7 @@ import {
   attachManagedGatewaySession,
   getSharedGatewayServices,
   hasActiveGatewayActivityForSession,
+  notifyCommandSlotSettled,
   restoreManagedGatewayReservations,
 } from "../node-gateway.ts";
 import { assembleHecatosSystemPrompt, DEFAULT_BASE_PROMPT } from "../hecatos-context.ts";
@@ -50,11 +51,12 @@ import {
   type HostLifecycleContext,
   type HostLifecycleState,
 } from "./host-lifecycle.ts";
-import { CommittedProjection, committedMessageReceipt } from "./committed-projection.ts";
+import { CommittedProjection, committedMessageReceipt, formalMessageId } from "./committed-projection.ts";
 import {
   applyHostFact,
   finalizeConfirmedHostRecoveryCalls,
   findErrorCause,
+  hasFailedTakeoverTail,
   reconcileHostBgRetentionHolds,
   shouldContinueHistory,
 } from "./host-recovery.ts";
@@ -97,12 +99,14 @@ import {
 import { createSubagentGateHandler, createSubagentTurnTransform } from "../subagents/gate.ts";
 import { createSubagentToolDefinition } from "../subagents/tool.ts";
 import {
+  isInternalSessionId,
   isSubagentSessionId,
   type ManagedSubagentConfigMeta,
   type SubagentTaskOutcome,
   type ValidatedSubagentTask,
 } from "../subagents/types.ts";
 
+const RECOVERY_SAFE_CONFIG_FIELDS = new Set(["modelRef", "thinkingLevel", "title"]);
 export interface HostedSession {
   session: BrainSession;
   projection: CommittedProjection;
@@ -118,6 +122,7 @@ export interface HostedSession {
   drainRequested?: boolean;
   recoveringTransport?: Promise<void>;
   activating?: Promise<void>;
+  dismissing?: boolean;
   pendingOutcome?: NodeOutcomeUnknownError;
   receiptTimer?: ReturnType<typeof setTimeout>;
   receiptAttempts?: number;
@@ -495,6 +500,12 @@ export class ManagedBrainHost {
         void recovery.catch(() => {}).finally(() => {
           if (hosted.recoveringTransport === recovery) hosted.recoveringTransport = undefined;
           if (this.recoveringBySession.get(id) === recovery) this.recoveringBySession.delete(id);
+          const currentHosted = this.sessions.get(id);
+          if (currentHosted?.drainRequested && !this.stopped) {
+            void runDetachedSubagentContext(() => this.drain(currentHosted)).catch((err) =>
+              this.reportSession(currentHosted, err),
+            );
+          }
         });
       }
       return;
@@ -546,7 +557,7 @@ export class ManagedBrainHost {
             return;
           }
           if (this.isSubagentClosing(id, hosted)) return;
-          await this.resume(id);
+          await this.resume(id, { forceTakeover: false });
           hosted.receiptAttempts = 0;
         }),
       );
@@ -1078,6 +1089,7 @@ export class ManagedBrainHost {
           leadership: this.runtime.activationId,
           sessionId: view.sessionId,
           generationId: this.generationId(projection),
+          ...(event.type === "agent_end" ? { recovering: sessionIsRecovering(view.sessionId) } : {}),
           index: accepted?.index ?? projection.index,
           ...(accepted ? { stageId: accepted.stageId, messageId: accepted.messageId, ...(accepted.itemId ? { itemId: accepted.itemId } : {}) } : {}),
           sequence,
@@ -1130,68 +1142,88 @@ export class ManagedBrainHost {
     return [...projection.stages].reverse().find((item) => item.stage.kind === "generation_context")?.stage.stageId;
   }
 
-  private async activate(hosted: HostedSession, takeover: boolean): Promise<void> {
+  private async activate(hosted: HostedSession, takeover: boolean, options?: { forceTakeover?: boolean }): Promise<void> {
     const id = hosted.session.sessionId;
     if (this.isSubagentClosing(id, hosted)) return;
-    this.runtime.assertExecution();
-    await finalizeConfirmedHostRecoveryCalls(hosted, this.options.store);
-    if (this.isSubagentClosing(id, hosted)) return;
-    await activateManagedGatewaySession(id, hosted.projection.stages, {
-      reconcileRetentionHolds: (activeHoldIds) => reconcileHostBgRetentionHolds(hosted, activeHoldIds),
-    });
-    if (this.isSubagentClosing(id, hosted)) return;
-    const pending = recoveryOperations(hosted.projection.stages, id);
-    const needsContinuation = pending.length > 0 || shouldContinueHistory(hosted.projection.history);
-    // Keep automatic event consumption paused until the takeover model has its first turn.
-    if (takeover && needsContinuation) {
-      if (hosted.session.isStreaming || this.isSubagentClosing(id, hosted)) return;
-      const takeoverRun = runDetachedSubagentContext(async () => {
-        if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
-        let turnError: unknown;
-        try {
-          await hosted.session.sendCustomMessage(
-            {
-              customType: "brain-takeover",
-              content: "继续接替当前会话；先处理待核实操作。",
-              display: true,
-              details: { leadership: this.runtime.activationId, deliveryTimestamp: hosted.projection.index },
-            },
-            { triggerTurn: true, internalAuthToken: BRAIN_INTERNAL_CUSTOM_TOKEN },
-          );
-        } catch (error) {
-          turnError = error;
-          this.reportSession(hosted, error);
-        }
-        if (
-          this.stopped ||
-          this.isSubagentClosing(id, hosted) ||
-          this.sessions.get(id) !== hosted ||
-          this.runtime.ownerToken !== hosted.token ||
-          hosted.receiptBlocked ||
-          hosted.pendingOutcome ||
-          hosted.recoveringTransport ||
-          this.recoveringBySession.has(id)
-        ) {
+    let releaseGuard: (() => void) | undefined;
+    let activatingGuard: Promise<void> | undefined;
+    if (!hosted.activating) {
+      activatingGuard = new Promise<void>((resolve) => {
+        releaseGuard = resolve;
+      });
+      hosted.activating = activatingGuard;
+    }
+    try {
+      this.runtime.assertExecution();
+      await finalizeConfirmedHostRecoveryCalls(hosted, this.options.store);
+      if (this.isSubagentClosing(id, hosted)) return;
+      await activateManagedGatewaySession(id, hosted.projection.stages, {
+        reconcileRetentionHolds: (activeHoldIds) => reconcileHostBgRetentionHolds(hosted, activeHoldIds),
+      });
+      if (this.isSubagentClosing(id, hosted)) return;
+      const pending = recoveryOperations(hosted.projection.stages, id);
+      const needsContinuation = pending.length > 0 || shouldContinueHistory(hosted.projection.history);
+      // Keep automatic event consumption paused until the takeover model has its first turn.
+      if (takeover && needsContinuation) {
+        if (!options?.forceTakeover && hasFailedTakeoverTail(hosted.projection.history)) {
+          // Previous automatic takeover already failed at the LLM call (e.g. 402/401);
+          // pause in recovering state instead of appending repeated takeover errors on restart.
           return;
         }
-        if (
-          turnError !== undefined && (
-            findErrorCause(turnError, NodeOutcomeUnknownError) ||
-            findErrorCause(turnError, StageCommitUnavailableError) ||
-            findErrorCause(turnError, StageHeadConflictError)
-          )
-        ) {
-          return;
-        }
+        if (hosted.session.isStreaming || hosted.dismissing || this.isSubagentClosing(id, hosted)) return;
+        const takeoverRun = runDetachedSubagentContext(async () => {
+          if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
+          let turnError: unknown;
+          try {
+            await hosted.session.sendCustomMessage(
+              {
+                customType: "brain-takeover",
+                content: "继续接替当前会话；先处理待核实操作。",
+                display: true,
+                details: { leadership: this.runtime.activationId, deliveryTimestamp: hosted.projection.index },
+              },
+              { triggerTurn: true, internalAuthToken: BRAIN_INTERNAL_CUSTOM_TOKEN },
+            );
+          } catch (error) {
+            turnError = error;
+            this.reportSession(hosted, error);
+          }
+          if (
+            this.stopped ||
+            this.isSubagentClosing(id, hosted) ||
+            this.sessions.get(id) !== hosted ||
+            this.runtime.ownerToken !== hosted.token ||
+            hosted.receiptBlocked ||
+            hosted.pendingOutcome ||
+            hosted.recoveringTransport ||
+            this.recoveringBySession.has(id)
+          ) {
+            return;
+          }
+          if (
+            turnError !== undefined && (
+              findErrorCause(turnError, NodeOutcomeUnknownError) ||
+              findErrorCause(turnError, StageCommitUnavailableError) ||
+              findErrorCause(turnError, StageHeadConflictError)
+            )
+          ) {
+            return;
+          }
+          hosted.session.activateCommittedSession();
+          if (hosted.activating === takeoverRun) hosted.activating = undefined;
+          await this.drain(hosted);
+        })
+          .catch((error) => this.reportSession(hosted, error))
+          .finally(() => { if (hosted.activating === takeoverRun) hosted.activating = undefined; });
+        hosted.activating = takeoverRun;
+      } else {
         hosted.session.activateCommittedSession();
-        await this.drain(hosted);
-      })
-        .catch((error) => this.reportSession(hosted, error))
-        .finally(() => { if (hosted.activating === takeoverRun) hosted.activating = undefined; });
-      hosted.activating = takeoverRun;
-    } else {
-      hosted.session.activateCommittedSession();
-      void this.drain(hosted).catch((error) => this.reportSession(hosted, error));
+        hosted.activating = undefined;
+        void this.drain(hosted).catch((error) => this.reportSession(hosted, error));
+      }
+    } finally {
+      if (activatingGuard && hosted.activating === activatingGuard) hosted.activating = undefined;
+      releaseGuard?.();
     }
   }
 
@@ -1201,7 +1233,15 @@ export class ManagedBrainHost {
     hosted.drainRequested = true;
     if (hosted.draining) return hosted.draining;
     const task = runDetachedSubagentContext(async () => {
-      while (hosted.drainRequested && !hosted.session.isStreaming && !hosted.receiptBlocked) {
+      while (
+        hosted.drainRequested &&
+        !hosted.session.isStreaming &&
+        !hosted.receiptBlocked &&
+        !hosted.dismissing &&
+        !hosted.activating &&
+        !hosted.recoveringTransport &&
+        !this.recoveringBySession.has(id)
+      ) {
         hosted.drainRequested = false;
         if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
         this.runtime.assertExecution();
@@ -1237,7 +1277,15 @@ export class ManagedBrainHost {
       if (this.sessions.get(sessionId) !== activeHosted) {
         activeHosted = await this.ensureSessionLoaded(sessionId);
       }
-      if (!activeHosted.session.isStreaming) {
+      if (
+        !activeHosted.session.isStreaming &&
+        !activeHosted.activating &&
+        !activeHosted.dismissing &&
+        !activeHosted.receiptBlocked &&
+        !activeHosted.recoveringTransport &&
+        !this.recoveringBySession.has(sessionId)
+      ) {
+        activeHosted.session.activateCommittedSession();
         void runDetachedSubagentContext(() => this.drain(activeHosted)).catch((error) => this.reportSession(activeHosted, error));
       }
     });
@@ -1261,87 +1309,212 @@ export class ManagedBrainHost {
     return finalizeAndRetireHostSubagent(this.subagentsCtx, childId, parentSessionId, outcomeHint);
   }
 
-  async resume(sessionId: string): Promise<void> {
+  async resume(sessionId: string, options?: { forceTakeover?: boolean }): Promise<void> {
+    const forceTakeover = options?.forceTakeover ?? true;
     return withSessionPin(this.lifecycleCtx, sessionId, async () => {
       this.runtime.assertExecution();
       const hosted = await this.ensureSessionLoaded(sessionId);
-      await hosted.coordinator.reconcileUnresolved();
-      if (this.sessions.get(sessionId) !== hosted || this.runtime.ownerToken !== hosted.token) {
-        throw new StageCommitUnavailableError("resume", new Error("Host changed during receipt recovery"));
-      }
-      hosted.receiptBlocked = false;
-      if (hosted.receiptTimer) clearTimeout(hosted.receiptTimer);
-      hosted.receiptTimer = undefined;
-      if (isSubagentSessionId(sessionId) && this.isSubagentClosing(sessionId, hosted)) {
-        if (this.closingSubagents.has(sessionId)) {
-          // An outer finalizeAndRetireSubagent call is already waiting next on this.reconciliation!
-          return;
-        }
-        const saved = this.pendingSubagentRetireHints.get(sessionId);
-        const meta = hosted.projection.config?.subagent;
-        const pId = saved?.parentSessionId ?? meta?.parentSessionId ?? "";
-        const hint = saved?.outcomeHint ?? {
-          startedAt: meta?.createdAt ?? Date.now(),
-          maxTurns: meta?.maxTurns ?? 12,
-        };
-        if (reconciliationLaneContext.getStore() === true) {
-          await finalizeAndRetireHostSubagentOnReconciliation(this.subagentsCtx, sessionId, pId, hint);
-        } else {
-          await this.finalizeAndRetireSubagent(sessionId, pId, hint);
-        }
+      if (
+        hosted.session.isStreaming ||
+        Boolean(hosted.activating) ||
+        Boolean(hosted.dismissing) ||
+        Boolean(hosted.draining) ||
+        Boolean(hosted.recoveringTransport) ||
+        this.recoveringBySession.has(sessionId)
+      ) {
         return;
       }
-      const pending = recoveryOperations(hosted.projection.stages, sessionId);
-      hosted.setOriginalCalls(pending.map((item) => item.callInstanceId));
-      setSessionRecovering(sessionId, pending.length > 0);
-      if (await hosted.session.resumePendingQueueTake(false)) {
-        if (this.isSubagentClosing(sessionId, hosted)) return;
-        this.runtime.assertExecution();
-        await finalizeConfirmedHostRecoveryCalls(hosted, this.options.store);
-        if (this.isSubagentClosing(sessionId, hosted)) return;
+      let releaseGuard!: () => void;
+      const resumeGuard = new Promise<void>((resolve) => {
+        releaseGuard = resolve;
+      });
+      hosted.activating = resumeGuard;
+      try {
+        await hosted.coordinator.reconcileUnresolved();
+        if (this.sessions.get(sessionId) !== hosted || this.runtime.ownerToken !== hosted.token) {
+          throw new StageCommitUnavailableError("resume", new Error("Host changed during receipt recovery"));
+        }
+        hosted.receiptBlocked = false;
+        if (hosted.receiptTimer) clearTimeout(hosted.receiptTimer);
+        hosted.receiptTimer = undefined;
+        if (isSubagentSessionId(sessionId) && this.isSubagentClosing(sessionId, hosted)) {
+          if (this.closingSubagents.has(sessionId)) {
+            // An outer finalizeAndRetireSubagent call is already waiting next on this.reconciliation!
+            return;
+          }
+          const saved = this.pendingSubagentRetireHints.get(sessionId);
+          const meta = hosted.projection.config?.subagent;
+          const pId = saved?.parentSessionId ?? meta?.parentSessionId ?? "";
+          const hint = saved?.outcomeHint ?? {
+            startedAt: meta?.createdAt ?? Date.now(),
+            maxTurns: meta?.maxTurns ?? 12,
+          };
+          if (reconciliationLaneContext.getStore() === true) {
+            await finalizeAndRetireHostSubagentOnReconciliation(this.subagentsCtx, sessionId, pId, hint);
+          } else {
+            await this.finalizeAndRetireSubagent(sessionId, pId, hint);
+          }
+          return;
+        }
+        const pending = recoveryOperations(hosted.projection.stages, sessionId);
+        hosted.setOriginalCalls(pending.map((item) => item.callInstanceId));
+        setSessionRecovering(sessionId, pending.length > 0);
+        if (await hosted.session.resumePendingQueueTake(false)) {
+          if (this.isSubagentClosing(sessionId, hosted)) return;
+          this.runtime.assertExecution();
+          await finalizeConfirmedHostRecoveryCalls(hosted, this.options.store);
+          if (this.isSubagentClosing(sessionId, hosted)) return;
+          await activateManagedGatewaySession(sessionId, hosted.projection.stages, {
+            reconcileRetentionHolds: (activeHoldIds) => reconcileHostBgRetentionHolds(hosted, activeHoldIds),
+          });
+          if (this.isSubagentClosing(sessionId, hosted)) return;
+          const resumedRun = runDetachedSubagentContext(async () => {
+            if (this.stopped || this.isSubagentClosing(sessionId, hosted) || this.sessions.get(sessionId) !== hosted) return;
+            let turnError: unknown;
+            try {
+              await hosted.session.continueTurn();
+            } catch (error) {
+              turnError = error;
+              this.reportSession(hosted, error);
+            }
+            if (
+              this.stopped ||
+              this.isSubagentClosing(sessionId, hosted) ||
+              this.sessions.get(sessionId) !== hosted ||
+              this.runtime.ownerToken !== hosted.token ||
+              hosted.receiptBlocked ||
+              hosted.pendingOutcome ||
+              hosted.recoveringTransport ||
+              this.recoveringBySession.has(sessionId)
+            ) {
+              return;
+            }
+            if (
+              turnError !== undefined && (
+                findErrorCause(turnError, NodeOutcomeUnknownError) ||
+                findErrorCause(turnError, StageCommitUnavailableError) ||
+                findErrorCause(turnError, StageHeadConflictError)
+              )
+            ) {
+              return;
+            }
+            hosted.session.activateCommittedSession();
+            if (hosted.activating === resumedRun) hosted.activating = undefined;
+            await this.drain(hosted);
+          })
+            .catch((error) => this.reportSession(hosted, error))
+            .finally(() => { if (hosted.activating === resumedRun) hosted.activating = undefined; });
+          hosted.activating = resumedRun;
+          return;
+        }
+        await this.activate(hosted, true, { forceTakeover });
+      } finally {
+        if (hosted.activating === resumeGuard) hosted.activating = undefined;
+        releaseGuard();
+      }
+    });
+  }
+
+  async dismissRecovery(sessionId: string): Promise<{ dismissed: number }> {
+    this.runtime.assertExecution();
+    if (isInternalSessionId(sessionId) || isSubagentSessionId(sessionId) || sessionId.startsWith("subagent-")) {
+      throw new Error("internal or subagent session recovery cannot be dismissed externally");
+    }
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      if (
+        hosted.session.isStreaming ||
+        Boolean(hosted.activating) ||
+        Boolean(hosted.dismissing) ||
+        Boolean(hosted.draining) ||
+        Boolean(hosted.recoveringTransport) ||
+        this.recoveringBySession.has(sessionId) ||
+        Boolean(hosted.pendingOutcome) ||
+        Boolean(hosted.receiptBlocked)
+      ) {
+        throw new Error("wait for this session's active turn before dismissing recovery");
+      }
+      hosted.dismissing = true;
+      try {
+        const pending = recoveryOperations(hosted.projection.stages, sessionId);
+        const uniqueByCall = new Map<string, (typeof pending)[number]>();
+        for (const op of pending) {
+          if (!uniqueByCall.has(op.callInstanceId)) uniqueByCall.set(op.callInstanceId, op);
+        }
+        const dismissedOps = [...uniqueByCall.values()];
+        for (const op of dismissedOps) {
+          const message = {
+            role: "toolResult",
+            toolCallId: op.toolCallId,
+            callInstanceId: op.callInstanceId,
+            toolName: op.toolName ?? "unknown",
+            content: [
+              {
+                type: "text",
+                text: JSON.stringify({
+                  status: "dismissed_by_user",
+                  operationRef: op.operationRef,
+                  note: "Recovery dismissed manually by user; remote side effects were not verified.",
+                }),
+              },
+            ],
+            details: { recoveredDismissed: true, operationRef: op.operationRef },
+            isError: true,
+            timestamp: Date.now(),
+          };
+          const receipt = await hosted.coordinator.commit(
+            sessionId,
+            "main",
+            "tool_result",
+            message,
+            message,
+            `${sessionId}:recovered:${op.callInstanceId}`,
+          );
+          if (this.sessions.get(sessionId) !== hosted || this.runtime.ownerToken !== hosted.token) {
+            throw new StageCommitUnavailableError("dismiss-recovery", new Error("Host changed while dismissing recovery"));
+          }
+          notifyCommandSlotSettled(op.callInstanceId);
+          this.publish({
+            type: "message_end",
+            message,
+            clusterId: this.runtime.leadership?.clusterId,
+            leadership: this.runtime.activationId,
+            sessionId,
+            generationId: this.generationId(hosted.projection),
+            index: receipt.index,
+            stageId: receipt.stageId,
+            messageId: formalMessageId(receipt.stageId),
+            sequence: this.nextSequence(sessionId),
+          });
+        }
+        if (this.sessions.get(sessionId) !== hosted || this.runtime.ownerToken !== hosted.token) {
+          throw new StageCommitUnavailableError("dismiss-recovery", new Error("Host changed while dismissing recovery"));
+        }
         await activateManagedGatewaySession(sessionId, hosted.projection.stages, {
           reconcileRetentionHolds: (activeHoldIds) => reconcileHostBgRetentionHolds(hosted, activeHoldIds),
         });
-        if (this.isSubagentClosing(sessionId, hosted)) return;
-        const resumedRun = runDetachedSubagentContext(async () => {
-          if (this.stopped || this.isSubagentClosing(sessionId, hosted) || this.sessions.get(sessionId) !== hosted) return;
-          let turnError: unknown;
-          try {
-            await hosted.session.continueTurn();
-          } catch (error) {
-            turnError = error;
-            this.reportSession(hosted, error);
-          }
-          if (
-            this.stopped ||
-            this.isSubagentClosing(sessionId, hosted) ||
-            this.sessions.get(sessionId) !== hosted ||
-            this.runtime.ownerToken !== hosted.token ||
-            hosted.receiptBlocked ||
-            hosted.pendingOutcome ||
-            hosted.recoveringTransport ||
-            this.recoveringBySession.has(sessionId)
-          ) {
-            return;
-          }
-          if (
-            turnError !== undefined && (
-              findErrorCause(turnError, NodeOutcomeUnknownError) ||
-              findErrorCause(turnError, StageCommitUnavailableError) ||
-              findErrorCause(turnError, StageHeadConflictError)
-            )
-          ) {
-            return;
-          }
-          hosted.session.activateCommittedSession();
-          await this.drain(hosted);
-        })
-          .catch((error) => this.reportSession(hosted, error))
-          .finally(() => { if (hosted.activating === resumedRun) hosted.activating = undefined; });
-        hosted.activating = resumedRun;
-        return;
+        if (this.sessions.get(sessionId) !== hosted || this.runtime.ownerToken !== hosted.token) {
+          throw new StageCommitUnavailableError("dismiss-recovery", new Error("Host changed while dismissing recovery"));
+        }
+        hosted.setOriginalCalls([]);
+        setSessionRecovering(sessionId, false);
+        this.publish({
+          type: "recovery_state_changed",
+          clusterId: this.runtime.leadership?.clusterId,
+          leadership: this.runtime.activationId,
+          sessionId,
+          index: hosted.projection.index,
+          sequence: this.nextSequence(sessionId),
+          recovering: false,
+        });
+        hosted.session.activateCommittedSession();
+        hosted.dismissing = false;
+        void runDetachedSubagentContext(() => this.drain(hosted)).catch((error) => this.reportSession(hosted, error));
+        return { dismissed: dismissedOps.length };
+      } finally {
+        hosted.dismissing = false;
       }
-      await this.activate(hosted, true);
     });
   }
 
@@ -1353,8 +1526,23 @@ export class ManagedBrainHost {
     return withSessionPin(this.lifecycleCtx, sessionId, async () => {
       this.runtime.assertExecution();
       const hosted = await this.ensureSessionLoaded(sessionId);
-      if (hosted.session.isStreaming || sessionIsRecovering(sessionId)) throw new Error("wait for this session's active/recovery turn before changing its configuration");
-      if (Object.keys(changes).some((key) => !["modelRef", "thinkingLevel", "tools", "systemPrompt", "title"].includes(key))) throw new Error("unsupported managed configuration field");
+      if (
+        hosted.session.isStreaming ||
+        Boolean(hosted.activating) ||
+        Boolean(hosted.dismissing) ||
+        Boolean(hosted.draining) ||
+        Boolean(hosted.recoveringTransport) ||
+        this.recoveringBySession.has(sessionId)
+      ) {
+        throw new Error("wait for this session's active turn before changing its configuration");
+      }
+      const changeKeys = Object.keys(changes);
+      if (changeKeys.some((key) => !["modelRef", "thinkingLevel", "tools", "systemPrompt", "title"].includes(key))) {
+        throw new Error("unsupported managed configuration field");
+      }
+      if (sessionIsRecovering(sessionId) && changeKeys.some((key) => !RECOVERY_SAFE_CONFIG_FIELDS.has(key))) {
+        throw new Error("wait for this session's recovery to complete before changing tools or systemPrompt");
+      }
       const config = { ...hosted.projection.config, ...changes };
       if (Object.hasOwn(changes, "title")) {
         if (changes.title === undefined) {
@@ -1414,7 +1602,19 @@ export class ManagedBrainHost {
     }
     return {
       models: names,
-      modelList: available.map(({ provider, id, name }) => ({ provider, id, name })),
+      modelList: available.map((model) => ({
+        provider: model.provider,
+        id: model.id,
+        name: model.name,
+        reasoning: Boolean(model.reasoning),
+        vision: Array.isArray(model.input) && model.input.includes("image"),
+        ...(typeof model.contextWindow === "number" && Number.isFinite(model.contextWindow) && model.contextWindow > 0
+          ? { contextWindow: model.contextWindow }
+          : {}),
+        ...(typeof model.maxTokens === "number" && Number.isFinite(model.maxTokens) && model.maxTokens > 0
+          ? { maxTokens: model.maxTokens }
+          : {}),
+      })),
       defaultModel: null,
       thinkingLevels,
       thinkingLevelMaps,

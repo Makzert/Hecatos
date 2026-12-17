@@ -1936,3 +1936,66 @@ test("effectiveActiveTools exposes node_recover for persisted sessions without n
   assert.equal(recoverCalled, true);
   assert.ok(seenTools[0].includes("node_recover"), "modelTools must include node_recover automatically for persisted node sessions");
 });
+
+test("BrainSession routes legacy recovery validation separately so optional nulls drop cleanly on normal tool calls", async () => {
+  const registry = new HecatosToolRegistry();
+  const executedInputs: any[] = [];
+  registry.register({
+    name: "node_read",
+    label: "Node Read",
+    description: "Read",
+    parameters: Type.Object(
+      {
+        node: Type.Optional(Type.String()),
+        path: Type.Optional(Type.String()),
+        resultRef: Type.Optional(Type.Object({ node: Type.String({ minLength: 1 }), id: Type.String({ minLength: 1 }) }, { additionalProperties: false })),
+        section: Type.Optional(Type.String()),
+      },
+      { additionalProperties: false },
+    ),
+    legacyRecoveryParameters: Type.Object(
+      {
+        recovery: Type.Object(
+          { operationRef: Type.String({ minLength: 1 }), action: Type.String({ enum: ["retry", "adopt", "cancel"] } as any) },
+          { additionalProperties: false },
+        ),
+      },
+      { additionalProperties: false },
+    ),
+    async execute(_id, params) {
+      executedInputs.push(params);
+      return { content: [{ type: "text", text: "ok" }], details: {} };
+    },
+  });
+
+  const { session, projection } = makeHarness("s-legacy-rec-route", registry, ["node_read"], (turn) => {
+    if (turn === 1) {
+      return makeAssistant(
+        [
+          { type: "toolCall", id: "tc-normal-null", name: "node_read", arguments: { node: null, path: null, resultRef: { node: "bogon", id: "r1" }, section: "stdout" } },
+          { type: "toolCall", id: "tc-legacy-ok", name: "node_read", arguments: { recovery: { operationRef: "op-1", action: "adopt" } } },
+          { type: "toolCall", id: "tc-legacy-null", name: "node_read", arguments: { recovery: null, node: "bogon" } },
+          { type: "toolCall", id: "tc-bad-field", name: "node_read", arguments: { node: "bogon", path: "/a", bogus: 1 } },
+        ],
+        "toolUse",
+      );
+    }
+    return makeAssistant([{ type: "text", text: "done" }], "stop");
+  });
+
+  await session.steer("validate");
+  await session.resumeCommittedQueue();
+
+  assert.deepEqual(executedInputs, [
+    { resultRef: { node: "bogon", id: "r1" }, section: "stdout" },
+    { recovery: { operationRef: "op-1", action: "adopt" } },
+  ]);
+  const nullRecErr = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-legacy-null");
+  assert.equal(nullRecErr?.isError, true);
+  assert.match(String(nullRecErr?.content?.[0]?.text ?? ""), /recovery:/);
+
+  const badFieldErr = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-bad-field");
+  assert.equal(badFieldErr?.isError, true);
+  assert.match(String(badFieldErr?.content?.[0]?.text ?? ""), /bogus: unknown field/);
+  assert.doesNotMatch(String(badFieldErr?.content?.[0]?.text ?? ""), /recovery: missing/);
+});

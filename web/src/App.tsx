@@ -173,6 +173,9 @@ export function App() {
   const [isUpdatingConfig, setIsUpdatingConfig] = useState(false);
   const isUpdatingConfigRef = useRef(false);
   const configUpdateSeqRef = useRef(0);
+  const [recoveryAction, setRecoveryAction] = useState<"retry" | "dismiss" | null>(null);
+  const recoveryActionRef = useRef<"retry" | "dismiss" | null>(null);
+  const recoveryActionSeqRef = useRef(0);
   const [groupStore, setGroupStore] = useState<SessionGroupStore>(() =>
     loadSessionGroupStore(getBrowserStorage()),
   );
@@ -495,7 +498,7 @@ export function App() {
   }, [client, connectEpoch, loadProviders, refreshCatalogAfterProviderChange]);
 
   const discoverCustomProviderModels = useCallback(async (
-    input: CustomProviderDiscoveryDirectInput,
+    input: CustomProviderDiscoveryInput,
     signal: AbortSignal,
   ): Promise<CustomProviderDiscoveryResult> => {
     const epoch = connectEpoch;
@@ -655,7 +658,11 @@ export function App() {
         if (ev?.type === "CUSTOM" && ev.name === "message_committed" && ev.value?.message?.role === "user" && typeof ev.value.itemId === "string") {
           sessionInputs.confirmPending(activeSessionId, ev.value.itemId);
         }
-        if (ev?.type === "RUN_FINISHED" || ev?.type === "STATE_SNAPSHOT") {
+        if (
+          ev?.type === "RUN_FINISHED" ||
+          ev?.type === "STATE_SNAPSHOT" ||
+          (ev?.type === "CUSTOM" && (ev.name === "recovery_state_changed" || ev.name === "operation_unknown"))
+        ) {
           void refreshSessions();
         }
       },
@@ -1012,6 +1019,9 @@ export function App() {
     configUpdateSeqRef.current += 1;
     isUpdatingConfigRef.current = false;
     setIsUpdatingConfig(false);
+    recoveryActionSeqRef.current += 1;
+    recoveryActionRef.current = null;
+    setRecoveryAction(null);
   }, [activeSessionId, connectEpoch]);
 
   const handleNewSession = useCallback(async () => {
@@ -1122,11 +1132,19 @@ export function App() {
     isRunning: Boolean(sessionState?.isRunning),
     recovering: Boolean(sessionState?.recovering),
     isUpdatingConfig,
+    isRecoveryActionPending: recoveryAction !== null,
   });
 
   const handleModelChange = async (value: string) => {
     const targetId = activeSessionId;
-    if (!targetId || !value || value === currentModelKey || configLockReason !== null || isUpdatingConfigRef.current) {
+    if (
+      !targetId ||
+      !value ||
+      value === currentModelKey ||
+      configLockReason !== null ||
+      isUpdatingConfigRef.current ||
+      recoveryActionRef.current !== null
+    ) {
       return;
     }
     const sep = value.indexOf(":");
@@ -1183,7 +1201,8 @@ export function App() {
       !thinkingLevel ||
       thinkingLevel === sessionState?.thinkingLevel ||
       configLockReason !== null ||
-      isUpdatingConfigRef.current
+      isUpdatingConfigRef.current ||
+      recoveryActionRef.current !== null
     ) {
       return;
     }
@@ -1226,6 +1245,85 @@ export function App() {
     }
   };
 
+  const handleRetryRecovery = async () => {
+    const targetId = activeSessionId;
+    if (!targetId || isUpdatingConfigRef.current || recoveryActionRef.current !== null) return;
+    const epoch = connectEpoch;
+    if (connectEpochRef.current !== epoch) return;
+    const seq = ++recoveryActionSeqRef.current;
+    recoveryActionRef.current = "retry";
+    setRecoveryAction("retry");
+    dispatchConn({ type: "clear_banner" });
+    try {
+      await client.resumeSession(targetId);
+      if (
+        connectEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetId &&
+        recoveryActionSeqRef.current === seq
+      ) {
+        void refreshSessions();
+      }
+    } catch (err) {
+      if (
+        connectEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetId &&
+        recoveryActionSeqRef.current === seq
+      ) {
+        if (err instanceof WebBrainAuthError) {
+          dispatchConn({ type: "auth_failure", error: err });
+        } else {
+          dispatchConn({ type: "client_error", error: err });
+        }
+      }
+    } finally {
+      if (recoveryActionSeqRef.current === seq) {
+        recoveryActionRef.current = null;
+        setRecoveryAction(null);
+      }
+    }
+  };
+
+  const handleDismissRecovery = async () => {
+    const targetId = activeSessionId;
+    if (!targetId || isUpdatingConfigRef.current || recoveryActionRef.current !== null) return;
+    const epoch = connectEpoch;
+    if (connectEpochRef.current !== epoch) return;
+    const seq = ++recoveryActionSeqRef.current;
+    recoveryActionRef.current = "dismiss";
+    setRecoveryAction("dismiss");
+    dispatchConn({ type: "clear_banner" });
+    try {
+      await client.dismissSessionRecovery(targetId);
+      if (
+        connectEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetId &&
+        recoveryActionSeqRef.current === seq
+      ) {
+        setSessionState((prev) =>
+          prev && prev.sessionId === targetId ? { ...prev, recovering: false } : prev,
+        );
+        void refreshSessions();
+      }
+    } catch (err) {
+      if (
+        connectEpochRef.current === epoch &&
+        activeSessionIdRef.current === targetId &&
+        recoveryActionSeqRef.current === seq
+      ) {
+        if (err instanceof WebBrainAuthError) {
+          dispatchConn({ type: "auth_failure", error: err });
+        } else {
+          dispatchConn({ type: "client_error", error: err });
+        }
+      }
+    } finally {
+      if (recoveryActionSeqRef.current === seq) {
+        recoveryActionRef.current = null;
+        setRecoveryAction(null);
+      }
+    }
+  };
+
   const handleSaveSettings = () => {
     const normalized = normalizeConnectionDraft(connDraft);
     sessionStorage.setItem(STORAGE_URL_KEY, normalized.url);
@@ -1237,6 +1335,9 @@ export function App() {
     configUpdateSeqRef.current += 1;
     isUpdatingConfigRef.current = false;
     setIsUpdatingConfig(false);
+    recoveryActionSeqRef.current += 1;
+    recoveryActionRef.current = null;
+    setRecoveryAction(null);
     setConnDraft(normalized);
     setActiveSessionId(null);
     setSessionState(null);
@@ -1449,7 +1550,11 @@ export function App() {
             <span className="topbar-session-title" title={activeSessionId ? `${activeSessionTitle} (${activeSessionId})` : ""}>
               {activeSessionTitle}
             </span>
-            {sessionState?.recovering && <span className="pill-warn">Recovering session…</span>}
+            {sessionState?.sessionId === activeSessionId && sessionState.recovering && (
+              <span className="pill-warn">
+                {sessionState.isRunning ? "Recovering session…" : "Recovery paused"}
+              </span>
+            )}
           </div>
 
           <div className="topbar-controls">
@@ -1525,6 +1630,10 @@ export function App() {
               thinkingLevel={sessionState?.thinkingLevel ?? "off"}
               supportedThinking={supportedThinking}
               configLockReason={configLockReason}
+              isUpdatingConfig={isUpdatingConfig}
+              recoveryAction={recoveryAction}
+              onRetryRecovery={() => void handleRetryRecovery()}
+              onDismissRecovery={() => void handleDismissRecovery()}
               nodes={nodes}
               nodesLoaded={nodesLoaded}
               nodesLoading={nodesLoading}

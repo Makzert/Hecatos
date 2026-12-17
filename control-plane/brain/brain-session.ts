@@ -913,7 +913,17 @@ export class BrainSession implements ProjectionAttachableSession {
           // 5b. Schema validation before tool_call stage commit.
           let validatedArgs: any;
           try {
-            validatedArgs = validateToolArguments(toPiAiTool(tool), tc);
+            const hasLegacyRecovery =
+              tool.legacyRecoveryParameters !== undefined &&
+              tc.arguments !== null &&
+              typeof tc.arguments === "object" &&
+              !Array.isArray(tc.arguments) &&
+              Object.prototype.hasOwnProperty.call(tc.arguments, "recovery") &&
+              (tc.arguments as Record<string, unknown>).recovery !== undefined;
+            const validationTool = hasLegacyRecovery
+              ? { name: tool.name, description: tool.description, parameters: tool.legacyRecoveryParameters! }
+              : toPiAiTool(tool);
+            validatedArgs = validateToolArguments(validationTool, tc);
           } catch (error) {
             const msg = error instanceof Error ? error.message : String(error);
             await this.commitToolResult(tc.id, tc.name, {

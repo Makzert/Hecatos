@@ -28,6 +28,16 @@ export function shouldContinueHistory(history: readonly any[]): boolean {
   return last.role === "user" || last.role === "toolResult" || last.customType === "brain-takeover";
 }
 
+export function hasFailedTakeoverTail(history: readonly any[]): boolean {
+  if (history.length < 2) return false;
+  const last = history[history.length - 1];
+  const prev = history[history.length - 2];
+  return (
+    Boolean(last && typeof last === "object" && last.role === "assistant" && last.stopReason === "error") &&
+    Boolean(prev && typeof prev === "object" && prev.customType === "brain-takeover")
+  );
+}
+
 export async function reconcileHostBgRetentionHolds(
   hosted: HostedSession,
   activeHoldIds: ReadonlySet<string>,

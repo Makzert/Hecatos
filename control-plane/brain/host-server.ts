@@ -97,6 +97,7 @@ export interface BrainHostServerHost extends ProviderRouteHost {
     images?: any[],
   ): Promise<void>;
   resume(sessionId: string): Promise<void>;
+  dismissRecovery?(sessionId: string): Promise<{ dismissed: number }>;
   readResult(
     sessionId: string,
     input: { node: string; resultId: string; section?: string; offset?: number; limit?: number },
@@ -477,7 +478,7 @@ export function createBrainHostServer(
       }
 
       const session =
-        /^\/sessions\/([^/]+)(?:\/(input|resume|abort|result|config|clear-queue|state|events|media))?$/.exec(
+        /^\/sessions\/([^/]+)(?:\/(input|resume|dismiss-recovery|abort|result|config|clear-queue|state|events|media))?$/.exec(
           url.pathname,
         );
       if (session) {
@@ -497,7 +498,7 @@ export function createBrainHostServer(
         if (
           (isSubagentSessionId(id) || id.startsWith("subagent-")) &&
           request.method === "POST" &&
-          ["input", "resume", "abort", "config", "clear-queue"].includes(session[2] ?? "")
+          ["input", "resume", "dismiss-recovery", "abort", "config", "clear-queue"].includes(session[2] ?? "")
         ) {
           send(409, { error: "subagent sessions are closed to external mutation" });
           return;
@@ -561,6 +562,15 @@ export function createBrainHostServer(
         if (request.method === "POST" && session[2] === "resume") {
           await host.resume(id);
           send(202, { accepted: true });
+          return;
+        }
+
+        if (request.method === "POST" && session[2] === "dismiss-recovery") {
+          if (!host.dismissRecovery) {
+            send(501, { error: "dismiss_recovery_unsupported" });
+            return;
+          }
+          send(200, await host.dismissRecovery(id));
           return;
         }
 

@@ -36,6 +36,7 @@ export interface SessionConfigLockInput {
   isRunning: boolean;
   recovering: boolean;
   isUpdatingConfig: boolean;
+  isRecoveryActionPending?: boolean;
 }
 
 export const initialSettingsMenuState: SettingsMenuState = {
@@ -94,8 +95,7 @@ export function normalizeConnectionDraft(draft: ConnectionDraft): ConnectionDraf
 export function getSessionConfigLockReason(input: SessionConfigLockInput): string | null {
   if (!input.activeSessionId || !input.hasSessionState) return "No active session";
   if (input.isRunning) return "Turn in progress";
-  if (input.recovering) return "Session recovering";
-  if (input.isUpdatingConfig) return "Updating…";
+  if (input.isUpdatingConfig || input.isRecoveryActionPending) return "Updating…";
   return null;
 }
 
@@ -574,4 +574,127 @@ export function saveWelcomeBgPattern(
   } catch {
     // Ignore storage quota or private-mode restrictions.
   }
+}
+
+export const MODEL_FAMILY_ORDER: readonly string[] = [
+  "Claude",
+  "GPT",
+  "o-series",
+  "Gemini",
+  "DeepSeek",
+  "Qwen",
+  "Llama",
+  "Mistral",
+  "Grok",
+  "Image",
+  "Other",
+];
+
+const MODEL_FAMILY_RANK = new Map<string, number>(
+  MODEL_FAMILY_ORDER.map((family, idx) => [family, idx]),
+);
+
+const IMAGE_MODEL_RE = /(?:^|[-_/])(?:image|imagen|dall-e|flux|midjourney|banana)(?:[-_/]|$)/i;
+const O_SERIES_MODEL_RE = /^o[134](?:[-.]|$)/i;
+
+export function classifyModelFamily(modelId: string): string {
+  const trimmed = modelId.trim();
+  const slashIdx = trimmed.lastIndexOf("/");
+  const base = (slashIdx >= 0 && slashIdx + 1 < trimmed.length ? trimmed.slice(slashIdx + 1) : trimmed).toLowerCase();
+  if (!base) return "Other";
+  if (IMAGE_MODEL_RE.test(base)) return "Image";
+  if (base.includes("claude")) return "Claude";
+  if (base.includes("gpt-") || base.includes("chatgpt") || base === "gpt") return "GPT";
+  if (O_SERIES_MODEL_RE.test(base)) return "o-series";
+  if (base.includes("gemini") || base.includes("gemma")) return "Gemini";
+  if (base.includes("deepseek")) return "DeepSeek";
+  if (base.includes("qwen") || base.includes("qwq")) return "Qwen";
+  if (base.includes("llama")) return "Llama";
+  if (base.includes("mistral") || base.includes("codestral") || base.includes("pixtral") || base.includes("ministral")) {
+    return "Mistral";
+  }
+  if (base.includes("grok")) return "Grok";
+  return "Other";
+}
+
+export interface ModelFamilyGroup<T> {
+  family: string;
+  models: T[];
+}
+
+export function groupModelsByFamily<T extends { id: string; name?: string }>(
+  models: readonly T[],
+  query?: string,
+): ModelFamilyGroup<T>[] {
+  const normalizedQuery = query?.trim().toLowerCase() ?? "";
+  const buckets = new Map<string, T[]>();
+
+  for (const model of models) {
+    if (normalizedQuery) {
+      const idMatch = model.id.toLowerCase().includes(normalizedQuery);
+      const nameMatch = typeof model.name === "string" && model.name.toLowerCase().includes(normalizedQuery);
+      if (!idMatch && !nameMatch) continue;
+    }
+    const family = classifyModelFamily(model.id);
+    const list = buckets.get(family);
+    if (list) list.push(model);
+    else buckets.set(family, [model]);
+  }
+
+  return [...buckets.entries()]
+    .sort(([a], [b]) => (MODEL_FAMILY_RANK.get(a) ?? 999) - (MODEL_FAMILY_RANK.get(b) ?? 999))
+    .map(([family, items]) => ({ family, models: items }));
+}
+
+export const MODEL_CONTEXT_WINDOW_MIN = 1024;
+export const MODEL_CONTEXT_WINDOW_MAX = 10_000_000;
+export const MODEL_MAX_TOKENS_MIN = 256;
+export const MODEL_MAX_TOKENS_MAX = 1_000_000;
+
+export function formatTokenCount(tokens: number | undefined): string | null {
+  if (typeof tokens !== "number" || !Number.isFinite(tokens) || tokens <= 0) return null;
+  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) {
+    return `${tokens / 1_000_000}M`;
+  }
+  if (tokens >= 1_048_576 && tokens % 1_048_576 === 0) {
+    return `${tokens / 1_048_576}M`;
+  }
+  if (tokens >= 1_000_000) {
+    const millions = tokens / 1_000_000;
+    const formatted = millions.toFixed(1).replace(/\.0$/, "");
+    return `${formatted}M`;
+  }
+  if (tokens >= 1000 && tokens % 1000 === 0) {
+    return `${tokens / 1000}K`;
+  }
+  if (tokens >= 1024 && tokens % 1024 === 0) {
+    return `${tokens / 1024}K`;
+  }
+  if (tokens >= 1000) {
+    const thousands = tokens / 1000;
+    const formatted = thousands >= 10 ? String(Math.round(thousands)) : thousands.toFixed(1).replace(/\.0$/, "");
+    return `${formatted}K`;
+  }
+  return String(Math.round(tokens));
+}
+
+export function parseOptionalTokenLimit(
+  raw: string,
+  min: number,
+  max: number,
+  label: string,
+): { ok: true; value: number | undefined } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { ok: true, value: undefined };
+  if (!/^\d+$/.test(trimmed)) {
+    return { ok: false, error: `${label} must be a whole number.` };
+  }
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < min || value > max) {
+    return {
+      ok: false,
+      error: `${label} must be between ${min.toLocaleString("en-US")} and ${max.toLocaleString("en-US")}.`,
+    };
+  }
+  return { ok: true, value };
 }

@@ -221,6 +221,8 @@ export function HecatosThread({
   thinkingLevel,
   supportedThinking,
   configLockReason,
+  isUpdatingConfig,
+  recoveryAction,
   nodes,
   nodesLoaded,
   nodesLoading,
@@ -229,6 +231,8 @@ export function HecatosThread({
   onRetryNodes,
   onSelectModel,
   onSelectThinking,
+  onRetryRecovery,
+  onDismissRecovery,
   onNewSession,
   onOpenNodes,
   onOpenAllSettings,
@@ -242,6 +246,8 @@ export function HecatosThread({
   thinkingLevel: string;
   supportedThinking: readonly string[];
   configLockReason: string | null;
+  isUpdatingConfig: boolean;
+  recoveryAction: "retry" | "dismiss" | null;
   nodes: readonly BrainNodeInfo[];
   nodesLoaded: boolean;
   nodesLoading: boolean;
@@ -250,11 +256,17 @@ export function HecatosThread({
   onRetryNodes: () => void;
   onSelectModel: (modelKey: string) => void;
   onSelectThinking: (level: string) => void;
+  onRetryRecovery: () => void;
+  onDismissRecovery: () => void;
   onNewSession: () => void;
   onOpenNodes: () => void;
   onOpenAllSettings: () => void;
 }) {
-  const messages = useMemo(() => buildUiMessages(state), [state]);
+  const rawMessages = useMemo(() => buildUiMessages(state), [state]);
+  const messages = useMemo(
+    () => projectThreadMessages(rawMessages, state.isRunning),
+    [rawMessages, state.isRunning],
+  );
   const ToolFallback = useMemo(() => createHecatosToolFallback(client, sessionId), [client, sessionId]);
   const mountedRef = useRef(true);
   const sessionIdRef = useRef(sessionId);
@@ -292,6 +304,14 @@ export function HecatosThread({
   const [openModelSignal, setOpenModelSignal] = useState(0);
   const [slashNotice, setSlashNotice] = useState<string | null>(null);
   const [confirmingClearQueue, setConfirmingClearQueue] = useState(false);
+  const [confirmingDismissRecovery, setConfirmingDismissRecovery] = useState(false);
+  const recoveryBusy = recoveryAction !== null;
+
+  useEffect(() => {
+    if (!state.recovering || state.isRunning) {
+      setConfirmingDismissRecovery(false);
+    }
+  }, [state.recovering, state.isRunning]);
 
   const sortedNodes = useMemo(() => filterNodeMentions(nodes, ""), [nodes]);
   const onlineNodesCount = useMemo(() => sortedNodes.filter((n) => n.online).length, [sortedNodes]);
@@ -725,12 +745,83 @@ export function HecatosThread({
         <div
           className="composer-shell"
           onKeyDown={(event) => {
-            if (confirmingClearQueue && event.key === "Escape" && !event.nativeEvent.isComposing) {
-              event.preventDefault();
-              setConfirmingClearQueue(false);
+            if (event.key === "Escape" && !event.nativeEvent.isComposing) {
+              if (confirmingClearQueue) {
+                event.preventDefault();
+                setConfirmingClearQueue(false);
+              } else if (confirmingDismissRecovery && !recoveryBusy) {
+                event.preventDefault();
+                setConfirmingDismissRecovery(false);
+              }
             }
           }}
         >
+          {state.recovering && !state.isRunning && (
+            <section
+              className="composer-recovery-banner"
+              aria-label="Session recovery"
+              role={confirmingDismissRecovery ? "alert" : undefined}
+            >
+              {confirmingDismissRecovery ? (
+                <>
+                  <div className="composer-recovery-main">
+                    <span className="dot dot-amber" aria-hidden="true" />
+                    <span className="composer-recovery-text">
+                      Dismiss unverified operation and unlock this session?
+                    </span>
+                  </div>
+                  <div className="composer-recovery-actions">
+                    <button
+                      type="button"
+                      className="btn-secondary-sm composer-recovery-btn"
+                      disabled={recoveryBusy}
+                      onClick={() => setConfirmingDismissRecovery(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-recovery-confirm-btn"
+                      disabled={recoveryBusy || isUpdatingConfig}
+                      onClick={() => onDismissRecovery()}
+                    >
+                      {recoveryAction === "dismiss" ? "Dismissing…" : "Confirm dismiss"}
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="composer-recovery-main">
+                    <span className="dot dot-amber" aria-hidden="true" />
+                    <div className="composer-recovery-copy">
+                      <strong>Recovery paused</strong>
+                      <span className="composer-recovery-text">
+                        Unverified operation pending. Switch models below if needed, then retry or dismiss.
+                      </span>
+                    </div>
+                  </div>
+                  <div className="composer-recovery-actions">
+                    <button
+                      type="button"
+                      className="composer-recovery-retry-btn"
+                      disabled={recoveryBusy || isUpdatingConfig}
+                      onClick={() => onRetryRecovery()}
+                    >
+                      {recoveryAction === "retry" ? "Retrying…" : "Retry"}
+                    </button>
+                    <button
+                      type="button"
+                      className="composer-recovery-dismiss-btn"
+                      disabled={recoveryBusy || isUpdatingConfig}
+                      onClick={() => setConfirmingDismissRecovery(true)}
+                    >
+                      Dismiss
+                    </button>
+                  </div>
+                </>
+              )}
+            </section>
+          )}
           {hasQueue && (
             <section className="session-input-panel" aria-label="Queued messages">
               <div className="session-input-panel-header">

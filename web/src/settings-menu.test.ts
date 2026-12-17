@@ -5,15 +5,22 @@ import {
   DEFAULT_WELCOME_BG_PATTERN,
   DISABLED_PROVIDERS_STORAGE_KEY,
   MAX_DISABLED_PROVIDERS,
+  MODEL_CONTEXT_WINDOW_MAX,
+  MODEL_CONTEXT_WINDOW_MIN,
+  MODEL_MAX_TOKENS_MAX,
+  MODEL_MAX_TOKENS_MIN,
   WELCOME_BG_STORAGE_KEY,
   applyUpdatedProviderStatus,
+  classifyModelFamily,
   closeSettingsMenu,
   filterCatalogByProviders,
   formatProviderAuthError,
   formatProviderMutationError,
+  formatTokenCount,
   getConnectionSummary,
   getModelSummary,
   filterProviderEntries,
+  groupModelsByFamily,
   groupModelsByProvider,
   getSessionConfigLockReason,
   initialSettingsMenuState,
@@ -28,6 +35,7 @@ import {
   normalizeConnectionDraft,
   openSettingsMenu,
   parseCustomModelList,
+  parseOptionalTokenLimit,
   removeProviderStatus,
   saveDisabledProviders,
   saveWelcomeBgPattern,
@@ -182,7 +190,7 @@ test("normalizeConnectionDraft trims fields and falls back to /api", () => {
   );
 });
 
-test("getSessionConfigLockReason gates missing session, running, recovering, and in-flight updates", () => {
+test("getSessionConfigLockReason gates missing session, running, and in-flight config/recovery updates while unlocking idle recovery", () => {
   assert.equal(
     getSessionConfigLockReason({
       activeSessionId: null,
@@ -208,11 +216,12 @@ test("getSessionConfigLockReason gates missing session, running, recovering, and
       activeSessionId: "s1",
       hasSessionState: true,
       isRunning: true,
-      recovering: false,
+      recovering: true,
       isUpdatingConfig: false,
     }),
     "Turn in progress",
   );
+  // Idle recovering session allows switching models/thinking levels
   assert.equal(
     getSessionConfigLockReason({
       activeSessionId: "s1",
@@ -221,7 +230,7 @@ test("getSessionConfigLockReason gates missing session, running, recovering, and
       recovering: true,
       isUpdatingConfig: false,
     }),
-    "Session recovering",
+    null,
   );
   assert.equal(
     getSessionConfigLockReason({
@@ -230,6 +239,17 @@ test("getSessionConfigLockReason gates missing session, running, recovering, and
       isRunning: false,
       recovering: false,
       isUpdatingConfig: true,
+    }),
+    "Updating…",
+  );
+  assert.equal(
+    getSessionConfigLockReason({
+      activeSessionId: "s1",
+      hasSessionState: true,
+      isRunning: false,
+      recovering: true,
+      isUpdatingConfig: false,
+      isRecoveryActionPending: true,
     }),
     "Updating…",
   );
@@ -475,3 +495,91 @@ test("welcome background pattern persistence validates allowlist and handles cor
   assert.equal(loadWelcomeBgPattern(throwing), DEFAULT_WELCOME_BG_PATTERN);
   assert.doesNotThrow(() => saveWelcomeBgPattern(throwing, "grid"));
 });
+
+test("classifyModelFamily and groupModelsByFamily normalize vendor prefixes, respect Image precedence, and filter cleanly", () => {
+  assert.equal(classifyModelFamily("anthropic/claude-sonnet-4-6"), "Claude");
+  assert.equal(classifyModelFamily("openai/gpt-5.4"), "GPT");
+  assert.equal(classifyModelFamily("chatgpt-4o-latest"), "GPT");
+  assert.equal(classifyModelFamily("gpt-image-1"), "Image");
+  assert.equal(classifyModelFamily("gemini-2.5-flash-image"), "Image");
+  assert.equal(classifyModelFamily("nano-banana-pro"), "Image");
+  assert.equal(classifyModelFamily("o3-mini"), "o-series");
+  assert.equal(classifyModelFamily("openai/o4-mini"), "o-series");
+  assert.equal(classifyModelFamily("gpt-4o"), "GPT");
+  assert.equal(classifyModelFamily("google/gemini-2.5-pro"), "Gemini");
+  assert.equal(classifyModelFamily("accounts/fireworks/models/deepseek-r1"), "DeepSeek");
+  assert.equal(classifyModelFamily("qwen/qwq-32b"), "Qwen");
+  assert.equal(classifyModelFamily("meta-llama/llama-3.3-70b"), "Llama");
+  assert.equal(classifyModelFamily("codestral-latest"), "Mistral");
+  assert.equal(classifyModelFamily("x-ai/grok-3"), "Grok");
+  assert.equal(classifyModelFamily("custom-internal-v1"), "Other");
+  assert.equal(classifyModelFamily("trailing-slash/"), "Other");
+
+  const models = [
+    { id: "custom-model", name: "Custom" },
+    { id: "deepseek/deepseek-v4", name: "DeepSeek V4" },
+    { id: "claude-sonnet-4-6", name: "Claude Sonnet 4.6" },
+    { id: "deepseek-flash", name: "DeepSeek Flash" },
+    { id: "gpt-image-1", name: "GPT Image 1" },
+  ];
+  const grouped = groupModelsByFamily(models);
+  assert.deepEqual(
+    grouped.map((g) => ({ family: g.family, ids: g.models.map((m) => m.id) })),
+    [
+      { family: "Claude", ids: ["claude-sonnet-4-6"] },
+      { family: "DeepSeek", ids: ["deepseek/deepseek-v4", "deepseek-flash"] },
+      { family: "Image", ids: ["gpt-image-1"] },
+      { family: "Other", ids: ["custom-model"] },
+    ],
+  );
+
+  // Case-insensitive query matches both id and display name
+  const filteredByName = groupModelsByFamily(models, "FLASH");
+  assert.deepEqual(
+    filteredByName.map((g) => ({ family: g.family, ids: g.models.map((m) => m.id) })),
+    [{ family: "DeepSeek", ids: ["deepseek-flash"] }],
+  );
+  assert.deepEqual(groupModelsByFamily(models, "nonexistent"), []);
+});
+
+test("formatTokenCount and parseOptionalTokenLimit handle binary/decimal presets and validation bounds", () => {
+  assert.equal(formatTokenCount(undefined), null);
+  assert.equal(formatTokenCount(0), null);
+  assert.equal(formatTokenCount(-100), null);
+  assert.equal(formatTokenCount(Number.NaN), null);
+  assert.equal(formatTokenCount(512), "512");
+  assert.equal(formatTokenCount(4096), "4K");
+  assert.equal(formatTokenCount(8192), "8K");
+  assert.equal(formatTokenCount(16_384), "16K");
+  assert.equal(formatTokenCount(32_768), "32K");
+  assert.equal(formatTokenCount(65_536), "64K");
+  assert.equal(formatTokenCount(128_000), "128K");
+  assert.equal(formatTokenCount(131_072), "128K");
+  assert.equal(formatTokenCount(200_000), "200K");
+  assert.equal(formatTokenCount(256_000), "256K");
+  assert.equal(formatTokenCount(1_000_000), "1M");
+  assert.equal(formatTokenCount(1_048_576), "1M");
+  assert.equal(formatTokenCount(1_500_000), "1.5M");
+
+  assert.deepEqual(
+    parseOptionalTokenLimit("   ", MODEL_CONTEXT_WINDOW_MIN, MODEL_CONTEXT_WINDOW_MAX, "Context window"),
+    { ok: true, value: undefined },
+  );
+  assert.deepEqual(
+    parseOptionalTokenLimit("200000", MODEL_CONTEXT_WINDOW_MIN, MODEL_CONTEXT_WINDOW_MAX, "Context window"),
+    { ok: true, value: 200_000 },
+  );
+  assert.equal(
+    parseOptionalTokenLimit("128.5", MODEL_CONTEXT_WINDOW_MIN, MODEL_CONTEXT_WINDOW_MAX, "Context window").ok,
+    false,
+  );
+  assert.equal(
+    parseOptionalTokenLimit("512", MODEL_CONTEXT_WINDOW_MIN, MODEL_CONTEXT_WINDOW_MAX, "Context window").ok,
+    false,
+  );
+  assert.equal(
+    parseOptionalTokenLimit("128", MODEL_MAX_TOKENS_MIN, MODEL_MAX_TOKENS_MAX, "Max output tokens").ok,
+    false,
+  );
+});
+

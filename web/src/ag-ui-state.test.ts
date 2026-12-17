@@ -633,3 +633,28 @@ test("SessionUiState.hydrated starts false and becomes true on STATE_SNAPSHOT or
   const afterRunStart = applyAgUiEvent(initial, { type: "RUN_STARTED" });
   assert.equal(afterRunStart.hydrated, true);
 });
+
+test("applyAgUiEvent updates recovering cleanly on operation_unknown, recovery_state_changed, and RUN_FINISHED", () => {
+  let state = createInitialSessionState("s-rec-live");
+  // Malformed recovery_state_changed does not mutate or flip hydrated
+  const malformed = applyAgUiEvent(state, { type: "CUSTOM", name: "recovery_state_changed", value: {} });
+  assert.equal(malformed, state);
+  assert.equal(malformed.hydrated, false);
+
+  state = applyAgUiEvent(state, { type: "CUSTOM", name: "operation_unknown", value: { operationRef: "op-1" } });
+  assert.equal(state.recovering, true);
+  // Redundant operation_unknown preserves state identity
+  assert.equal(applyAgUiEvent(state, { type: "CUSTOM", name: "operation_unknown", value: {} }), state);
+
+  // RUN_FINISHED with recovering: false clears recovering
+  state = applyAgUiEvent(state, { type: "RUN_FINISHED", recovering: false });
+  assert.equal(state.recovering, false);
+  assert.equal(state.isRunning, false);
+
+  // recovery_state_changed toggles recovering cleanly
+  state = applyAgUiEvent(state, { type: "CUSTOM", name: "recovery_state_changed", value: { recovering: true } });
+  assert.equal(state.recovering, true);
+  state = applyAgUiEvent(state, { type: "CUSTOM", name: "recovery_state_changed", value: { recovering: false } });
+  assert.equal(state.recovering, false);
+});
+

@@ -13,6 +13,10 @@ export interface BuiltinProviderManagementInfo {
 export interface CustomProviderModelInput {
   id: string;
   name?: string;
+  reasoning?: boolean;
+  input?: ("text" | "image")[];
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 export interface CustomProviderInput {
@@ -54,6 +58,28 @@ export interface CustomProviderSummary {
 export const MAX_CUSTOM_MODELS = 200;
 export const MAX_DISCOVERY_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const DISCOVERY_TIMEOUT_MS = 10_000;
+export const MIN_CONTEXT_WINDOW = 1024;
+export const MAX_CONTEXT_WINDOW = 10_000_000;
+export const MIN_MAX_TOKENS = 256;
+export const MAX_MAX_TOKENS = 1_000_000;
+
+export function isValidContextWindow(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_CONTEXT_WINDOW &&
+    value <= MAX_CONTEXT_WINDOW
+  );
+}
+
+export function isValidMaxTokens(value: unknown): value is number {
+  return (
+    typeof value === "number" &&
+    Number.isSafeInteger(value) &&
+    value >= MIN_MAX_TOKENS &&
+    value <= MAX_MAX_TOKENS
+  );
+}
 
 const FORBIDDEN_PROVIDER_IDS = new Set(["__proto__", "constructor", "prototype"]);
 const SUPPORTED_CUSTOM_API_SET = new Set<string>(SUPPORTED_CUSTOM_APIS);
@@ -191,6 +217,10 @@ function parseDiscoveredModels(api: string, payload: unknown): CustomProviderDis
   for (const item of rawItems) {
     let rawId: unknown;
     let rawName: unknown;
+    let discoveredReasoning: boolean | undefined;
+    let discoveredInput: ("text" | "image")[] | undefined;
+    let discoveredContextWindow: number | undefined;
+    let discoveredMaxTokens: number | undefined;
     if (typeof item === "string") {
       rawId = item;
     } else if (item && typeof item === "object" && !Array.isArray(item)) {
@@ -201,6 +231,55 @@ function parseDiscoveredModels(api: string, payload: unknown): CustomProviderDis
       } else {
         rawId = rec.id ?? rec.model ?? rec.name;
         rawName = rec.display_name ?? rec.displayName ?? rec.name;
+      }
+      if (
+        rec.reasoning === true ||
+        (Array.isArray(rec.supported_parameters) &&
+          rec.supported_parameters.some((param) => param === "reasoning" || param === "include_reasoning"))
+      ) {
+        discoveredReasoning = true;
+      }
+      const arch = rec.architecture && typeof rec.architecture === "object" && !Array.isArray(rec.architecture)
+        ? (rec.architecture as Record<string, unknown>)
+        : undefined;
+      if (
+        (Array.isArray(rec.input) && rec.input.includes("image")) ||
+        (arch && Array.isArray(arch.input_modalities) && arch.input_modalities.includes("image"))
+      ) {
+        discoveredInput = ["text", "image"];
+      }
+      const topProvider =
+        rec.top_provider && typeof rec.top_provider === "object" && !Array.isArray(rec.top_provider)
+          ? (rec.top_provider as Record<string, unknown>)
+          : undefined;
+      for (const candidate of [
+        rec.context_length,
+        rec.context_window,
+        rec.inputTokenLimit,
+        topProvider?.context_length,
+      ]) {
+        if (isValidContextWindow(candidate)) {
+          discoveredContextWindow = candidate;
+          break;
+        }
+      }
+      for (const candidate of [
+        rec.max_completion_tokens,
+        rec.max_output_tokens,
+        rec.outputTokenLimit,
+        topProvider?.max_completion_tokens,
+      ]) {
+        if (isValidMaxTokens(candidate)) {
+          discoveredMaxTokens = candidate;
+          break;
+        }
+      }
+      if (
+        discoveredContextWindow !== undefined &&
+        discoveredMaxTokens !== undefined &&
+        discoveredMaxTokens > discoveredContextWindow
+      ) {
+        discoveredMaxTokens = undefined;
       }
     } else {
       continue;
@@ -236,7 +315,14 @@ function parseDiscoveredModels(api: string, payload: unknown): CustomProviderDis
         name = trimmedName;
       }
     }
-    models.push(name ? { id: candidateId, name } : { id: candidateId });
+    models.push({
+      id: candidateId,
+      ...(name ? { name } : {}),
+      ...(discoveredReasoning !== undefined ? { reasoning: discoveredReasoning } : {}),
+      ...(discoveredInput ? { input: discoveredInput } : {}),
+      ...(discoveredContextWindow !== undefined ? { contextWindow: discoveredContextWindow } : {}),
+      ...(discoveredMaxTokens !== undefined ? { maxTokens: discoveredMaxTokens } : {}),
+    });
   }
 
   if (models.length === 0) {
@@ -349,7 +435,46 @@ function validateCustomModels(raw: unknown): CustomProviderModelInput[] | undefi
       if (trimmedName.length > 256 || CONTROL_CHAR_RE.test(trimmedName)) return undefined;
       if (trimmedName) name = trimmedName;
     }
-    out.push(name ? { id, name } : { id });
+    const rawReasoning = (item as Record<string, unknown>).reasoning;
+    let reasoning: boolean | undefined;
+    if (rawReasoning !== undefined) {
+      if (typeof rawReasoning !== "boolean") return undefined;
+      reasoning = rawReasoning;
+    }
+    const rawInput = (item as Record<string, unknown>).input;
+    let input: ("text" | "image")[] | undefined;
+    if (rawInput !== undefined) {
+      if (!Array.isArray(rawInput) || rawInput.length === 0 || rawInput.length > 8) return undefined;
+      const deduped: ("text" | "image")[] = [];
+      for (const modality of rawInput) {
+        if (modality !== "text" && modality !== "image") return undefined;
+        if (!deduped.includes(modality)) deduped.push(modality);
+      }
+      input = deduped;
+    }
+    const rawContextWindow = (item as Record<string, unknown>).contextWindow;
+    let contextWindow: number | undefined;
+    if (rawContextWindow !== undefined) {
+      if (!isValidContextWindow(rawContextWindow)) return undefined;
+      contextWindow = rawContextWindow;
+    }
+    const rawMaxTokens = (item as Record<string, unknown>).maxTokens;
+    let maxTokens: number | undefined;
+    if (rawMaxTokens !== undefined) {
+      if (!isValidMaxTokens(rawMaxTokens)) return undefined;
+      maxTokens = rawMaxTokens;
+    }
+    if (contextWindow !== undefined && maxTokens !== undefined && maxTokens > contextWindow) {
+      return undefined;
+    }
+    out.push({
+      id,
+      ...(name ? { name } : {}),
+      ...(reasoning !== undefined ? { reasoning } : {}),
+      ...(input ? { input } : {}),
+      ...(contextWindow !== undefined ? { contextWindow } : {}),
+      ...(maxTokens !== undefined ? { maxTokens } : {}),
+    });
   }
   return out;
 }

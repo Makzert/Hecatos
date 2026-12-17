@@ -164,3 +164,102 @@ test("os-lock AbortSignal cancels waiting lock acquisition cleanly", async (t) =
   }
 });
 
+test("createPiAiLlmProvider inherits built-in capabilities for custom providers while respecting explicit overrides and API boundaries", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-custom-cap-inherit-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const store = new FileCredentialStore(join(dir, "auth.json"));
+  await store.modify("relay-openai", async () => ({ type: "api_key", key: "sk-test" }));
+  await store.modify("relay-google", async () => ({ type: "api_key", key: "sk-test" }));
+
+  // Discover a built-in google-generative-ai model with thinkingLevelMap that has no openai-completions entry
+  const baseline = await createPiAiLlmProvider({ agentDir: dir, credentials: store });
+  const allBuiltin = baseline.listModels();
+  const googleWithMap = allBuiltin.find(
+    (m) =>
+      m.api === "google-generative-ai" &&
+      Boolean((m as any).thinkingLevelMap) &&
+      !allBuiltin.some(
+        (other) =>
+          other.api === "openai-completions" &&
+          (other.id.toLowerCase() === m.id.toLowerCase() ||
+            other.id.toLowerCase().endsWith(`/${m.id.toLowerCase()}`)),
+      ),
+  );
+  assert.ok(googleWithMap, "expected at least one built-in google-generative-ai model with thinkingLevelMap");
+
+  await writeFile(
+    join(dir, "models.json"),
+    JSON.stringify({
+      providers: {
+        "relay-openai": {
+          api: "openai-completions",
+          baseUrl: "https://relay.example.com/v1",
+          models: [
+            { id: "deepseek-flash" },
+            { id: "anthropic/claude-sonnet-4-6" },
+            { id: "gpt-5.4", reasoning: false },
+            { id: "my-custom-reasoner", reasoning: true, input: ["text", "image"] },
+            { id: "trailing-slash/" },
+            { id: null },
+            { id: googleWithMap.id },
+          ],
+        },
+        "relay-google": {
+          api: "google-generative-ai",
+          baseUrl: "https://google-relay.example.com/v1beta",
+          models: [{ id: googleWithMap.id }],
+        },
+      },
+    }),
+    "utf8",
+  );
+
+  const provider = await createPiAiLlmProvider({ agentDir: dir, credentials: store });
+
+  // Exact match inherits reasoning + contextWindow
+  const dsFlash = provider.getModel("relay-openai", "deepseek-flash");
+  assert.ok(dsFlash);
+  assert.equal(dsFlash.reasoning, true);
+  assert.ok(provider.getSupportedThinkingLevels(dsFlash).length > 1);
+
+  // Vendor-prefixed suffix match inherits reasoning + vision
+  const claude = provider.getModel("relay-openai", "anthropic/claude-sonnet-4-6");
+  assert.ok(claude);
+  assert.equal(claude.reasoning, true);
+  assert.equal(claude.input.includes("image"), true);
+  assert.ok(provider.getSupportedThinkingLevels(claude).length > 1);
+
+  // Explicit reasoning: false overrides built-in inference and suppresses thinking levels
+  const gptOff = provider.getModel("relay-openai", "gpt-5.4");
+  assert.ok(gptOff);
+  assert.equal(gptOff.reasoning, false);
+  assert.equal((gptOff as any).thinkingLevelMap, undefined);
+  assert.deepEqual(provider.getSupportedThinkingLevels(gptOff), ["off"]);
+
+  // Explicit reasoning: true and input on unknown model
+  const customReasoner = provider.getModel("relay-openai", "my-custom-reasoner");
+  assert.ok(customReasoner);
+  assert.equal(customReasoner.reasoning, true);
+  assert.deepEqual(customReasoner.input, ["text", "image"]);
+  assert.ok(provider.getSupportedThinkingLevels(customReasoner).length > 1);
+
+  // Unknown and trailing-slash IDs fall back safely
+  const trailing = provider.getModel("relay-openai", "trailing-slash/");
+  assert.ok(trailing);
+  assert.equal(trailing.reasoning, false);
+  assert.deepEqual(trailing.input, ["text"]);
+  assert.equal(trailing.contextWindow, 128_000);
+  assert.equal(trailing.maxTokens, 16_384);
+
+  // Cross-API thinkingLevelMap isolation: google-generative-ai map is NOT copied to openai-completions,
+  // while same-API custom google-generative-ai provider DOES inherit it.
+  const crossApi = provider.getModel("relay-openai", googleWithMap.id);
+  assert.ok(crossApi);
+  assert.equal((crossApi as any).thinkingLevelMap, undefined);
+
+  const sameApi = provider.getModel("relay-google", googleWithMap.id);
+  assert.ok(sameApi);
+  assert.deepEqual((sameApi as any).thinkingLevelMap, (googleWithMap as any).thinkingLevelMap);
+});
+
+

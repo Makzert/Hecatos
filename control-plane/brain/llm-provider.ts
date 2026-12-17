@@ -20,7 +20,7 @@ import {
   type ProviderStreams,
   type ThinkingLevel,
 } from "@earendil-works/pi-ai";
-import { builtinModels } from "@earendil-works/pi-ai/providers/all";
+import { builtinModels, builtinProviders } from "@earendil-works/pi-ai/providers/all";
 import { anthropicMessagesApi } from "@earendil-works/pi-ai/api/anthropic-messages.lazy";
 import { azureOpenAIResponsesApi } from "@earendil-works/pi-ai/api/azure-openai-responses.lazy";
 import { bedrockConverseStreamApi } from "@earendil-works/pi-ai/api/bedrock-converse-stream.lazy";
@@ -140,6 +140,79 @@ function stringHeaders(headers: ProviderHeaders | undefined): Record<string, str
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+interface BuiltinCapEntry {
+  api: Api;
+  reasoning: boolean;
+  input: ("text" | "image")[];
+  contextWindow: number;
+  maxTokens: number;
+  thinkingLevelMap?: Record<string, any>;
+}
+
+interface BuiltinCapIndex {
+  byKeyAndApi: Map<string, BuiltinCapEntry>;
+  byKeyAny: Map<string, BuiltinCapEntry>;
+}
+
+let builtinCapIndex: BuiltinCapIndex | undefined;
+
+function getBuiltinCapIndex(): BuiltinCapIndex {
+  if (builtinCapIndex) return builtinCapIndex;
+  const byKeyAndApi = new Map<string, BuiltinCapEntry>();
+  const byKeyAny = new Map<string, BuiltinCapEntry>();
+
+  const register = (key: string, entry: BuiltinCapEntry): void => {
+    if (!key) return;
+    const apiKey = `${key}\0${entry.api}`;
+    const existingApi = byKeyAndApi.get(apiKey);
+    if (!existingApi || (!existingApi.reasoning && entry.reasoning)) {
+      byKeyAndApi.set(apiKey, entry);
+    }
+    const existingAny = byKeyAny.get(key);
+    if (!existingAny || (!existingAny.reasoning && entry.reasoning)) {
+      byKeyAny.set(key, entry);
+    }
+  };
+
+  for (const provider of builtinProviders()) {
+    for (const model of provider.getModels()) {
+      const entry: BuiltinCapEntry = {
+        api: model.api,
+        reasoning: Boolean(model.reasoning),
+        input: Array.isArray(model.input) && model.input.length > 0 ? [...model.input] : ["text"],
+        contextWindow: model.contextWindow,
+        maxTokens: model.maxTokens,
+        ...((model as any).thinkingLevelMap ? { thinkingLevelMap: { ...(model as any).thinkingLevelMap } } : {}),
+      };
+      const exactKey = model.id.trim().toLowerCase();
+      register(exactKey, entry);
+      const slashIdx = exactKey.lastIndexOf("/");
+      if (slashIdx >= 0 && slashIdx + 1 < exactKey.length) {
+        register(exactKey.slice(slashIdx + 1), entry);
+      }
+    }
+  }
+
+  builtinCapIndex = { byKeyAndApi, byKeyAny };
+  return builtinCapIndex;
+}
+
+function lookupBuiltinModelCapabilities(modelId: string, api: Api): BuiltinCapEntry | undefined {
+  if (typeof modelId !== "string") return undefined;
+  const normalized = modelId.trim().toLowerCase();
+  if (!normalized) return undefined;
+  const index = getBuiltinCapIndex();
+  const slashIdx = normalized.lastIndexOf("/");
+  const suffix = slashIdx >= 0 && slashIdx + 1 < normalized.length ? normalized.slice(slashIdx + 1) : "";
+
+  return (
+    index.byKeyAndApi.get(`${normalized}\0${api}`) ??
+    (suffix ? index.byKeyAndApi.get(`${suffix}\0${api}`) : undefined) ??
+    index.byKeyAny.get(normalized) ??
+    (suffix ? index.byKeyAny.get(suffix) : undefined)
+  );
+}
+
 function normalizeCustomModel(providerId: string, providerCfg: CustomProviderConfig, item: CustomModelConfig): Model<Api> {
   const api = (item.api ?? providerCfg.api ?? "openai-completions") as Api;
   const baseUrl = item.baseUrl ?? providerCfg.baseUrl ?? "";
@@ -148,20 +221,46 @@ function normalizeCustomModel(providerId: string, providerCfg: CustomProviderCon
       ? { ...(stringHeaders(providerCfg.headers) ?? {}), ...(stringHeaders(item.headers) ?? {}) }
       : undefined;
   const headers = mergedHeaders && Object.keys(mergedHeaders).length > 0 ? mergedHeaders : undefined;
+  const inferred = lookupBuiltinModelCapabilities(item.id, api);
+  const reasoning = item.reasoning !== undefined ? Boolean(item.reasoning) : Boolean(inferred?.reasoning);
+  const input: ("text" | "image")[] =
+    Array.isArray(item.input) && item.input.length > 0
+      ? [...item.input]
+      : inferred && inferred.input.length > 0
+        ? [...inferred.input]
+        : ["text"];
+  const contextWindow =
+    Number.isFinite(item.contextWindow) && Number(item.contextWindow) > 0
+      ? Number(item.contextWindow)
+      : inferred && Number.isFinite(inferred.contextWindow) && inferred.contextWindow > 0
+        ? inferred.contextWindow
+        : 128_000;
+  const maxTokens =
+    Number.isFinite(item.maxTokens) && Number(item.maxTokens) > 0
+      ? Number(item.maxTokens)
+      : inferred && Number.isFinite(inferred.maxTokens) && inferred.maxTokens > 0
+        ? inferred.maxTokens
+        : 16_384;
+  const thinkingLevelMap = item.thinkingLevelMap
+    ? item.thinkingLevelMap
+    : reasoning && inferred && inferred.api === api && inferred.thinkingLevelMap
+      ? { ...inferred.thinkingLevelMap }
+      : undefined;
+
   return {
     id: item.id,
     name: item.name ?? item.id,
     api,
     provider: providerId,
     baseUrl,
-    reasoning: Boolean(item.reasoning),
-    input: Array.isArray(item.input) && item.input.length > 0 ? item.input : ["text"],
+    reasoning,
+    input,
     cost: item.cost ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
-    contextWindow: Number.isFinite(item.contextWindow) && Number(item.contextWindow) > 0 ? Number(item.contextWindow) : 128_000,
-    maxTokens: Number.isFinite(item.maxTokens) && Number(item.maxTokens) > 0 ? Number(item.maxTokens) : 16_384,
+    contextWindow,
+    maxTokens,
     ...(headers ? { headers } : {}),
     ...(item.compat ? { compat: item.compat as any } : {}),
-    ...(item.thinkingLevelMap ? { thinkingLevelMap: item.thinkingLevelMap as any } : {}),
+    ...(thinkingLevelMap ? { thinkingLevelMap: thinkingLevelMap as any } : {}),
   };
 }
 

@@ -461,17 +461,30 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
     }
     return state;
   }
+  if (ev.type === "CUSTOM" && ev.name === "operation_unknown") {
+    return state.recovering ? state : { ...state, recovering: true };
+  }
+
+  if (ev.type === "CUSTOM" && ev.name === "recovery_state_changed") {
+    if (typeof ev.value?.recovering !== "boolean") return state;
+    return state.recovering === ev.value.recovering
+      ? state
+      : { ...state, recovering: ev.value.recovering };
+  }
+
   if (ev.type === "RUN_STARTED") {
     return {
       ...state,
       isRunning: true,
+      streamingMessage: undefined,
+      liveToolPartials: {},
       lastError: undefined,
     };
   }
 
   if (ev.type === "THINKING_TEXT_MESSAGE_START") {
     const cur = state.streamingMessage ?? {
-      id: ev.messageId || `stream-${Date.now()}`,
+      id: allocateStreamingMessageId(state, ev.messageId),
       role: "assistant" as const,
       text: "",
       thinking: "",
@@ -673,6 +686,7 @@ function applyLiveAgUiEvent(state: SessionUiState, ev: any): SessionUiState {
     return {
       ...state,
       isRunning: false,
+      ...(typeof ev.recovering === "boolean" ? { recovering: ev.recovering } : {}),
       streamingMessage: undefined,
       liveToolPartials: {},
     };

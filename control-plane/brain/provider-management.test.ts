@@ -726,3 +726,242 @@ test("dispatchProviderRoute and HostCredentialsController handle auto-discovery 
     await rm(dir, { recursive: true, force: true });
   }
 });
+
+test("model discovery parses Layer-1 capabilities, validates reasoning/input, and refresh preserves explicit overrides", async () => {
+  // Layer-1 capability extraction from OpenRouter/OpenAI-style metadata
+  const discovered = await discoverProviderModels({
+    api: "openai-completions",
+    baseUrl: "https://openrouter.example.com/v1",
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "openrouter/r1",
+              name: "R1",
+              supported_parameters: ["temperature", "reasoning"],
+              architecture: { input_modalities: ["text", "image"] },
+            },
+            {
+              id: "openrouter/think-flag",
+              reasoning: true,
+              input: ["text", "image"],
+            },
+            {
+              id: "openrouter/plain",
+              reasoning: false,
+              architecture: "not-an-object",
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.deepEqual(discovered.models, [
+    { id: "openrouter/r1", name: "R1", reasoning: true, input: ["text", "image"] },
+    { id: "openrouter/think-flag", reasoning: true, input: ["text", "image"] },
+    // reasoning: false from upstream is left undefined so Layer-2 builtin inference can still apply
+    { id: "openrouter/plain" },
+  ]);
+
+  // Validation rejects invalid reasoning/input and deduplicates valid input
+  const badReasoning = await dispatchProviderRoute("POST", "/providers/custom", {
+    saveCustomProvider: async () => ({ models: [] }),
+  }, {
+    providerId: "cap-val",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1", reasoning: "yes" }],
+  });
+  assert.equal(badReasoning?.status, 400);
+  assert.deepEqual(badReasoning?.body, { error: "invalid_models" });
+
+  const badInputModality = await dispatchProviderRoute("POST", "/providers/custom", {
+    saveCustomProvider: async () => ({ models: [] }),
+  }, {
+    providerId: "cap-val",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1", input: ["text", "audio"] }],
+  });
+  assert.equal(badInputModality?.status, 400);
+  assert.deepEqual(badInputModality?.body, { error: "invalid_models" });
+
+  const emptyInput = await dispatchProviderRoute("POST", "/providers/custom", {
+    saveCustomProvider: async () => ({ models: [] }),
+  }, {
+    providerId: "cap-val",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1", input: [] }],
+  });
+  assert.equal(emptyInput?.status, 400);
+  assert.deepEqual(emptyInput?.body, { error: "invalid_models" });
+
+  let receivedModels: unknown;
+  const goodCaps = await dispatchProviderRoute("POST", "/providers/custom", {
+    saveCustomProvider: async (input) => {
+      receivedModels = input.models;
+      return { models: input.models };
+    },
+  }, {
+    providerId: "cap-val",
+    api: "openai-completions",
+    baseUrl: "https://api.example.com/v1",
+    models: [{ id: "m1", reasoning: false, input: ["text", "image", "text"] }],
+  });
+  assert.equal(goodCaps?.status, 200);
+  assert.deepEqual(receivedModels, [{ id: "m1", reasoning: false, input: ["text", "image"] }]);
+
+  // Persistence + refresh merges and preserves explicit reasoning: false and input overrides
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-cap-persist-"));
+  const ctrl = new HostCredentialsController({
+    options: { agentDir: dir, store: {} } as any,
+    runtime: { observedRemoteLeader: false } as any,
+    agentDir: dir,
+    sessions: new Map(),
+    isStopped: () => false,
+    getIncarnationEpoch: () => 0,
+    report: () => {},
+  });
+  try {
+    await ctrl.saveCustomProvider({
+      providerId: "cap-local",
+      name: "Cap Local",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      models: [
+        { id: "deepseek-reasoner", reasoning: false, input: ["text"] },
+        { id: "custom-vision", reasoning: true, input: ["text", "image"] },
+      ],
+    });
+    const listed = await ctrl.listCustomProviders();
+    assert.deepEqual(listed[0].models, [
+      { id: "deepseek-reasoner", reasoning: false, input: ["text"] },
+      { id: "custom-vision", reasoning: true, input: ["text", "image"] },
+    ]);
+
+    const refreshed = await ctrl.refreshCustomProviderModels("cap-local", undefined, async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            { id: "deepseek-reasoner", supported_parameters: ["reasoning"], architecture: { input_modalities: ["text", "image"] } },
+            { id: "custom-vision" },
+            { id: "brand-new", reasoning: true },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    const expectedMerged = [
+      { id: "deepseek-reasoner", reasoning: false, input: ["text"] },
+      { id: "custom-vision", reasoning: true, input: ["text", "image"] },
+      { id: "brand-new", reasoning: true },
+    ];
+    assert.deepEqual(refreshed.models, expectedMerged);
+    const afterRefresh = await ctrl.listCustomProviders();
+    assert.deepEqual(afterRefresh[0].models, expectedMerged);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("model contextWindow and maxTokens discovery, cross-field validation, persistence, and refresh conflict resolution", async () => {
+  // Discovery iterates candidates (ignoring invalid 0/out-of-range) and drops maxTokens > contextWindow
+  const discovered = await discoverProviderModels({
+    api: "openai-completions",
+    baseUrl: "https://openrouter.example.com/v1",
+    fetchFn: async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            {
+              id: "or/long-ctx",
+              context_length: 0,
+              top_provider: { context_length: 200_000, max_completion_tokens: 32_768 },
+            },
+            {
+              id: "or/swapped",
+              context_length: 8192,
+              max_completion_tokens: 16_384,
+            },
+          ],
+        }),
+        { status: 200 },
+      ),
+  });
+  assert.deepEqual(discovered.models, [
+    { id: "or/long-ctx", contextWindow: 200_000, maxTokens: 32_768 },
+    { id: "or/swapped", contextWindow: 8192 },
+  ]);
+
+  // Validation rejects out-of-range, non-integer, and maxTokens > contextWindow
+  for (const badModel of [
+    { id: "m1", contextWindow: 512 },
+    { id: "m1", contextWindow: 128_000.5 },
+    { id: "m1", maxTokens: 100 },
+    { id: "m1", contextWindow: 8192, maxTokens: 16_384 },
+  ]) {
+    const res = await dispatchProviderRoute("POST", "/providers/custom", {
+      saveCustomProvider: async () => ({ models: [] }),
+    }, {
+      providerId: "ctx-val",
+      api: "openai-completions",
+      baseUrl: "https://api.example.com/v1",
+      models: [badModel],
+    });
+    assert.equal(res?.status, 400);
+    assert.deepEqual(res?.body, { error: "invalid_models" });
+  }
+
+  // Persistence + refresh preserves user overrides and resolves cross-field conflicts in favor of explicit override
+  const dir = await mkdtemp(join(tmpdir(), "hecatos-ctx-persist-"));
+  const ctrl = new HostCredentialsController({
+    options: { agentDir: dir, store: {} } as any,
+    runtime: { observedRemoteLeader: false } as any,
+    agentDir: dir,
+    sessions: new Map(),
+    isStopped: () => false,
+    getIncarnationEpoch: () => 0,
+    report: () => {},
+  });
+  try {
+    await ctrl.saveCustomProvider({
+      providerId: "ctx-local",
+      api: "openai-completions",
+      baseUrl: "http://127.0.0.1:8080/v1",
+      models: [
+        { id: "m-custom-ctx", contextWindow: 8192 },
+        { id: "m-both", contextWindow: 256_000, maxTokens: 32_768 },
+      ],
+    });
+    const listed = await ctrl.listCustomProviders();
+    assert.deepEqual(listed[0].models, [
+      { id: "m-custom-ctx", contextWindow: 8192 },
+      { id: "m-both", contextWindow: 256_000, maxTokens: 32_768 },
+    ]);
+
+    const refreshed = await ctrl.refreshCustomProviderModels("ctx-local", undefined, async () =>
+      new Response(
+        JSON.stringify({
+          data: [
+            // Upstream max_completion_tokens (16384) > user's explicit contextWindow (8192) -> drop upstream maxTokens
+            { id: "m-custom-ctx", context_length: 128_000, max_completion_tokens: 16_384 },
+            { id: "m-both", context_length: 64_000, max_completion_tokens: 4096 },
+            { id: "m-fresh", context_length: 1_000_000, max_completion_tokens: 65_536 },
+          ],
+        }),
+        { status: 200 },
+      ),
+    );
+    const expected = [
+      { id: "m-custom-ctx", contextWindow: 8192 },
+      { id: "m-both", contextWindow: 256_000, maxTokens: 32_768 },
+      { id: "m-fresh", contextWindow: 1_000_000, maxTokens: 65_536 },
+    ];
+    assert.deepEqual(refreshed.models, expected);
+    assert.deepEqual((await ctrl.listCustomProviders())[0].models, expected);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});

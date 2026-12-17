@@ -33,6 +33,10 @@ export interface BrainModelInfo {
   provider: string;
   id: string;
   name: string;
+  reasoning?: boolean;
+  vision?: boolean;
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 export type BrainInputLane = "steer" | "followUp";
@@ -74,6 +78,10 @@ export interface BrainProviderPreset {
 export interface CustomProviderModelEntry {
   id: string;
   name?: string;
+  reasoning?: boolean;
+  input?: ("text" | "image")[];
+  contextWindow?: number;
+  maxTokens?: number;
 }
 
 export interface CustomProviderDraftInput {
@@ -234,6 +242,14 @@ export interface CustomProviderDiscoveryDirectInput {
   baseUrl: string;
   apiKey?: string;
 }
+
+export interface CustomProviderDiscoveryByIdInput {
+  providerId: string;
+}
+
+export type CustomProviderDiscoveryInput =
+  | CustomProviderDiscoveryDirectInput
+  | CustomProviderDiscoveryByIdInput;
 
 export interface CustomProviderDiscoveryResult {
   models: CustomProviderModelEntry[];
@@ -588,6 +604,21 @@ export class WebBrainClient {
     await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/abort`, {});
   }
 
+  async resumeSession(sessionId: string): Promise<void> {
+    await this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/resume`, {});
+  }
+
+  async dismissSessionRecovery(sessionId: string): Promise<{ dismissed: number }> {
+    const result = await this.jsonRequest<{ dismissed?: unknown }>(
+      `/sessions/${encodeURIComponent(sessionId)}/dismiss-recovery`,
+      {},
+    );
+    if (typeof result?.dismissed !== "number" || !Number.isFinite(result.dismissed)) {
+      throw new Error("Recovery dismissal acknowledgment is missing");
+    }
+    return { dismissed: result.dismissed };
+  }
+
   async clearQueue(sessionId: string, operationId: string): Promise<{ steering: string[]; followUp: string[] }> {
     const result = await this.jsonRequest<{ steering?: string[]; followUp?: string[] }>(
       `/sessions/${encodeURIComponent(sessionId)}/clear-queue`,
@@ -661,7 +692,7 @@ export class WebBrainClient {
   }
 
   async discoverCustomProviderModels(
-    input: CustomProviderDiscoveryDirectInput,
+    input: CustomProviderDiscoveryInput,
     signal?: AbortSignal,
   ): Promise<CustomProviderDiscoveryResult> {
     const result = await this.jsonRequest<CustomProviderDiscoveryResult>(

@@ -1,11 +1,12 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { ChevronLeft, ChevronRight, Globe, KeyRound, Moon, Plus, RefreshCw, Search, SlidersHorizontal, Sun, X } from "lucide-react";
+import { Brain, Check, ChevronDown, ChevronLeft, ChevronRight, Eye, Globe, KeyRound, Minus, Moon, Plus, RefreshCw, Search, Settings2, SlidersHorizontal, Sun, X } from "lucide-react";
 import type {
   BrainCatalog,
+  BrainModelInfo,
   BrainProviderStatus,
   BrainProviders,
-  CustomProviderDiscoveryDirectInput,
+  CustomProviderDiscoveryInput,
   CustomProviderDiscoveryResult,
   CustomProviderDraftInput,
   CustomProviderModelEntry,
@@ -14,16 +15,40 @@ import type { ConnectionState } from "../conn-status.ts";
 import {
   filterProviderEntries,
   formatProviderMutationError,
+  formatTokenCount,
+  groupModelsByFamily,
   isDiscoveryFallbackError,
   isProviderConfigured,
   isProviderEnabled,
+  MODEL_CONTEXT_WINDOW_MAX,
+  MODEL_CONTEXT_WINDOW_MIN,
+  MODEL_MAX_TOKENS_MAX,
+  MODEL_MAX_TOKENS_MIN,
   parseCustomModelList,
+  parseOptionalTokenLimit,
   shouldRestoreSettingsOpener,
   validateCustomBaseUrl,
   WELCOME_BG_OPTIONS,
   type ConnectionDraft,
   type WelcomeBgPattern,
 } from "../settings-menu.ts";
+
+const CONTEXT_WINDOW_PRESETS: readonly { label: string; value: number }[] = [
+  { label: "32K", value: 32_768 },
+  { label: "64K", value: 65_536 },
+  { label: "128K", value: 128_000 },
+  { label: "200K", value: 200_000 },
+  { label: "256K", value: 256_000 },
+  { label: "1M", value: 1_000_000 },
+];
+
+const MAX_TOKENS_PRESETS: readonly { label: string; value: number }[] = [
+  { label: "4K", value: 4096 },
+  { label: "8K", value: 8192 },
+  { label: "16K", value: 16_384 },
+  { label: "32K", value: 32_768 },
+  { label: "64K", value: 65_536 },
+];
 
 export type AllSettingsSection = "general" | "connection" | "providers";
 type CreateTab = "preset" | "custom";
@@ -36,7 +61,13 @@ type BusyAction =
   | "create_custom"
   | "delete_custom"
   | "fetch_models"
-  | "refresh_models";
+  | "refresh_models"
+  | "manage_fetch"
+  | "manage_save"
+  | "add_model"
+  | "edit_model"
+  | "remove_model"
+  | "toggle_model_cap";
 
 function canFocusOpener(opener: HTMLButtonElement | null): boolean {
   const openerRect = opener?.getBoundingClientRect();
@@ -82,7 +113,7 @@ export interface ProviderSettingsDialogProps {
   onSaveCustomProvider: (input: CustomProviderDraftInput, signal: AbortSignal) => Promise<void>;
   onDeleteCustomProvider: (providerId: string, signal: AbortSignal) => Promise<void>;
   onDiscoverCustomProviderModels: (
-    input: CustomProviderDiscoveryDirectInput,
+    input: CustomProviderDiscoveryInput,
     signal: AbortSignal,
   ) => Promise<CustomProviderDiscoveryResult>;
   onRefreshCustomProviderModels: (
@@ -163,7 +194,41 @@ export function ProviderSettingsDialog({
     | { kind: "close" }
     | { kind: "exit-create" }
     | { kind: "select-provider"; providerId: string }
+    | { kind: "close-model-panel" }
   >(null);
+
+  // Cherry Studio-style model management state
+  const [modelSearch, setModelSearch] = useState("");
+  const [familyOverrides, setFamilyOverrides] = useState<Record<string, boolean>>({});
+  const [addingModel, setAddingModel] = useState(false);
+  const [newModelId, setNewModelId] = useState("");
+  const [newModelName, setNewModelName] = useState("");
+  const [newModelContextWindow, setNewModelContextWindow] = useState("");
+  const [newModelMaxTokens, setNewModelMaxTokens] = useState("");
+  const [newModelReasoning, setNewModelReasoning] = useState(false);
+  const [newModelVision, setNewModelVision] = useState(false);
+  const [addModelError, setAddModelError] = useState("");
+  const [editingModelId, setEditingModelId] = useState<string | null>(null);
+  const [editModelName, setEditModelName] = useState("");
+  const [editModelContextWindow, setEditModelContextWindow] = useState("");
+  const [editModelMaxTokens, setEditModelMaxTokens] = useState("");
+  const [editModelReasoning, setEditModelReasoning] = useState(false);
+  const [editModelVision, setEditModelVision] = useState(false);
+  const [editModelError, setEditModelError] = useState("");
+  const [editModelInitial, setEditModelInitial] = useState<{
+    name: string;
+    contextWindow: string;
+    maxTokens: string;
+    reasoning: boolean;
+    vision: boolean;
+  } | null>(null);
+  const [managingModels, setManagingModels] = useState(false);
+  const [manageSearch, setManageSearch] = useState("");
+  const [manageDiscovered, setManageDiscovered] = useState<CustomProviderModelEntry[] | null>(null);
+  const [manageTruncated, setManageTruncated] = useState(false);
+  const [manageError, setManageError] = useState("");
+  const [manageSelectedIds, setManageSelectedIds] = useState<Set<string>>(() => new Set());
+  const [manageFamilyOverrides, setManageFamilyOverrides] = useState<Record<string, boolean>>({});
 
   const hasUnsavedCreationDraft =
     creating &&
@@ -204,15 +269,140 @@ export function ProviderSettingsDialog({
   const customWritable = providers?.customProvidersWritable === true;
 
   const modelList = catalog?.modelList ?? [];
-  const providerModels = selectedProvider && selectedEnabled
-    ? modelList.filter((model) => model.provider === selectedProvider.providerId)
-    : [];
+  const providerModels = useMemo(
+    () =>
+      selectedProvider && selectedEnabled
+        ? modelList.filter((model) => model.provider === selectedProvider.providerId)
+        : [],
+    [modelList, selectedProvider, selectedEnabled],
+  );
+  const groupedProviderModels = useMemo(
+    () => groupModelsByFamily(providerModels, modelSearch),
+    [providerModels, modelSearch],
+  );
+  const defaultFamilyExpanded = groupedProviderModels.length <= 2 || providerModels.length <= 12;
+
+  const canMutateCustomModels = Boolean(
+    selectedProvider &&
+      selectedProvider.kind === "custom" &&
+      selectedEnabled &&
+      customWritable &&
+      selectedProvider.api &&
+      selectedProvider.baseUrl,
+  );
+  const customSavedModels = selectedProvider?.kind === "custom" ? (selectedProvider.models ?? []) : [];
+
+  const manageMergedModels = useMemo(() => {
+    if (!manageDiscovered) return [];
+    const seen = new Set<string>();
+    const merged: Array<CustomProviderModelEntry & { manualOnly?: boolean }> = [];
+    for (const item of manageDiscovered) {
+      if (seen.has(item.id)) continue;
+      seen.add(item.id);
+      merged.push(item);
+    }
+    for (const saved of customSavedModels) {
+      if (seen.has(saved.id)) continue;
+      seen.add(saved.id);
+      merged.push({ ...saved, manualOnly: true });
+    }
+    return merged;
+  }, [manageDiscovered, customSavedModels]);
+
+  const effectiveManageSelectedIds = useMemo(() => {
+    if (!manageDiscovered) return new Set<string>();
+    const validIds = new Set(manageMergedModels.map((m) => m.id));
+    const pruned = new Set<string>();
+    for (const id of manageSelectedIds) {
+      if (validIds.has(id)) pruned.add(id);
+    }
+    return pruned;
+  }, [manageDiscovered, manageMergedModels, manageSelectedIds]);
+
+  const manageDirty = useMemo(() => {
+    if (!managingModels || manageDiscovered === null || !selectedProvider) return false;
+    const savedIds = new Set(customSavedModels.map((m) => m.id));
+    if (savedIds.size !== effectiveManageSelectedIds.size) return true;
+    for (const id of effectiveManageSelectedIds) {
+      if (!savedIds.has(id)) return true;
+    }
+    return false;
+  }, [managingModels, manageDiscovered, selectedProvider, customSavedModels, effectiveManageSelectedIds]);
+
+  const editModelDirty = useMemo(() => {
+    if (!editingModelId || !editModelInitial) return false;
+    return (
+      editModelName.trim() !== editModelInitial.name.trim() ||
+      editModelContextWindow.trim() !== editModelInitial.contextWindow.trim() ||
+      editModelMaxTokens.trim() !== editModelInitial.maxTokens.trim() ||
+      editModelReasoning !== editModelInitial.reasoning ||
+      editModelVision !== editModelInitial.vision
+    );
+  }, [
+    editingModelId,
+    editModelInitial,
+    editModelName,
+    editModelContextWindow,
+    editModelMaxTokens,
+    editModelReasoning,
+    editModelVision,
+  ]);
+
+  const hasUnsavedModelDraft =
+    (addingModel &&
+      Boolean(
+        newModelId.trim() ||
+          newModelName.trim() ||
+          newModelContextWindow.trim() ||
+          newModelMaxTokens.trim(),
+      )) ||
+    (managingModels && manageDirty) ||
+    (editingModelId !== null && editModelDirty);
+
+  const groupedManageModels = useMemo(
+    () => groupModelsByFamily(manageMergedModels, manageSearch),
+    [manageMergedModels, manageSearch],
+  );
+  const defaultManageFamilyExpanded = groupedManageModels.length <= 2 || manageMergedModels.length <= 12;
+
   const defaultModel = catalog?.defaultModel ?? modelList[0];
   const currentModelAvailable = !catalog || !currentModel || modelList.some((model) => model.provider === currentModel.provider && model.id === currentModel.id);
 
   const clearDiscoveredModels = () => {
     setDiscoveredModels(null);
     setDiscoveredTruncated(false);
+  };
+
+  const resetInlineModelPanels = () => {
+    setAddingModel(false);
+    setNewModelId("");
+    setNewModelName("");
+    setNewModelContextWindow("");
+    setNewModelMaxTokens("");
+    setNewModelReasoning(false);
+    setNewModelVision(false);
+    setAddModelError("");
+    setEditingModelId(null);
+    setEditModelName("");
+    setEditModelContextWindow("");
+    setEditModelMaxTokens("");
+    setEditModelReasoning(false);
+    setEditModelVision(false);
+    setEditModelError("");
+    setEditModelInitial(null);
+    setManagingModels(false);
+    setManageSearch("");
+    setManageDiscovered(null);
+    setManageTruncated(false);
+    setManageError("");
+    setManageSelectedIds(new Set());
+    setManageFamilyOverrides({});
+  };
+
+  const resetModelManagementState = () => {
+    setModelSearch("");
+    setFamilyOverrides({});
+    resetInlineModelPanels();
   };
 
   const resetCreationState = () => {
@@ -280,6 +470,7 @@ export function ProviderSettingsDialog({
       setRefreshFeedback("");
       setMobileProviderDetailOpen(false);
       resetCreationState();
+      resetModelManagementState();
       return;
     }
 
@@ -293,6 +484,7 @@ export function ProviderSettingsDialog({
     setRefreshFeedback("");
     setMobileProviderDetailOpen(false);
     resetCreationState();
+    resetModelManagementState();
     void onLoadProviders(controller.signal);
 
     return () => {
@@ -316,6 +508,7 @@ export function ProviderSettingsDialog({
       setApiKey("");
       setConfirmAction(null);
       setRefreshFeedback("");
+      resetModelManagementState();
       if (search.trim()) setFeedback("");
       setSelectedProviderId(filteredProviders[0]?.providerId ?? null);
     }
@@ -340,8 +533,20 @@ export function ProviderSettingsDialog({
   }, [customApi, supportedApis]);
 
   useEffect(() => {
-    if (busy || !hasUnsavedCreationDraft) setPendingDiscardTarget(null);
-  }, [busy, hasUnsavedCreationDraft]);
+    if (busy || (!hasUnsavedCreationDraft && !hasUnsavedModelDraft)) setPendingDiscardTarget(null);
+  }, [busy, hasUnsavedCreationDraft, hasUnsavedModelDraft]);
+
+  useEffect(() => {
+    if (!canMutateCustomModels && !busy && (addingModel || managingModels || editingModelId !== null)) {
+      resetInlineModelPanels();
+    }
+  }, [canMutateCustomModels, busy, addingModel, managingModels, editingModelId]);
+
+  useEffect(() => {
+    if (editingModelId !== null && !busy && !customSavedModels.some((m) => m.id === editingModelId)) {
+      resetInlineModelPanels();
+    }
+  }, [editingModelId, busy, customSavedModels]);
 
   useEffect(() => {
     if (open && section === "providers" && !creating) {
@@ -365,6 +570,7 @@ export function ProviderSettingsDialog({
     setFeedback("");
     setRefreshFeedback("");
     setMobileProviderDetailOpen(false);
+    resetModelManagementState();
     if (creating && !hasNonSecretDraft) {
       resetCreationState();
     }
@@ -377,12 +583,21 @@ export function ProviderSettingsDialog({
       onClose();
       return;
     }
-    if (hasUnsavedCreationDraft) {
+    if (hasUnsavedCreationDraft || hasUnsavedModelDraft) {
       setPendingDiscardTarget({ kind: "close" });
       return;
     }
     setPendingDiscardTarget(null);
     onClose();
+  };
+
+  const requestCloseModelPanel = () => {
+    if (busy) return;
+    if (hasUnsavedModelDraft) {
+      setPendingDiscardTarget({ kind: "close-model-panel" });
+      return;
+    }
+    resetInlineModelPanels();
   };
 
   const openCreateProvider = (tab: CreateTab = "preset") => {
@@ -394,6 +609,7 @@ export function ProviderSettingsDialog({
     setFeedback("");
     setRefreshFeedback("");
     setMobileProviderDetailOpen(false);
+    resetModelManagementState();
     clearDiscoveredModels();
     setShowManualModels(false);
     setCreating(true);
@@ -417,7 +633,7 @@ export function ProviderSettingsDialog({
 
   const selectExistingProvider = (providerId: string) => {
     if (busy) return;
-    if (creating && hasUnsavedCreationDraft) {
+    if ((creating && hasUnsavedCreationDraft) || (!creating && providerId !== selectedProviderId && hasUnsavedModelDraft)) {
       setPendingDiscardTarget({ kind: "select-provider", providerId });
       return;
     }
@@ -426,6 +642,7 @@ export function ProviderSettingsDialog({
     setFeedback("");
     setRefreshFeedback("");
     resetCreationState();
+    resetModelManagementState();
     setSelectedProviderId(providerId);
     setMobileProviderDetailOpen(true);
   };
@@ -438,11 +655,16 @@ export function ProviderSettingsDialog({
       onClose();
       return;
     }
+    if (target.kind === "close-model-panel") {
+      resetInlineModelPanels();
+      return;
+    }
     clearAllSecrets();
     setConfirmAction(null);
     setFeedback("");
     setRefreshFeedback("");
     resetCreationState();
+    resetModelManagementState();
     if (target.kind === "select-provider") {
       setSelectedProviderId(target.providerId);
       setMobileProviderDetailOpen(true);
@@ -469,7 +691,7 @@ export function ProviderSettingsDialog({
         selectedProviderIdRef.current === targetProviderId &&
         !requestControllerRef.current?.signal.aborted
       ) {
-        setFeedback("API key saved.");
+            setFeedback("API key saved.");
       }
     } catch (error) {
       if (
@@ -496,7 +718,7 @@ export function ProviderSettingsDialog({
     try {
       await onDeleteProvider(targetProviderId, actionSignal());
       if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
-        setFeedback("Credential deleted.");
+            setFeedback("Credential deleted.");
       }
     } catch (error) {
       if (
@@ -528,7 +750,7 @@ export function ProviderSettingsDialog({
         resetCreationState();
         setSelectedProviderId(targetId);
         setMobileProviderDetailOpen(true);
-        setFeedback("Provider added.");
+            setFeedback("Provider added.");
       }
     } catch (error) {
       if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
@@ -624,7 +846,7 @@ export function ProviderSettingsDialog({
         resetCreationState();
         setSelectedProviderId(trimmedId);
         setMobileProviderDetailOpen(true);
-        setFeedback("Custom provider created.");
+            setFeedback("Custom provider created.");
       }
     } catch (error) {
       if (generation === requestGenerationRef.current && !requestControllerRef.current?.signal.aborted) {
@@ -642,7 +864,8 @@ export function ProviderSettingsDialog({
   };
 
   const refreshCustomModels = async () => {
-    if (!selectedProvider || selectedProvider.kind !== "custom" || !customWritable || busy) return;
+    if (!canMutateCustomModels || !selectedProvider || busy) return;
+    resetInlineModelPanels();
     const targetId = selectedProvider.providerId;
     const generation = requestGenerationRef.current;
     setBusyAction("refresh_models");
@@ -654,7 +877,7 @@ export function ProviderSettingsDialog({
         selectedProviderIdRef.current === targetId &&
         !requestControllerRef.current?.signal.aborted
       ) {
-        const count = result.provider.models?.length ?? result.provider.modelCount;
+            const count = result.provider.models?.length ?? result.provider.modelCount;
         setRefreshFeedback(
           result.truncated
             ? `Refreshed ${count} models (capped at ${count}).`
@@ -688,6 +911,7 @@ export function ProviderSettingsDialog({
         setSelectedProviderId(null);
         setMobileProviderDetailOpen(false);
         setRefreshFeedback("");
+            resetModelManagementState();
         setFeedback("Custom provider removed.");
       }
     } catch (error) {
@@ -701,6 +925,345 @@ export function ProviderSettingsDialog({
         setBusyAction(null);
       }
     }
+  };
+
+  const saveCustomModelsList = async (
+    nextModels: CustomProviderModelEntry[],
+    action: BusyAction,
+    startMessage: string,
+    doneMessage: string,
+    onSuccess?: () => void,
+    onError?: (message: string) => void,
+  ) => {
+    if (
+      !selectedProvider ||
+      selectedProvider.kind !== "custom" ||
+      !selectedEnabled ||
+      !customWritable ||
+      busy ||
+      !selectedProvider.api ||
+      !selectedProvider.baseUrl
+    ) {
+      return;
+    }
+    const targetId = selectedProvider.providerId;
+    const generation = requestGenerationRef.current;
+    setBusyAction(action);
+    setRefreshFeedback(startMessage);
+    try {
+      await onSaveCustomProvider(
+        {
+          providerId: targetId,
+          ...(selectedProvider.name ? { name: selectedProvider.name } : {}),
+          api: selectedProvider.api,
+          baseUrl: selectedProvider.baseUrl,
+          models: nextModels,
+        },
+        actionSignal(),
+      );
+      if (
+        generation === requestGenerationRef.current &&
+        selectedProviderIdRef.current === targetId &&
+        !requestControllerRef.current?.signal.aborted
+      ) {
+            onSuccess?.();
+        setRefreshFeedback(doneMessage);
+      }
+    } catch (error) {
+      if (
+        generation === requestGenerationRef.current &&
+        selectedProviderIdRef.current === targetId &&
+        !requestControllerRef.current?.signal.aborted
+      ) {
+        const message = formatProviderMutationError(error, "create_custom");
+        onError?.(message);
+        setRefreshFeedback(message);
+      }
+    } finally {
+      if (generation === requestGenerationRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const isModelReasoningEffective = (model: BrainModelInfo): boolean => {
+    if (model.reasoning === true) return true;
+    const levels = catalog?.thinkingLevels?.[`${model.provider}:${model.id}`];
+    return Array.isArray(levels) && levels.length > 1;
+  };
+
+  const toggleModelCapability = async (model: BrainModelInfo, cap: "reasoning" | "vision") => {
+    if (!canMutateCustomModels || busy) return;
+    const savedList = customSavedModels;
+    if (!savedList.some((entry) => entry.id === model.id)) return;
+    const nextReasoning = cap === "reasoning" ? !isModelReasoningEffective(model) : undefined;
+    const nextVision = cap === "vision" ? !(model.vision === true) : undefined;
+    const nextModels = savedList.map((entry) => {
+      if (entry.id !== model.id) return entry;
+      if (cap === "reasoning") {
+        return { ...entry, reasoning: nextReasoning };
+      }
+      return { ...entry, input: (nextVision ? ["text", "image"] : ["text"]) as ("text" | "image")[] };
+    });
+    const label =
+      cap === "reasoning"
+        ? `Reasoning ${nextReasoning ? "enabled" : "disabled"} for ${model.id}.`
+        : `Vision ${nextVision ? "enabled" : "disabled"} for ${model.id}.`;
+    await saveCustomModelsList(nextModels, "toggle_model_cap", `Updating ${model.id}…`, label);
+  };
+
+  const removeCustomModel = async (modelId: string) => {
+    if (!canMutateCustomModels || busy || customSavedModels.length <= 1) return;
+    const nextModels = customSavedModels.filter((entry) => entry.id !== modelId);
+    if (nextModels.length === customSavedModels.length || nextModels.length === 0) return;
+    await saveCustomModelsList(nextModels, "remove_model", `Removing ${modelId}…`, `Removed ${modelId}.`);
+  };
+
+  const openAddModelForm = () => {
+    if (!canMutateCustomModels || busy) return;
+    resetInlineModelPanels();
+    setAddingModel(true);
+  };
+
+  const submitAddModel = async () => {
+    if (!canMutateCustomModels || busy) return;
+    const trimmedId = newModelId.trim();
+    if (!trimmedId) {
+      setAddModelError("Enter a model ID.");
+      return;
+    }
+    if (customSavedModels.some((entry) => entry.id === trimmedId)) {
+      setAddModelError(`Model "${trimmedId}" is already added.`);
+      return;
+    }
+    const parsedCtx = parseOptionalTokenLimit(
+      newModelContextWindow,
+      MODEL_CONTEXT_WINDOW_MIN,
+      MODEL_CONTEXT_WINDOW_MAX,
+      "Context window",
+    );
+    if (!parsedCtx.ok) {
+      setAddModelError(parsedCtx.error);
+      return;
+    }
+    const parsedMax = parseOptionalTokenLimit(
+      newModelMaxTokens,
+      MODEL_MAX_TOKENS_MIN,
+      MODEL_MAX_TOKENS_MAX,
+      "Max output tokens",
+    );
+    if (!parsedMax.ok) {
+      setAddModelError(parsedMax.error);
+      return;
+    }
+    if (
+      parsedCtx.value !== undefined &&
+      parsedMax.value !== undefined &&
+      parsedMax.value > parsedCtx.value
+    ) {
+      setAddModelError("Max output tokens cannot exceed context window.");
+      return;
+    }
+    setAddModelError("");
+    const trimmedName = newModelName.trim();
+    const nextEntry: CustomProviderModelEntry = {
+      id: trimmedId,
+      ...(trimmedName && trimmedName !== trimmedId ? { name: trimmedName } : {}),
+      reasoning: newModelReasoning,
+      input: newModelVision ? ["text", "image"] : ["text"],
+      ...(parsedCtx.value !== undefined ? { contextWindow: parsedCtx.value } : {}),
+      ...(parsedMax.value !== undefined ? { maxTokens: parsedMax.value } : {}),
+    };
+    await saveCustomModelsList(
+      [...customSavedModels, nextEntry],
+      "add_model",
+      `Adding ${trimmedId}…`,
+      `Added ${trimmedId}.`,
+      () => {
+        resetInlineModelPanels();
+      },
+      (message) => {
+        setAddModelError(message);
+      },
+    );
+  };
+
+  const openEditModelForm = (model: BrainModelInfo) => {
+    if (!canMutateCustomModels || busy || managingModels || addingModel) return;
+    const saved = customSavedModels.find((entry) => entry.id === model.id);
+    if (!saved) return;
+    resetInlineModelPanels();
+    const initial = {
+      name: saved.name ?? "",
+      contextWindow: saved.contextWindow !== undefined ? String(saved.contextWindow) : "",
+      maxTokens: saved.maxTokens !== undefined ? String(saved.maxTokens) : "",
+      reasoning: isModelReasoningEffective(model),
+      vision: model.vision === true,
+    };
+    setEditingModelId(model.id);
+    setEditModelName(initial.name);
+    setEditModelContextWindow(initial.contextWindow);
+    setEditModelMaxTokens(initial.maxTokens);
+    setEditModelReasoning(initial.reasoning);
+    setEditModelVision(initial.vision);
+    setEditModelError("");
+    setEditModelInitial(initial);
+  };
+
+  const submitEditModel = async () => {
+    if (!canMutateCustomModels || busy || !editingModelId || !editModelInitial) return;
+    const targetId = editingModelId;
+    const saved = customSavedModels.find((entry) => entry.id === targetId);
+    if (!saved) {
+      resetInlineModelPanels();
+      return;
+    }
+    const parsedCtx = parseOptionalTokenLimit(
+      editModelContextWindow,
+      MODEL_CONTEXT_WINDOW_MIN,
+      MODEL_CONTEXT_WINDOW_MAX,
+      "Context window",
+    );
+    if (!parsedCtx.ok) {
+      setEditModelError(parsedCtx.error);
+      return;
+    }
+    const parsedMax = parseOptionalTokenLimit(
+      editModelMaxTokens,
+      MODEL_MAX_TOKENS_MIN,
+      MODEL_MAX_TOKENS_MAX,
+      "Max output tokens",
+    );
+    if (!parsedMax.ok) {
+      setEditModelError(parsedMax.error);
+      return;
+    }
+    if (
+      parsedCtx.value !== undefined &&
+      parsedMax.value !== undefined &&
+      parsedMax.value > parsedCtx.value
+    ) {
+      setEditModelError("Max output tokens cannot exceed context window.");
+      return;
+    }
+    setEditModelError("");
+    const trimmedName = editModelName.trim();
+    const nextReasoning =
+      editModelReasoning === editModelInitial.reasoning ? saved.reasoning : editModelReasoning;
+    const nextInput =
+      editModelVision === editModelInitial.vision
+        ? saved.input
+        : ((editModelVision ? ["text", "image"] : ["text"]) as ("text" | "image")[]);
+    const updatedEntry: CustomProviderModelEntry = {
+      id: saved.id,
+      ...(trimmedName && trimmedName !== saved.id ? { name: trimmedName } : {}),
+      ...(typeof nextReasoning === "boolean" ? { reasoning: nextReasoning } : {}),
+      ...(Array.isArray(nextInput) && nextInput.length > 0 ? { input: nextInput } : {}),
+      ...(parsedCtx.value !== undefined ? { contextWindow: parsedCtx.value } : {}),
+      ...(parsedMax.value !== undefined ? { maxTokens: parsedMax.value } : {}),
+    };
+    const nextModels = customSavedModels.map((entry) => (entry.id === targetId ? updatedEntry : entry));
+    await saveCustomModelsList(
+      nextModels,
+      "edit_model",
+      `Saving ${targetId}…`,
+      `Updated ${targetId}.`,
+      () => {
+        resetInlineModelPanels();
+      },
+      (message) => {
+        setEditModelError(message);
+      },
+    );
+  };
+
+  const openManageModelsPanel = async () => {
+    if (!canMutateCustomModels || busy || !selectedProvider) return;
+    const targetId = selectedProvider.providerId;
+    const generation = requestGenerationRef.current;
+    resetInlineModelPanels();
+    setManagingModels(true);
+    setManageSelectedIds(new Set(customSavedModels.map((entry) => entry.id)));
+    setBusyAction("manage_fetch");
+    try {
+      const result = await onDiscoverCustomProviderModels({ providerId: targetId }, actionSignal());
+      if (
+        generation === requestGenerationRef.current &&
+        selectedProviderIdRef.current === targetId &&
+        !requestControllerRef.current?.signal.aborted
+      ) {
+        setManageDiscovered(result.models);
+        setManageTruncated(Boolean(result.truncated));
+      }
+    } catch (error) {
+      if (
+        generation === requestGenerationRef.current &&
+        selectedProviderIdRef.current === targetId &&
+        !requestControllerRef.current?.signal.aborted
+      ) {
+        setManageDiscovered(null);
+        setManageError(formatProviderMutationError(error, "discover_models"));
+      }
+    } finally {
+      if (generation === requestGenerationRef.current) {
+        setBusyAction(null);
+      }
+    }
+  };
+
+  const toggleManageModel = (modelId: string) => {
+    if (busy) return;
+    setManageSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(modelId)) next.delete(modelId);
+      else next.add(modelId);
+      return next;
+    });
+  };
+
+  const toggleManageFamilyGroup = (visibleModels: readonly CustomProviderModelEntry[], allVisibleSelected: boolean) => {
+    if (busy) return;
+    setManageSelectedIds((prev) => {
+      const next = new Set(prev);
+      for (const m of visibleModels) {
+        if (allVisibleSelected) next.delete(m.id);
+        else next.add(m.id);
+      }
+      return next;
+    });
+  };
+
+  const saveManagedModels = async () => {
+    if (!canMutateCustomModels || busy || effectiveManageSelectedIds.size === 0) return;
+    const existingById = new Map<string, CustomProviderModelEntry>();
+    for (const saved of customSavedModels) existingById.set(saved.id, saved);
+    const nextModels: CustomProviderModelEntry[] = [];
+    for (const item of manageMergedModels) {
+      if (!effectiveManageSelectedIds.has(item.id)) continue;
+      const existing = existingById.get(item.id);
+      if (existing) {
+        nextModels.push(existing);
+      } else {
+        nextModels.push({
+          id: item.id,
+          ...(item.name ? { name: item.name } : {}),
+          ...(typeof item.reasoning === "boolean" ? { reasoning: item.reasoning } : {}),
+          ...(Array.isArray(item.input) && item.input.length > 0 ? { input: item.input } : {}),
+          ...(typeof item.contextWindow === "number" ? { contextWindow: item.contextWindow } : {}),
+          ...(typeof item.maxTokens === "number" ? { maxTokens: item.maxTokens } : {}),
+        });
+      }
+    }
+    if (nextModels.length === 0) return;
+    await saveCustomModelsList(
+      nextModels,
+      "manage_save",
+      "Saving model selection…",
+      `Saved ${nextModels.length} ${nextModels.length === 1 ? "model" : "models"}.`,
+      () => {
+        resetInlineModelPanels();
+      },
+    );
   };
 
   if (!open) return null;
@@ -717,6 +1280,8 @@ export function ProviderSettingsDialog({
           event.stopPropagation();
           if (pendingDiscardTarget !== null) {
             setPendingDiscardTarget(null);
+          } else if (!busy && (addingModel || managingModels || editingModelId !== null)) {
+            requestCloseModelPanel();
           } else {
             requestClose();
           }
@@ -726,6 +1291,8 @@ export function ProviderSettingsDialog({
         event.preventDefault();
         if (pendingDiscardTarget !== null) {
           setPendingDiscardTarget(null);
+        } else if (!busy && (addingModel || managingModels || editingModelId !== null)) {
+          requestCloseModelPanel();
         } else {
           requestClose();
         }
@@ -747,7 +1314,11 @@ export function ProviderSettingsDialog({
 
         {pendingDiscardTarget && (
           <div className="provider-discard-banner" role="alert">
-            <span>Discard unsaved provider draft?</span>
+            <span>
+              {pendingDiscardTarget.kind === "close-model-panel" || (!creating && hasUnsavedModelDraft)
+                ? "Discard unsaved model changes?"
+                : "Discard unsaved provider draft?"}
+            </span>
             <div className="provider-discard-actions">
               <button
                 type="button"
@@ -1482,21 +2053,317 @@ export function ProviderSettingsDialog({
                             <div className="provider-model-section-tools">
                               <span>{providerModels.length}</span>
                               {selectedProvider.kind === "custom" && (
-                                <button
-                                  type="button"
-                                  className="all-settings-action-btn"
-                                  disabled={!customWritable || busy}
-                                  onClick={() => void refreshCustomModels()}
-                                >
-                                  <RefreshCw size={12} aria-hidden="true" />
-                                  <span>{busyAction === "refresh_models" ? "Refreshing…" : "Refresh models"}</span>
-                                </button>
+                                <>
+                                  <button
+                                    type="button"
+                                    className="all-settings-action-btn"
+                                    disabled={!canMutateCustomModels || busy || editingModelId !== null}
+                                    onClick={() => (managingModels ? requestCloseModelPanel() : void openManageModelsPanel())}
+                                  >
+                                    <SlidersHorizontal size={12} aria-hidden="true" />
+                                    <span>{busyAction === "manage_fetch" ? "Loading…" : "Manage"}</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="all-settings-action-btn"
+                                    disabled={!canMutateCustomModels || busy || editingModelId !== null}
+                                    onClick={() => (addingModel ? requestCloseModelPanel() : openAddModelForm())}
+                                  >
+                                    <Plus size={12} aria-hidden="true" />
+                                    <span>Add</span>
+                                  </button>
+                                  <button
+                                    type="button"
+                                    className="all-settings-action-btn"
+                                    disabled={!canMutateCustomModels || busy || editingModelId !== null}
+                                    onClick={() => void refreshCustomModels()}
+                                    title="Sync full model list from provider endpoint"
+                                  >
+                                    <RefreshCw size={12} aria-hidden="true" />
+                                    <span>{busyAction === "refresh_models" ? "Refreshing…" : "Refresh"}</span>
+                                  </button>
+                                </>
                               )}
                             </div>
                           </div>
+
                           {refreshFeedback && (
                             <div className="settings-provider-feedback" role="status" aria-live="polite">{refreshFeedback}</div>
                           )}
+
+                          {addingModel && selectedProvider.kind === "custom" && (
+                            <form
+                              className="provider-model-inline-panel"
+                              onSubmit={(event) => {
+                                event.preventDefault();
+                                void submitAddModel();
+                              }}
+                            >
+                              <div className="provider-model-inline-header">
+                                <strong>Add model</strong>
+                                <button
+                                  type="button"
+                                  className="provider-inline-close"
+                                  aria-label="Close add model form"
+                                  disabled={busy}
+                                  onClick={requestCloseModelPanel}
+                                >
+                                  <X size={14} aria-hidden="true" />
+                                </button>
+                              </div>
+                              <div className="provider-model-add-grid">
+                                <label className="field-label">
+                                  <span>Model ID</span>
+                                  <input
+                                    type="text"
+                                    value={newModelId}
+                                    disabled={busy}
+                                    placeholder="e.g. deepseek-v4.1-flash"
+                                    onChange={(event) => {
+                                      setNewModelId(event.target.value);
+                                      if (addModelError) setAddModelError("");
+                                    }}
+                                  />
+                                </label>
+                                <label className="field-label">
+                                  <span>Display name (optional)</span>
+                                  <input
+                                    type="text"
+                                    value={newModelName}
+                                    disabled={busy}
+                                    placeholder="e.g. DeepSeek V4.1 Flash"
+                                    onChange={(event) => setNewModelName(event.target.value)}
+                                  />
+                                </label>
+                                <label className="field-label">
+                                  <span>Context window (tokens)</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={newModelContextWindow}
+                                    disabled={busy}
+                                    placeholder="Auto (128000)"
+                                    onChange={(event) => {
+                                      setNewModelContextWindow(event.target.value);
+                                      if (addModelError) setAddModelError("");
+                                    }}
+                                  />
+                                </label>
+                                <label className="field-label">
+                                  <span>Max output tokens</span>
+                                  <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    value={newModelMaxTokens}
+                                    disabled={busy}
+                                    placeholder="Auto (16384)"
+                                    onChange={(event) => {
+                                      setNewModelMaxTokens(event.target.value);
+                                      if (addModelError) setAddModelError("");
+                                    }}
+                                  />
+                                </label>
+                              </div>
+                              <div className="provider-model-add-caps">
+                                <label className="provider-cap-check">
+                                  <input
+                                    type="checkbox"
+                                    checked={newModelReasoning}
+                                    disabled={busy}
+                                    onChange={(event) => setNewModelReasoning(event.target.checked)}
+                                  />
+                                  <Brain size={13} aria-hidden="true" />
+                                  <span>Reasoning (thinking levels)</span>
+                                </label>
+                                <label className="provider-cap-check">
+                                  <input
+                                    type="checkbox"
+                                    checked={newModelVision}
+                                    disabled={busy}
+                                    onChange={(event) => setNewModelVision(event.target.checked)}
+                                  />
+                                  <Eye size={13} aria-hidden="true" />
+                                  <span>Vision (image input)</span>
+                                </label>
+                              </div>
+                              {addModelError && (
+                                <div className="settings-provider-error" role="alert">{addModelError}</div>
+                              )}
+                              <div className="provider-model-inline-footer">
+                                <button type="button" className="btn-secondary-sm" disabled={busy} onClick={requestCloseModelPanel}>
+                                  Cancel
+                                </button>
+                                <button type="submit" className="btn-primary-sm" disabled={!canMutateCustomModels || busy || !newModelId.trim()}>
+                                  {busyAction === "add_model" ? "Adding…" : "Add model"}
+                                </button>
+                              </div>
+                            </form>
+                          )}
+
+                          {managingModels && selectedProvider.kind === "custom" && (
+                            <div className="provider-model-inline-panel">
+                              <div className="provider-model-inline-header">
+                                <strong>Manage provider models</strong>
+                                <button
+                                  type="button"
+                                  className="provider-inline-close"
+                                  aria-label="Close manage models panel"
+                                  disabled={busy}
+                                  onClick={requestCloseModelPanel}
+                                >
+                                  <X size={14} aria-hidden="true" />
+                                </button>
+                              </div>
+                              {busyAction === "manage_fetch" ? (
+                                <div className="provider-model-empty">Discovering models from provider…</div>
+                              ) : manageError ? (
+                                <div className="provider-manage-error-box" role="alert">
+                                  <span>{manageError}</span>
+                                  <div className="provider-manage-error-actions">
+                                    <button
+                                      type="button"
+                                      className="btn-secondary-sm"
+                                      disabled={busy}
+                                      onClick={() => void openManageModelsPanel()}
+                                    >
+                                      Retry
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className="provider-manual-toggle"
+                                      disabled={busy}
+                                      onClick={openAddModelForm}
+                                    >
+                                      Add manually
+                                    </button>
+                                  </div>
+                                </div>
+                              ) : (
+                                <>
+                                  <div className="provider-model-search">
+                                    <Search size={13} aria-hidden="true" />
+                                    <input
+                                      type="search"
+                                      value={manageSearch}
+                                      placeholder="Filter discovered models…"
+                                      aria-label="Filter discovered models"
+                                      onChange={(event) => setManageSearch(event.target.value)}
+                                    />
+                                  </div>
+                                  {manageTruncated && (
+                                    <div className="provider-discovery-hint">
+                                      Showing the first {manageDiscovered?.length ?? 0} discovered models (list capped).
+                                    </div>
+                                  )}
+                                  {groupedManageModels.length === 0 ? (
+                                    <div className="provider-model-empty">No matching models.</div>
+                                  ) : (
+                                    <div className="provider-manage-groups">
+                                      {groupedManageModels.map((group) => {
+                                        const isExpanded =
+                                          Boolean(manageSearch.trim()) ||
+                                          (manageFamilyOverrides[group.family] ?? defaultManageFamilyExpanded);
+                                        const allVisibleSelected = group.models.every((m) => effectiveManageSelectedIds.has(m.id));
+                                        const selectedInGroup = group.models.filter((m) => effectiveManageSelectedIds.has(m.id)).length;
+                                        return (
+                                          <div key={group.family} className="provider-model-group">
+                                            <div className="provider-model-group-header">
+                                              <button
+                                                type="button"
+                                                className="provider-model-group-toggle"
+                                                aria-expanded={isExpanded}
+                                                onClick={() =>
+                                                  setManageFamilyOverrides((prev) => ({
+                                                    ...prev,
+                                                    [group.family]: !isExpanded,
+                                                  }))
+                                                }
+                                              >
+                                                {isExpanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                                                <span>{group.family}</span>
+                                                <span className="provider-model-group-count">
+                                                  {selectedInGroup}/{group.models.length}
+                                                </span>
+                                              </button>
+                                              <button
+                                                type="button"
+                                                className="provider-group-bulk-btn"
+                                                disabled={busy}
+                                                onClick={() => toggleManageFamilyGroup(group.models, allVisibleSelected)}
+                                              >
+                                                {allVisibleSelected ? "Remove group" : "Add group"}
+                                              </button>
+                                            </div>
+                                            {isExpanded && (
+                                              <ul className="provider-manage-list">
+                                                {group.models.map((item) => {
+                                                  const checked = effectiveManageSelectedIds.has(item.id);
+                                                  return (
+                                                    <li key={item.id}>
+                                                      <button
+                                                        type="button"
+                                                        className={`provider-manage-row ${checked ? "provider-manage-row-selected" : ""}`}
+                                                        aria-pressed={checked}
+                                                        disabled={busy}
+                                                        onClick={() => toggleManageModel(item.id)}
+                                                      >
+                                                        <span className={`provider-manage-check ${checked ? "provider-manage-check-on" : ""}`} aria-hidden="true">
+                                                          {checked ? <Check size={11} /> : <Plus size={11} />}
+                                                        </span>
+                                                        <span className="provider-manage-row-text">
+                                                          <strong>{item.name ?? item.id}</strong>
+                                                          {item.name && item.name !== item.id && <code>{item.id}</code>}
+                                                        </span>
+                                                        {item.manualOnly && <span className="provider-model-default">Manual</span>}
+                                                      </button>
+                                                    </li>
+                                                  );
+                                                })}
+                                              </ul>
+                                            )}
+                                          </div>
+                                        );
+                                      })}
+                                    </div>
+                                  )}
+                                  <div className="provider-model-inline-footer">
+                                    <span className="provider-discovery-hint">
+                                      {effectiveManageSelectedIds.size === 0
+                                        ? "Select at least 1 model"
+                                        : `${effectiveManageSelectedIds.size} ${effectiveManageSelectedIds.size === 1 ? "model" : "models"} selected`}
+                                    </span>
+                                    <div className="provider-model-inline-footer-actions">
+                                      <button type="button" className="btn-secondary-sm" disabled={busy} onClick={requestCloseModelPanel}>
+                                        Cancel
+                                      </button>
+                                      <button
+                                        type="button"
+                                        className="btn-primary-sm"
+                                        disabled={!canMutateCustomModels || busy || effectiveManageSelectedIds.size === 0}
+                                        onClick={() => void saveManagedModels()}
+                                      >
+                                        {busyAction === "manage_save" ? "Saving…" : "Save selection"}
+                                      </button>
+                                    </div>
+                                  </div>
+                                </>
+                              )}
+                            </div>
+                          )}
+
+                          {providerModels.length > 0 && (
+                            <div className="provider-model-search">
+                              <Search size={13} aria-hidden="true" />
+                              <input
+                                type="search"
+                                value={modelSearch}
+                                placeholder="Search models…"
+                                aria-label="Search models"
+                                onChange={(event) => setModelSearch(event.target.value)}
+                              />
+                            </div>
+                          )}
+
                           {providerModels.length === 0 ? (
                             <div className="provider-model-empty">
                               {!selectedConfigured
@@ -1505,17 +2372,312 @@ export function ProviderSettingsDialog({
                                   ? "This provider is turned off. Enable it to display its models."
                                   : "No available models for this provider."}
                             </div>
+                          ) : groupedProviderModels.length === 0 ? (
+                            <div className="provider-model-empty">No models match "{modelSearch.trim()}".</div>
                           ) : (
-                            <ul className="provider-model-list">
-                              {providerModels.map((model) => (
-                                <li key={`${model.provider}:${model.id}`}>
-                                  <span>{model.name}</span>
-                                  <code>{model.id}</code>
-                                  {currentModel?.provider === model.provider && currentModel.id === model.id && <span className="provider-model-current">Current session</span>}
-                                  {defaultModel?.provider === model.provider && defaultModel.id === model.id && <span className="provider-model-default">New session default</span>}
-                                </li>
-                              ))}
-                            </ul>
+                            <div className="provider-model-groups">
+                              {groupedProviderModels.map((group) => {
+                                const isExpanded =
+                                  Boolean(modelSearch.trim()) ||
+                                  (familyOverrides[group.family] ?? defaultFamilyExpanded);
+                                return (
+                                  <div key={group.family} className="provider-model-group">
+                                    <div className="provider-model-group-header">
+                                      <button
+                                        type="button"
+                                        className="provider-model-group-toggle"
+                                        aria-expanded={isExpanded}
+                                        onClick={() =>
+                                          setFamilyOverrides((prev) => ({
+                                            ...prev,
+                                            [group.family]: !isExpanded,
+                                          }))
+                                        }
+                                      >
+                                        {isExpanded ? <ChevronDown size={13} aria-hidden="true" /> : <ChevronRight size={13} aria-hidden="true" />}
+                                        <span>{group.family}</span>
+                                        <span className="provider-model-group-count">{group.models.length}</span>
+                                      </button>
+                                    </div>
+                                    {isExpanded && (
+                                      <ul className="provider-model-list">
+                                        {group.models.map((model) => {
+                                          const reasoningOn = isModelReasoningEffective(model);
+                                          const visionOn = model.vision === true;
+                                          const isCustom = selectedProvider.kind === "custom";
+                                          const isEditingThis = isCustom && editingModelId === model.id;
+                                          const ctxLabel = formatTokenCount(model.contextWindow);
+                                          const ctxTitle =
+                                            typeof model.contextWindow === "number" && model.contextWindow > 0
+                                              ? typeof model.maxTokens === "number" && model.maxTokens > 0
+                                                ? `Context: ${model.contextWindow.toLocaleString("en-US")} · Max output: ${model.maxTokens.toLocaleString("en-US")}`
+                                                : `Context: ${model.contextWindow.toLocaleString("en-US")}`
+                                              : undefined;
+                                          const isCurrent =
+                                            currentModel?.provider === model.provider && currentModel.id === model.id;
+                                          const isDefault =
+                                            defaultModel?.provider === model.provider && defaultModel.id === model.id;
+                                          return (
+                                            <li key={`${model.provider}:${model.id}`}>
+                                              <div className="provider-model-row">
+                                                <div className="provider-model-main">
+                                                  <span className="provider-model-name" title={model.name}>{model.name}</span>
+                                                  <code title={model.id}>{model.id}</code>
+                                                </div>
+                                                <div className="provider-model-controls">
+                                                  {isCurrent && <span className="provider-model-current">Current session</span>}
+                                                  {isDefault && <span className="provider-model-default">New session default</span>}
+                                                  {ctxLabel && (
+                                                    <span className="provider-ctx-badge" title={ctxTitle}>
+                                                      {ctxLabel}
+                                                    </span>
+                                                  )}
+                                                  {isCustom ? (
+                                                    <>
+                                                      <button
+                                                        type="button"
+                                                        className={`provider-cap-toggle ${reasoningOn ? "provider-cap-toggle-active" : ""}`}
+                                                        aria-pressed={reasoningOn}
+                                                        aria-label={`Toggle reasoning for ${model.id}`}
+                                                        title={reasoningOn ? "Reasoning enabled (click to disable)" : "Reasoning disabled (click to enable)"}
+                                                        disabled={!canMutateCustomModels || busy || editingModelId !== null}
+                                                        onClick={() => void toggleModelCapability(model, "reasoning")}
+                                                      >
+                                                        <Brain size={12} aria-hidden="true" />
+                                                        <span>Reasoning</span>
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        className={`provider-cap-toggle ${visionOn ? "provider-cap-toggle-active" : ""}`}
+                                                        aria-pressed={visionOn}
+                                                        aria-label={`Toggle vision for ${model.id}`}
+                                                        title={visionOn ? "Vision enabled (click to disable)" : "Vision disabled (click to enable)"}
+                                                        disabled={!canMutateCustomModels || busy || editingModelId !== null}
+                                                        onClick={() => void toggleModelCapability(model, "vision")}
+                                                      >
+                                                        <Eye size={12} aria-hidden="true" />
+                                                        <span>Vision</span>
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        className={`provider-model-edit-btn ${isEditingThis ? "provider-model-edit-btn-active" : ""}`}
+                                                        aria-label={`Edit settings for ${model.id}`}
+                                                        aria-expanded={isEditingThis}
+                                                        title={isEditingThis ? "Close model settings" : `Edit settings for ${model.id}`}
+                                                        disabled={
+                                                          !canMutateCustomModels ||
+                                                          busy ||
+                                                          managingModels ||
+                                                          addingModel ||
+                                                          (editingModelId !== null && !isEditingThis)
+                                                        }
+                                                        onClick={() =>
+                                                          isEditingThis ? requestCloseModelPanel() : openEditModelForm(model)
+                                                        }
+                                                      >
+                                                        <Settings2 size={12} aria-hidden="true" />
+                                                      </button>
+                                                      <button
+                                                        type="button"
+                                                        className="provider-model-remove-btn"
+                                                        aria-label={`Remove ${model.id}`}
+                                                        title={
+                                                          managingModels
+                                                            ? "Finish or close Manage models before removing rows"
+                                                            : editingModelId !== null
+                                                              ? "Finish or close model settings before removing rows"
+                                                              : customSavedModels.length <= 1
+                                                                ? "At least one model is required"
+                                                                : `Remove ${model.id}`
+                                                        }
+                                                        disabled={
+                                                          !canMutateCustomModels ||
+                                                          busy ||
+                                                          managingModels ||
+                                                          editingModelId !== null ||
+                                                          customSavedModels.length <= 1
+                                                        }
+                                                        onClick={() => void removeCustomModel(model.id)}
+                                                      >
+                                                        <Minus size={12} aria-hidden="true" />
+                                                      </button>
+                                                    </>
+                                                  ) : (
+                                                    <>
+                                                      {reasoningOn && (
+                                                        <span className="provider-cap-badge" title="Supports reasoning / thinking levels">
+                                                          <Brain size={11} aria-hidden="true" />
+                                                          <span>Reasoning</span>
+                                                        </span>
+                                                      )}
+                                                      {visionOn && (
+                                                        <span className="provider-cap-badge" title="Supports image input">
+                                                          <Eye size={11} aria-hidden="true" />
+                                                          <span>Vision</span>
+                                                        </span>
+                                                      )}
+                                                    </>
+                                                  )}
+                                                </div>
+                                              </div>
+                                              {isEditingThis && (
+                                                <form
+                                                  className="provider-model-inline-panel provider-model-edit-panel"
+                                                  onSubmit={(event) => {
+                                                    event.preventDefault();
+                                                    void submitEditModel();
+                                                  }}
+                                                >
+                                                  <div className="provider-model-inline-header">
+                                                    <strong>Model settings · {model.id}</strong>
+                                                    <button
+                                                      type="button"
+                                                      className="provider-inline-close"
+                                                      aria-label="Close model settings"
+                                                      disabled={busy}
+                                                      onClick={requestCloseModelPanel}
+                                                    >
+                                                      <X size={14} aria-hidden="true" />
+                                                    </button>
+                                                  </div>
+                                                  <div className="provider-model-add-grid">
+                                                    <label className="field-label">
+                                                      <span>Display name (optional)</span>
+                                                      <input
+                                                        type="text"
+                                                        value={editModelName}
+                                                        disabled={busy}
+                                                        placeholder={model.id}
+                                                        onChange={(event) => setEditModelName(event.target.value)}
+                                                      />
+                                                    </label>
+                                                    <div className="provider-token-field">
+                                                      <label className="field-label">
+                                                        <span>Context window (tokens)</span>
+                                                        <input
+                                                          type="text"
+                                                          inputMode="numeric"
+                                                          value={editModelContextWindow}
+                                                          disabled={busy}
+                                                          placeholder={`Auto (${model.contextWindow ?? 128_000})`}
+                                                          onChange={(event) => {
+                                                            setEditModelContextWindow(event.target.value);
+                                                            if (editModelError) setEditModelError("");
+                                                          }}
+                                                        />
+                                                      </label>
+                                                      <div className="provider-token-presets" role="group" aria-label="Context window presets">
+                                                        {CONTEXT_WINDOW_PRESETS.map((preset) => (
+                                                          <button
+                                                            key={preset.label}
+                                                            type="button"
+                                                            className={`provider-token-preset-chip ${editModelContextWindow.trim() === String(preset.value) ? "provider-token-preset-chip-active" : ""}`}
+                                                            disabled={busy}
+                                                            onClick={() => {
+                                                              setEditModelContextWindow(String(preset.value));
+                                                              if (editModelError) setEditModelError("");
+                                                            }}
+                                                          >
+                                                            {preset.label}
+                                                          </button>
+                                                        ))}
+                                                      </div>
+                                                    </div>
+                                                    <div className="provider-token-field">
+                                                      <label className="field-label">
+                                                        <span>Max output tokens</span>
+                                                        <input
+                                                          type="text"
+                                                          inputMode="numeric"
+                                                          value={editModelMaxTokens}
+                                                          disabled={busy}
+                                                          placeholder={`Auto (${model.maxTokens ?? 16_384})`}
+                                                          onChange={(event) => {
+                                                            setEditModelMaxTokens(event.target.value);
+                                                            if (editModelError) setEditModelError("");
+                                                          }}
+                                                        />
+                                                      </label>
+                                                      <div className="provider-token-presets" role="group" aria-label="Max output token presets">
+                                                        {MAX_TOKENS_PRESETS.map((preset) => (
+                                                          <button
+                                                            key={preset.label}
+                                                            type="button"
+                                                            className={`provider-token-preset-chip ${editModelMaxTokens.trim() === String(preset.value) ? "provider-token-preset-chip-active" : ""}`}
+                                                            disabled={busy}
+                                                            onClick={() => {
+                                                              setEditModelMaxTokens(String(preset.value));
+                                                              if (editModelError) setEditModelError("");
+                                                            }}
+                                                          >
+                                                            {preset.label}
+                                                          </button>
+                                                        ))}
+                                                      </div>
+                                                    </div>
+                                                  </div>
+                                                  <div className="provider-model-add-caps">
+                                                    <label className="provider-cap-check">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={editModelReasoning}
+                                                        disabled={busy}
+                                                        onChange={(event) => setEditModelReasoning(event.target.checked)}
+                                                      />
+                                                      <Brain size={13} aria-hidden="true" />
+                                                      <span>Reasoning (thinking levels)</span>
+                                                    </label>
+                                                    <label className="provider-cap-check">
+                                                      <input
+                                                        type="checkbox"
+                                                        checked={editModelVision}
+                                                        disabled={busy}
+                                                        onChange={(event) => setEditModelVision(event.target.checked)}
+                                                      />
+                                                      <Eye size={13} aria-hidden="true" />
+                                                      <span>Vision (image input)</span>
+                                                    </label>
+                                                  </div>
+                                                  {editModelError && (
+                                                    <div className="settings-provider-error" role="alert">{editModelError}</div>
+                                                  )}
+                                                  <div className="provider-model-inline-footer">
+                                                    <button
+                                                      type="button"
+                                                      className="provider-manual-toggle"
+                                                      disabled={busy || (!editModelContextWindow.trim() && !editModelMaxTokens.trim())}
+                                                      onClick={() => {
+                                                        setEditModelContextWindow("");
+                                                        setEditModelMaxTokens("");
+                                                        if (editModelError) setEditModelError("");
+                                                      }}
+                                                    >
+                                                      Reset limits
+                                                    </button>
+                                                    <div className="provider-model-inline-footer-actions">
+                                                      <button type="button" className="btn-secondary-sm" disabled={busy} onClick={requestCloseModelPanel}>
+                                                        Cancel
+                                                      </button>
+                                                      <button
+                                                        type="submit"
+                                                        className="btn-primary-sm"
+                                                        disabled={!canMutateCustomModels || busy}
+                                                      >
+                                                        {busyAction === "edit_model" ? "Saving…" : "Save"}
+                                                      </button>
+                                                    </div>
+                                                  </div>
+                                                </form>
+                                              )}
+                                            </li>
+                                          );
+                                        })}
+                                      </ul>
+                                    )}
+                                  </div>
+                                );
+                              })}
+                            </div>
                           )}
                         </div>
 
