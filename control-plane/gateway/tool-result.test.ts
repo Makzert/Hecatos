@@ -6,7 +6,7 @@ import { toolErrorResult } from "./tool-result.ts";
 
 test("toolErrorResult formats NodeHttpError without raw journal envelope noise while preserving actionable fields", () => {
   // 1. Typical edit/validation 400 wrapped in journal result envelope
-  const editErr = new NodeHttpError("bogon", 400, {
+  const editErr = new NodeHttpError("test-node", 400, {
     captureComplete: true,
     error: "edit #0: oldText matches 2 times (must be unique)",
     resultBytes: 61,
@@ -19,12 +19,12 @@ test("toolErrorResult formats NodeHttpError without raw journal envelope noise w
   assert.equal(editRes.isError, true);
   assert.equal(
     editRes.content[0].text,
-    'node "bogon" HTTP 400: edit #0: oldText matches 2 times (must be unique)',
+    'node "test-node" HTTP 400: edit #0: oldText matches 2 times (must be unique)',
   );
   assert.doesNotMatch(editRes.content[0].text, /captureComplete|resultMode|resultBytes|resultRef|resultState/);
 
   // 2. Write conflict 409 preserves expectedSha256 and actualSha256
-  const conflictErr = new NodeHttpError("bogon", 409, {
+  const conflictErr = new NodeHttpError("test-node", 409, {
     error: "write conflict: /tmp/app.conf changed since expectedSha256",
     conflict: true,
     expectedSha256: "a".repeat(64),
@@ -37,12 +37,12 @@ test("toolErrorResult formats NodeHttpError without raw journal envelope noise w
   const conflictRes = toolErrorResult(conflictErr);
   assert.equal(
     conflictRes.content[0].text,
-    `node "bogon" HTTP 409: write conflict: /tmp/app.conf changed since expectedSha256 [conflict=true; expectedSha256=${"a".repeat(64)}; actualSha256=${"b".repeat(64)}]`,
+    `node "test-node" HTTP 409: write conflict: /tmp/app.conf changed since expectedSha256 [conflict=true; expectedSha256=${"a".repeat(64)}; actualSha256=${"b".repeat(64)}]`,
   );
 
   // 3. Mutation queue busy 409 includes errorCode, retryable, waitedMs, queueDepth, and avoids duplicating hint already in error
   const busyHint = "Wait for background job bg-1 to finish, cancel/kill it, or pass concurrent: true for independent read-only commands.";
-  const busyErr = new NodeHttpError("Odin", 409, {
+  const busyErr = new NodeHttpError("node-a", 409, {
     error: `node mutation queue busy: held by exec (bgId=bg-1, elapsed 5.1s). ${busyHint}`,
     errorCode: "node_mutation_busy",
     retryable: true,
@@ -54,7 +54,7 @@ test("toolErrorResult formats NodeHttpError without raw journal envelope noise w
   const busyRes = toolErrorResult(busyErr);
   assert.equal(
     busyRes.content[0].text,
-    `node "Odin" HTTP 409 (node_mutation_busy): node mutation queue busy: held by exec (bgId=bg-1, elapsed 5.1s). ${busyHint} [retryable=true; waitedMs=5000; queueDepth=2; holder={"kind":"exec","bgId":"bg-1","elapsedMs":5100}]`,
+    `node "node-a" HTTP 409 (node_mutation_busy): node mutation queue busy: held by exec (bgId=bg-1, elapsed 5.1s). ${busyHint} [retryable=true; waitedMs=5000; queueDepth=2; holder={"kind":"exec","bgId":"bg-1","elapsedMs":5100}]`,
   );
   assert.equal((busyRes.details as any).errorCode, "node_mutation_busy");
   assert.equal((busyRes.details as any).retryable, true);
@@ -63,7 +63,7 @@ test("toolErrorResult formats NodeHttpError without raw journal envelope noise w
   assert.deepEqual((busyRes.details as any).holder, { kind: "exec", bgId: "bg-1", elapsedMs: 5100 });
 
   // 4. Separate hint not in error message is surfaced
-  const separateHintErr = new NodeHttpError("Odin", 409, {
+  const separateHintErr = new NodeHttpError("node-a", 409, {
     error: "node mutation queue busy",
     errorCode: "node_mutation_busy",
     retryable: true,
@@ -72,24 +72,24 @@ test("toolErrorResult formats NodeHttpError without raw journal envelope noise w
   const separateHintRes = toolErrorResult(separateHintErr);
   assert.equal(
     separateHintRes.content[0].text,
-    'node "Odin" HTTP 409 (node_mutation_busy): node mutation queue busy [hint: Retry with higher queueWaitMs; retryable=true]',
+    'node "node-a" HTTP 409 (node_mutation_busy): node mutation queue busy [hint: Retry with higher queueWaitMs; retryable=true]',
   );
 
   // 5. errorCode-only body (e.g. bg_not_found, stdin_closed, bg_read_metadata_exceeds_limit)
-  const bgNotFound = toolErrorResult(new NodeHttpError("bogon", 404, { errorCode: "bg_not_found", thisAttemptAccepted: false }));
+  const bgNotFound = toolErrorResult(new NodeHttpError("test-node", 404, { errorCode: "bg_not_found", thisAttemptAccepted: false }));
   assert.equal(
     bgNotFound.content[0].text,
-    'node "bogon" HTTP 404 (bg_not_found) [thisAttemptAccepted=false]',
+    'node "test-node" HTTP 404 (bg_not_found) [thisAttemptAccepted=false]',
   );
 
-  const bgLimit = toolErrorResult(new NodeHttpError("bogon", 413, { errorCode: "bg_read_metadata_exceeds_limit", minimum: 512 }));
+  const bgLimit = toolErrorResult(new NodeHttpError("test-node", 413, { errorCode: "bg_read_metadata_exceeds_limit", minimum: 512 }));
   assert.equal(
     bgLimit.content[0].text,
-    'node "bogon" HTTP 413 (bg_read_metadata_exceeds_limit) [minimum=512]',
+    'node "test-node" HTTP 413 (bg_read_metadata_exceeds_limit) [minimum=512]',
   );
 
   // 6. Partial side-effect errors preserve side-effect flags (move_source_cleanup_failed, file_publication_unknown)
-  const moveErr = toolErrorResult(new NodeHttpError("bogon", 500, {
+  const moveErr = toolErrorResult(new NodeHttpError("test-node", 500, {
     error: "cross-device move source cleanup failed: EACCES",
     errorCode: "move_source_cleanup_failed",
     moved: false,
@@ -100,26 +100,26 @@ test("toolErrorResult formats NodeHttpError without raw journal envelope noise w
   }));
   assert.equal(
     moveErr.content[0].text,
-    'node "bogon" HTTP 500 (move_source_cleanup_failed): cross-device move source cleanup failed: EACCES [moved=false; copied=true; sourceCleanupComplete=false; src=/tmp/a; dst=/mnt/b]',
+    'node "test-node" HTTP 500 (move_source_cleanup_failed): cross-device move source cleanup failed: EACCES [moved=false; copied=true; sourceCleanupComplete=false; src=/tmp/a; dst=/mnt/b]',
   );
 
   // 7. Unsupported media type 415 includes path when not already in message
-  const decodeErr = toolErrorResult(new NodeHttpError("bogon", 415, {
+  const decodeErr = toolErrorResult(new NodeHttpError("test-node", 415, {
     error: "binary file contains NUL bytes; use text:false for raw byte reads",
     errorCode: "binary_file",
     path: "/tmp/bin.dat",
   }));
   assert.equal(
     decodeErr.content[0].text,
-    'node "bogon" HTTP 415 (binary_file): binary file contains NUL bytes; use text:false for raw byte reads [path=/tmp/bin.dat]',
+    'node "test-node" HTTP 415 (binary_file): binary file contains NUL bytes; use text:false for raw byte reads [path=/tmp/bin.dat]',
   );
 
   // 8. Non-object or unknown-shape body falls back cleanly to NodeHttpError.message
-  const stringBodyRes = toolErrorResult(new NodeHttpError("bogon", 502, "bad gateway"));
-  assert.equal(stringBodyRes.content[0].text, 'node "bogon" HTTP 502: "bad gateway"');
+  const stringBodyRes = toolErrorResult(new NodeHttpError("test-node", 502, "bad gateway"));
+  assert.equal(stringBodyRes.content[0].text, 'node "test-node" HTTP 502: "bad gateway"');
 
-  const unknownShapeRes = toolErrorResult(new NodeHttpError("bogon", 400, { custom: 123 }));
-  assert.equal(unknownShapeRes.content[0].text, 'node "bogon" HTTP 400: {"custom":123}');
+  const unknownShapeRes = toolErrorResult(new NodeHttpError("test-node", 400, { custom: 123 }));
+  assert.equal(unknownShapeRes.content[0].text, 'node "test-node" HTTP 400: {"custom":123}');
 
   // 9. Plain Error passes through unchanged
   const plainRes = toolErrorResult(new Error("boom"), { extra: 1 });

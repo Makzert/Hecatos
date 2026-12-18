@@ -679,7 +679,7 @@ test("Wave 1 [P2-1 & P1-10 & P1-4]: decoupled MCP post-lock 3s floor, mid-poll a
   const emptyView = await memStore.recoveryView("runtime:mcp-exec:empty-node");
   assert.ok(typeof emptyView.createdIndex === "number" && emptyView.createdIndex > 0, "recoveryView must include createdIndex");
 
-  const ctrlSid = "runtime:mcp-ctrl:odin";
+  const ctrlSid = "runtime:mcp-ctrl:node-a";
   await memStore.createSession(ctrlSid, { kind: "mcp_ctrl" }, tok);
   const tcUnsigned: Omit<Stage, "contentHash"> = {
     schemaVersion: 1, stageId: "c-tc-1", sessionId: ctrlSid, branchId: "main", kind: "tool_call",

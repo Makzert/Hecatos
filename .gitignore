@@ -21,3 +21,6 @@
 **/*.pem
 **/*.key
 **/*.token
+
+# Local agent experience & experiment notes
+docs/experience/

@@ -29,7 +29,7 @@ test("collapseCarriageReturns folds progress-bar overwrites while preserving CRL
 
 test("formatTerminalExecResult separates stdout/stderr, renders disjoint head+tail, and surfaces resultRef or legacy hint", () => {
   // Modern node with head+tail + resultRef
-  const modern = formatTerminalExecResult("Odin", {
+  const modern = formatTerminalExecResult("node-a", {
     status: "done",
     exitCode: 0,
     stdoutHead: "HEAD-ROW-1\n",
@@ -49,10 +49,10 @@ test("formatTerminalExecResult separates stdout/stderr, renders disjoint head+ta
   assert.ok(modern.text.includes("progress 100%"));
   assert.ok(!modern.text.includes("progress 10%"));
   assert.ok(modern.text.includes("... [omitted "));
-  assert.ok(modern.text.includes('resultRef={"node":"Odin","id":"res-123"}'));
+  assert.ok(modern.text.includes('resultRef={"node":"node-a","id":"res-123"}'));
 
   // Null resultBytes / stdoutTextBytes must not coerce to 0
-  const nullFields = formatTerminalExecResult("Odin", {
+  const nullFields = formatTerminalExecResult("node-a", {
     status: "done",
     exitCode: 0,
     stdoutHead: "H\n",
@@ -84,15 +84,15 @@ test("formatTerminalExecResult separates stdout/stderr, renders disjoint head+ta
 
 test("boundedToolResult preserves previewIncludesRef on reference mode and strips internal flag from details", async () => {
   await withNodeResultContext(async () => {
-    rememberNodeResult("Odin", {
+    rememberNodeResult("node-a", {
       resultRef: { id: "big-1" },
       resultMode: "reference",
       resultBytes: 60_000,
       resultState: "ready",
       captureComplete: true,
     });
-    const out = boundedToolResult("HEAD\n...omitted...\nTAIL\n[full output stored: resultRef={\"node\":\"Odin\",\"id\":\"big-1\"}]", {
-      node: "Odin",
+    const out = boundedToolResult("HEAD\n...omitted...\nTAIL\n[full output stored: resultRef={\"node\":\"node-a\",\"id\":\"big-1\"}]", {
+      node: "node-a",
       bgId: "bg-1",
       previewIncludesRef: true,
     });
@@ -100,16 +100,16 @@ test("boundedToolResult preserves previewIncludesRef on reference mode and strip
     assert.ok(out.content[0].text.includes("HEAD"));
     assert.ok(out.content[0].text.includes("big-1"));
     assert.equal("previewIncludesRef" in out.details, false, "internal flag must not leak into details");
-    assert.deepEqual((out.details as any).resultRef, { node: "Odin", id: "big-1" });
+    assert.deepEqual((out.details as any).resultRef, { node: "node-a", id: "big-1" });
 
     // Oversized preview still fails closed to metadata JSON
     const huge = boundedToolResult("x".repeat(MODEL_RESULT_BYTES + 100), {
-      node: "Odin",
+      node: "node-a",
       previewIncludesRef: true,
     });
     assert.equal(huge.isError, false);
     const parsed = JSON.parse(huge.content[0].text);
-    assert.deepEqual(parsed.resultRef, { node: "Odin", id: "big-1" });
+    assert.deepEqual(parsed.resultRef, { node: "node-a", id: "big-1" });
   });
 });
 
@@ -123,7 +123,7 @@ test("node_status supports single-node filter, concurrent probing, capabilities 
     fastHits++;
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({
-      hostname: "odin-host",
+      hostname: "node-a-host",
       version: "0.9.0",
       os: "windows",
       arch: "amd64",
@@ -345,7 +345,7 @@ test("node_exec auto-selects UTF-8 powershell on open Windows nodes with text-en
 
 test("formatBgWatcherMessage renders headPreview even when stdout/stderr tail is empty", () => {
   const msg = formatBgWatcherMessage({
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-head-only",
     command: "big-cmd",
     sessionId: "s1",
@@ -593,12 +593,12 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
 
   // 2. formatBgWatcherMessage marks empty stdout when stderr is present and uses stderr section / expired notice.
   const pushMsg = formatBgWatcherMessage({
-    key: "bogon\u0000bg-err",
-    node: "bogon",
+    key: "test-node\u0000bg-err",
+    node: "test-node",
     bgId: "bg-err",
     commandId: "cmd-err",
     commandSessionId: "s-err",
-    executionStreamId: "node:bogon",
+    executionStreamId: "node:test-node",
     commandSeq: 1,
     command: "agy --mode plan",
     state: "done",
@@ -617,14 +617,14 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.match(pushMsg, /stdout: \(empty\)\nstderr:\nauto-denied command permission/);
   assert.match(pushMsg, /section: "stderr"/);
   assert.match(
-    formatTruncationFooter("bogon", true, { id: "res-exp" }, 1024, "stdout", "expired"),
+    formatTruncationFooter("test-node", true, { id: "res-exp" }, 1024, "stdout", "expired"),
     /full output expired.*res-exp/,
   );
 
   // 2b. formatBgWatcherMessage enforces 32 KiB JSON budget (both with and without resultRef, verified through boundedToolResult)
   //     and preserves resultRef + preview notices on reference-only journal-recovered results (ready and expired).
   const watcherAnsiWithRef = formatBgWatcherMessage({
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-ansi-ref",
     state: "done",
     result: {
@@ -644,10 +644,10 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.match(watcherAnsiWithRef, /【NODE_BG_FINAL_RESULT】/);
   assert.match(watcherAnsiWithRef, /res-push-ansi/);
   const deliveredWithRef = boundedToolResult(watcherAnsiWithRef, {
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-ansi-ref",
     resultMode: "reference",
-    resultRef: { node: "Odin", id: "res-push-ansi" },
+    resultRef: { node: "node-a", id: "res-push-ansi" },
     previewIncludesRef: true,
     result: { stdout: "\x1b[31mA\x1b[0m".repeat(2_000) },
   });
@@ -655,7 +655,7 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.equal(deliveredWithRef.content[0].text, watcherAnsiWithRef);
 
   const watcherAnsiNoRef = formatBgWatcherMessage({
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-ansi-noref",
     state: "done",
     result: {
@@ -672,7 +672,7 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.match(watcherAnsiNoRef, /【NODE_BG_FINAL_RESULT】/);
   assert.match(watcherAnsiNoRef, /outputTruncated: true/);
   const deliveredNoRef = boundedToolResult(watcherAnsiNoRef, {
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-ansi-noref",
     result: { stdout: "\x1b[31mB\x1b[0m".repeat(2_000) },
   });
@@ -680,14 +680,14 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.equal(deliveredNoRef.content[0].text, watcherAnsiNoRef);
 
   const watcherRefReady = formatBgWatcherMessage({
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-rec-ready",
     state: "done",
     result: {
       status: "done",
       exitCode: 0,
       resultMode: "reference",
-      resultRef: { node: "Odin", id: "res-rec-ready" },
+      resultRef: { node: "node-a", id: "res-rec-ready" },
       resultBytes: 80_000,
       resultState: "ready",
     },
@@ -697,14 +697,14 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.match(watcherRefReady, /res-rec-ready/);
 
   const watcherRefExpired = formatBgWatcherMessage({
-    node: "Odin",
+    node: "node-a",
     bgId: "bg-rec-exp",
     state: "done",
     result: {
       status: "done",
       exitCode: 0,
       resultMode: "reference",
-      resultRef: { node: "Odin", id: "res-rec-exp" },
+      resultRef: { node: "node-a", id: "res-rec-exp" },
       resultBytes: 80_000,
       resultState: "expired",
     },
@@ -714,13 +714,13 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
 
   // 3. fitUnreferencedToolText NEVER drops suffix even in the boundary window where header+body <= 32256 < header+body+suffix!
   const boundaryBody = "a".repeat(31_900);
-  const mandatorySuffix = `[full output stored: resultRef={"node":"Odin","id":"res-bound"} — ${"x".repeat(500)}]`;
-  const fitted = fitUnreferencedToolText("[Odin] status: done, exit code: 0", boundaryBody, "... [trimmed]", mandatorySuffix);
+  const mandatorySuffix = `[full output stored: resultRef={"node":"node-a","id":"res-bound"} — ${"x".repeat(500)}]`;
+  const fitted = fitUnreferencedToolText("[node-a] status: done, exit code: 0", boundaryBody, "... [trimmed]", mandatorySuffix);
   assert.ok(fitted.endsWith(mandatorySuffix), "mandatory suffix must never be silently dropped in boundary window");
   assert.ok(Buffer.byteLength(JSON.stringify([{ type: "text", text: fitted }]), "utf8") <= MODEL_RESULT_BYTES);
 
   // 4. Reference-only post-eviction terminal envelope never prints "(no output)" without resultRef.
-  const refOnly = formatTerminalExecResult("Odin", {
+  const refOnly = formatTerminalExecResult("node-a", {
     status: "done",
     exitCode: 0,
     resultMode: "reference",
@@ -733,7 +733,7 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   assert.match(refOnly.text, /res-evicted/);
 
   // 5. Heavy ANSI output with resultRef (non-truncated originally) stays <= 32 KiB and preserves resultRef footer!
-  const ansiHeavy = formatTerminalExecResult("Odin", {
+  const ansiHeavy = formatTerminalExecResult("node-a", {
     status: "done",
     exitCode: 0,
     stdout: "\x1b[31mA\x1b[0m".repeat(2_000), // JSON-escaped > 32 KiB
@@ -763,7 +763,7 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
   const dir = await mkdtemp(join(tmpdir(), "hecatos-bg-status-ux-"));
   const oldCfg = process.env.PI_NODES_CONFIG;
   const cfgPath = join(dir, "nodes.json");
-  await writeFile(cfgPath, JSON.stringify({ nodes: [{ name: "bogon", url: `http://127.0.0.1:${port}`, token: "tok", allowInsecureHttp: true, transport: "legacy-http" }] }));
+  await writeFile(cfgPath, JSON.stringify({ nodes: [{ name: "test-node", url: `http://127.0.0.1:${port}`, token: "tok", allowInsecureHttp: true, transport: "legacy-http" }] }));
   process.env.PI_NODES_CONFIG = cfgPath;
   t.after(async () => {
     if (oldCfg === undefined) delete process.env.PI_NODES_CONFIG;
@@ -789,13 +789,13 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
     resultRef: { id: "res-small" },
     resultMode: "inline",
   };
-  const termRes = await withNodeResultContext(() => exec.node_bg("bg-st-1", { action: "status", node: "bogon", bgId: "bg-full-id-12345678" }, undefined, undefined, ctx));
+  const termRes = await withNodeResultContext(() => exec.node_bg("bg-st-1", { action: "status", node: "test-node", bgId: "bg-full-id-12345678" }, undefined, undefined, ctx));
   const termText = (termRes.content[0] as any).text;
-  assert.match(termText, /\[bogon\] status: done, exit code: 0 \(8\.7s, pid 4242, bgId bg-full-id-12345678\)/);
+  assert.match(termText, /\[test-node\] status: done, exit code: 0 \(8\.7s, pid 4242, bgId bg-full-id-12345678\)/);
   assert.match(termText, /res-small/);
   assert.equal((termRes.details as any).runningMs, 8700);
   assert.equal((termRes.details as any).osPid, 4242);
-  assert.deepEqual((termRes.details as any).resultRef, { node: "bogon", id: "res-small" });
+  assert.deepEqual((termRes.details as any).resultRef, { node: "test-node", id: "res-small" });
 
   bgResponse = {
     bgId: "bg-fin-12345678",
@@ -808,7 +808,7 @@ test("stream formatting, suffix-safe 32 KiB trimming, reference-only bg results,
     resultRef: { id: "res-fin" },
     resultMode: "reference",
   };
-  const finRes = await withNodeResultContext(() => exec.node_bg("bg-st-2", { action: "status", node: "bogon", bgId: "bg-fin-12345678" }, undefined, undefined, ctx));
+  const finRes = await withNodeResultContext(() => exec.node_bg("bg-st-2", { action: "status", node: "test-node", bgId: "bg-fin-12345678" }, undefined, undefined, ctx));
   const finText = (finRes.content[0] as any).text;
   assert.match(finText, /Job bg-fin-1: DONE \(\?s\), exit 0 \[finalizing\] \[journal pending\]/);
   assert.match(finText, /res-fin/);

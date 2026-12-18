@@ -22,10 +22,10 @@ test("detectComposerTrigger handles slash and @node boundaries without false pos
 
   // @node triggers at start or after whitespace, never inside email/URL or across slash
   assert.deepEqual(detectComposerTrigger("@", 1), { kind: "node", query: "", start: 0, end: 1, key: "node:0:" });
-  assert.deepEqual(detectComposerTrigger("检查 @bog", 7), { kind: "node", query: "bog", start: 3, end: 7, key: "node:3:bog" });
+  assert.deepEqual(detectComposerTrigger("检查 @tes", 7), { kind: "node", query: "tes", start: 3, end: 7, key: "node:3:tes" });
   assert.equal(detectComposerTrigger("user@host", 9), null);
   assert.equal(detectComposerTrigger("https://user@host", 17), null);
-  assert.equal(detectComposerTrigger("@bogon/etc", 10), null);
+  assert.equal(detectComposerTrigger("@test-node/etc", 14), null);
 
   // Out-of-bounds cursor clamps safely
   assert.deepEqual(detectComposerTrigger("@n1", 99), { kind: "node", query: "n1", start: 0, end: 3, key: "node:0:n1" });
@@ -75,21 +75,21 @@ test("filterSlashCommands and matchExactSlashCommand gate /abort, /compact, args
 test("filterNodeMentions matches BrainNodeInfo fields, sorts online-first without mutating input, and applyNodeMention advances past space", () => {
   const nodes = Object.freeze([
     { name: "zeta", url: "http://10.0.0.2:7070", online: false, health: { os: "linux", arch: "amd64", hostname: "zeta-box" } },
-    { name: "bogon", url: "http://10.0.0.1:7070", online: true, health: { os: "darwin", arch: "arm64", hostname: "mac-mini" } },
+    { name: "test-node", url: "http://10.0.0.1:7070", online: true, health: { os: "darwin", arch: "arm64", hostname: "test-host" } },
     { name: "alpha", url: "http://10.0.0.3:7070", online: true, health: { os: "linux", arch: "arm64" } },
   ]);
 
-  assert.deepEqual(filterNodeMentions(nodes, "").map((n) => n.name), ["alpha", "bogon", "zeta"]);
-  assert.deepEqual(filterNodeMentions(nodes, "darwin").map((n) => n.name), ["bogon"]);
+  assert.deepEqual(filterNodeMentions(nodes, "").map((n) => n.name), ["alpha", "test-node", "zeta"]);
+  assert.deepEqual(filterNodeMentions(nodes, "darwin").map((n) => n.name), ["test-node"]);
   assert.deepEqual(filterNodeMentions(nodes, "zeta-box").map((n) => n.name), ["zeta"]);
 
   // Fresh insertion appends trailing space
-  const res1 = applyNodeMention("检查 @bo", { start: 3, end: 6 }, "bogon");
-  assert.deepEqual(res1, { nextText: "检查 @bogon ", nextCursor: 10 });
+  const res1 = applyNodeMention("检查 @te", { start: 3, end: 6 }, "test-node");
+  assert.deepEqual(res1, { nextText: "检查 @test-node ", nextCursor: 14 });
   assert.equal(detectComposerTrigger(res1.nextText, res1.nextCursor), null);
 
   // Existing trailing space is reused AND cursor advances past it so @ does not re-trigger
-  const res2 = applyNodeMention("检查 @bo 的状态", { start: 3, end: 6 }, "bogon");
-  assert.deepEqual(res2, { nextText: "检查 @bogon 的状态", nextCursor: 10 });
+  const res2 = applyNodeMention("检查 @te 的状态", { start: 3, end: 6 }, "test-node");
+  assert.deepEqual(res2, { nextText: "检查 @test-node 的状态", nextCursor: 14 });
   assert.equal(detectComposerTrigger(res2.nextText, res2.nextCursor), null);
 });

@@ -383,8 +383,8 @@ test("ReplicaRuntime skips renewHost without host-lease-v1 capability and handle
 
 test("AppliedFeed snapshot exempts pre-compaction stages of lazily recreated runtime:mcp-exec sessions", () => {
   const feed = new AppliedFeed();
-  const oldMcp = makeCommittedStage("runtime:mcp-exec:odin", "mcp-old-1", 2);
-  const newMcp = makeCommittedStage("runtime:mcp-exec:odin", "mcp-new-1", 6);
+  const oldMcp = makeCommittedStage("runtime:mcp-exec:node-a", "mcp-old-1", 2);
+  const newMcp = makeCommittedStage("runtime:mcp-exec:node-a", "mcp-new-1", 6);
   feed.consume({ type: "stage", index: 2, stage: oldMcp.stage, receipt: oldMcp.receipt }, () => {});
   // Stream reconnects after compaction at index 4 and lazy recreation at index 6
   feed.consume({
@@ -393,7 +393,7 @@ test("AppliedFeed snapshot exempts pre-compaction stages of lazily recreated run
     compactedIndex: 4,
     sessions: [
       {
-        sessionId: "runtime:mcp-exec:odin",
+        sessionId: "runtime:mcp-exec:node-a",
         branchId: "main",
         config: {},
         createdIndex: 5,
@@ -409,7 +409,7 @@ test("AppliedFeed snapshot exempts pre-compaction stages of lazily recreated run
 });
 
 test("Pure-A [P1-6]: AppliedFeed rejects snapshot omitting confirmed stage for same-incarnation runtime:mcp-exec and runtime:mcp-ctrl", () => {
-  for (const sid of ["runtime:mcp-exec:odin", "runtime:mcp-ctrl:odin"]) {
+  for (const sid of ["runtime:mcp-exec:node-a", "runtime:mcp-ctrl:node-a"]) {
     const feed = new AppliedFeed();
     const confirmed = makeCommittedStage(sid, `${sid}-st-2`, 2);
     feed.consume({ type: "stage", index: 2, stage: confirmed.stage, receipt: confirmed.receipt }, () => {});

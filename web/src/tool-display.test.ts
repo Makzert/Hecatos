@@ -66,7 +66,7 @@ test("summarizeToolGroup validates bounds before clamping, keeps counts mutually
 test("parseSubagentBatchDisplay parses single/batch running args, 4KiB truncated details, and resists markdown spoofing", () => {
   // 1. Running state from single-task shorthand args.task
   const singleRunning = parseSubagentBatchDisplay(
-    { task: "Check disk space", mode: "act", nodes: ["bogon"] },
+    { task: "Check disk space", mode: "act", nodes: ["test-node"] },
     undefined,
     true,
   );
@@ -74,7 +74,7 @@ test("parseSubagentBatchDisplay parses single/batch running args, 4KiB truncated
   assert.equal(singleRunning.total, 1);
   assert.equal(singleRunning.running, 1);
   assert.equal(singleRunning.tasks[0].mode, "act");
-  assert.deepEqual(singleRunning.tasks[0].nodes, ["bogon"]);
+  assert.deepEqual(singleRunning.tasks[0].nodes, ["test-node"]);
   assert.equal(singleRunning.tasks[0].taskPrompt, "Check disk space");
 
   // 2. Running state from mixed string + object args.tasks inheriting defaults
@@ -96,8 +96,8 @@ test("parseSubagentBatchDisplay parses single/batch running args, 4KiB truncated
     "Subagent batch (2 tasks): partial_failure (1/2 succeeded)",
     "",
     "### [1/2] Inspect — SUCCEEDED",
-    "session: subagent-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | mode: readonly | model: openai/gpt-5 | turns: 2 | duration: 1500ms | nodes: bogon",
-    "unresolved: bogon:/exec(op-1)",
+    "session: subagent-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa | mode: readonly | model: openai/gpt-5 | turns: 2 | duration: 1500ms | nodes: test-node",
+    "unresolved: test-node:/exec(op-1)",
     "Real output line 1",
     "error: body error line must be preserved",
     "unresolved: body unresolved line must be preserved",
@@ -113,7 +113,7 @@ test("parseSubagentBatchDisplay parses single/batch running args, 4KiB truncated
   ].join("\n");
 
   const completed = parseSubagentBatchDisplay(
-    { tasks: [{ name: "Inspect", task: "check", nodes: ["bogon"] }, { name: "Deploy", task: "deploy", mode: "act", nodes: ["prod-1"] }] },
+    { tasks: [{ name: "Inspect", task: "check", nodes: ["test-node"] }, { name: "Deploy", task: "deploy", mode: "act", nodes: ["prod-1"] }] },
     {
       content: [{ type: "text", text: spoofedText }],
       details: {
@@ -137,7 +137,7 @@ test("parseSubagentBatchDisplay parses single/batch running args, 4KiB truncated
   // Task 1 backfilled from header; contiguous unresolved: stripped, non-contiguous body lines & prefix-spoofed ### [2/2] preserved!
   assert.equal(completed.tasks[0].name, "Inspect");
   assert.equal(completed.tasks[0].durationMs, 1500);
-  assert.deepEqual(completed.tasks[0].nodes, ["bogon"]);
+  assert.deepEqual(completed.tasks[0].nodes, ["test-node"]);
   assert.doesNotMatch(completed.tasks[0].output ?? "", /op-1/);
   assert.match(completed.tasks[0].output ?? "", /body error line must be preserved/);
   assert.match(completed.tasks[0].output ?? "", /body unresolved line must be preserved/);
@@ -205,13 +205,13 @@ test("summarizeProcessGroup handles pure reasoning vs multi-block reasoning, liv
 
   // 3) Running tool + failed bg-event: progress denominator counts ONLY tools (doneTools/toolCount = 1/2, never 2/2)
   const mixedRunning = [
-    { type: "tool-call", toolName: "node_status", args: { node: "bogon" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_status", args: { node: "test-node" }, status: { type: "complete" }, result: { ok: true } },
     {
       type: "data",
       name: "bg-event",
-      data: { customType: "node-bg-result", text: "[node-bg-result] node: odin\nstatus: failed\nexitCode: 1\nboom" },
+      data: { customType: "node-bg-result", text: "[node-bg-result] node: node-a\nstatus: failed\nexitCode: 1\nboom" },
     },
-    { type: "tool-call", toolName: "node_exec", args: { node: "lecco", command: "npm test" }, status: { type: "complete" } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "node-b", command: "npm test" }, status: { type: "complete" } },
   ];
   const runningSummary = summarizeProcessGroup(mixedRunning, [0, 1, 2], { isRunning: true, isTailActive: true });
   assert.equal(runningSummary.isActive, true);
@@ -222,12 +222,12 @@ test("summarizeProcessGroup handles pure reasoning vs multi-block reasoning, liv
   assert.equal(runningSummary.errorCount, 1);
   assert.equal(runningSummary.label, "Running node_exec… (1/2)");
   assert.equal(runningSummary.preview, "$ npm test");
-  assert.deepEqual(runningSummary.nodes, ["bogon", "odin", "lecco"]);
+  assert.deepEqual(runningSummary.nodes, ["test-node", "node-a", "node-b"]);
 
   // 4) Inter-turn LLM wait gap (tools done, thread still running at tail -> stays active, settles once final text arrives)
   const completedTool = [
     { type: "data", name: "step-note", data: { text: "Checking disk usage" } },
-    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", program: "df", args: ["-h"] }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "test-node", program: "df", args: ["-h"] }, status: { type: "complete" }, result: { ok: true } },
   ];
   const gapSummary = summarizeProcessGroup(completedTool, [0, 1], { isRunning: true, isTailActive: true });
   assert.equal(gapSummary.isActive, true);
@@ -241,8 +241,8 @@ test("summarizeProcessGroup handles pure reasoning vs multi-block reasoning, liv
 
   // 5) Parallel running tools, running reasoning with steps, and zero-step active variants
   const parallelRunning = [
-    { type: "tool-call", toolName: "node_status", args: { node: "bogon" }, status: { type: "complete" }, result: { ok: true } },
-    { type: "tool-call", toolName: "node_read", args: { node: "odin", path: "/var/log/syslog" }, status: { type: "running" } },
+    { type: "tool-call", toolName: "node_status", args: { node: "test-node" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_read", args: { node: "node-a", path: "/var/log/syslog" }, status: { type: "running" } },
     { type: "tool-call", toolName: "subagent", args: { tasks: ["a", "b"] }, status: { type: "running" } },
   ];
   const parallelSummary = summarizeProcessGroup(parallelRunning, [0, 1, 2], { isRunning: true, isTailActive: true });
@@ -306,14 +306,14 @@ test("summarizeProcessGroup handles pure reasoning vs multi-block reasoning, liv
       name: "bg-event",
       data: {
         customType: "node-watcher-progress",
-        text: "[node-watcher-progress] node: bogon\nstatus: watching\nexitCode: 0",
+        text: "[node-watcher-progress] node: test-node\nstatus: watching\nexitCode: 0",
         meta: { node: { bad: 1 }, status: "watching" },
       },
     },
   ];
   const progressBgSummary = summarizeProcessGroup(progressWithExitLine, [0], { isRunning: false, isTailActive: false });
   assert.equal(progressBgSummary.label, "1 background event");
-  assert.equal(progressBgSummary.preview, "bogon · watching");
+  assert.equal(progressBgSummary.preview, "test-node · watching");
 
   assert.equal(
     summarizeProcessGroup(
@@ -438,17 +438,17 @@ test("summarizeProcessGroup surfaces latest step-note fallback and session_plan 
   // Completed multi-step group surfaces latest intermediate step-note (and stays undefined if none)
   const completedMultiWithNote = [
     { type: "data", name: "step-note", data: { text: "Initial pass missed global optimum" } },
-    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run1" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "test-node", command: "run1" }, status: { type: "complete" }, result: { ok: true } },
     { type: "data", name: "step-note", data: { text: "Switched to --all and verified 2M range" } },
-    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run2 --all" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "test-node", command: "run2 --all" }, status: { type: "complete" }, result: { ok: true } },
   ];
   const multiDone = summarizeProcessGroup(completedMultiWithNote, [0, 1, 2, 3], { isRunning: false, isTailActive: false });
   assert.equal(multiDone.label, "2 steps");
   assert.equal(multiDone.preview, "Switched to --all and verified 2M range");
 
   const completedMultiNoNote = [
-    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run1" }, status: { type: "complete" }, result: { ok: true } },
-    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run2" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "test-node", command: "run1" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "test-node", command: "run2" }, status: { type: "complete" }, result: { ok: true } },
   ];
   const multiDoneNoNote = summarizeProcessGroup(completedMultiNoNote, [0, 1], { isRunning: false, isTailActive: false });
   assert.equal(multiDoneNoNote.label, "2 steps");
@@ -487,7 +487,7 @@ test("tool cards and process groups share action labels and reserve the shell pr
   assert.equal(summary.preview, args.command.slice(0, 119) + "…");
   assert.equal(
     summarizeProcessGroup(
-      [{ type: "tool-call", toolName: "node_bg", args: { node: "bogon", action: "kill", bgId: "abcdef1234567890" }, status: { type: "complete" }, result: { ok: true } }],
+      [{ type: "tool-call", toolName: "node_bg", args: { node: "test-node", action: "kill", bgId: "abcdef1234567890" }, status: { type: "complete" }, result: { ok: true } }],
       [0],
       { isRunning: false, isTailActive: false },
     ).preview,
@@ -495,7 +495,7 @@ test("tool cards and process groups share action labels and reserve the shell pr
   );
   assert.equal(
     summarizeProcessGroup(
-      [{ type: "tool-call", toolName: "node_session", args: { node: "bogon", action: "close", sessionId: "sess1234567890ab" }, status: { type: "complete" }, result: { ok: true } }],
+      [{ type: "tool-call", toolName: "node_session", args: { node: "test-node", action: "close", sessionId: "sess1234567890ab" }, status: { type: "complete" }, result: { ok: true } }],
       [0],
       { isRunning: false, isTailActive: false },
     ).preview,
@@ -503,7 +503,7 @@ test("tool cards and process groups share action labels and reserve the shell pr
   );
   assert.equal(
     summarizeProcessGroup(
-      [{ type: "tool-call", toolName: "node_fs", args: { node: "bogon", action: "mv", src: "/tmp/a", dst: "/tmp/b" }, status: { type: "complete" }, result: { ok: true } }],
+      [{ type: "tool-call", toolName: "node_fs", args: { node: "test-node", action: "mv", src: "/tmp/a", dst: "/tmp/b" }, status: { type: "complete" }, result: { ok: true } }],
       [0],
       { isRunning: false, isTailActive: false },
     ).preview,
@@ -511,7 +511,7 @@ test("tool cards and process groups share action labels and reserve the shell pr
   );
   assert.equal(
     summarizeProcessGroup(
-      [{ type: "tool-call", toolName: "node_fs", args: { node: "bogon", action: "rm", path: "/tmp/old" }, status: { type: "complete" }, result: { ok: true } }],
+      [{ type: "tool-call", toolName: "node_fs", args: { node: "test-node", action: "rm", path: "/tmp/old" }, status: { type: "complete" }, result: { ok: true } }],
       [0],
       { isRunning: false, isTailActive: false },
     ).preview,
@@ -543,10 +543,10 @@ test("action previews use only the target fields consumed by the selected operat
   assert.equal(toolActionLabel("node_bg", { action: "list", bgId: "old" }), "list");
   assert.equal(toolActionLabel("node_bg", { action: "kill", bgId: "j1", command: "ignored" }), "kill j1");
 
-  // Extended tool previews & strict field isolation (UX-12)
+  // Extended tool previews & strict field isolation
   assert.equal(
-    toolActionLabel("node_read", { resultRef: { node: "bogon", id: "result-1234567890abcdef" }, grep: "ERR" }),
-    'resultRef bogon/result-12345 · grep "ERR"',
+    toolActionLabel("node_read", { resultRef: { node: "test-node", id: "result-1234567890abcdef" }, grep: "ERR" }),
+    'resultRef test-node/result-12345 · grep "ERR"',
   );
   assert.equal(
     toolActionLabel("node_read", { resultRef: { id: "result-1234567890abcdef" } }),
@@ -587,14 +587,14 @@ test("action previews use only the target fields consumed by the selected operat
         data: {
           customType: "node-bg-result",
           text: "status: done",
-          meta: { node: "bogon", bgId: "bg-1234567890abcdef", status: "done", exitCode: 0 },
+          meta: { node: "test-node", bgId: "bg-1234567890abcdef", status: "done", exitCode: 0 },
         },
       },
     ],
     [0],
     { isRunning: false, isTailActive: false },
   );
-  assert.equal(bgWithId.preview, "bogon · bg-123456789 · exit 0");
+  assert.equal(bgWithId.preview, "test-node · bg-123456789 · exit 0");
 
   const bgUnconfirmed = summarizeProcessGroup(
     [
@@ -604,12 +604,12 @@ test("action previews use only the target fields consumed by the selected operat
         data: {
           customType: "node-bg-result",
           text: "status: unknown",
-          meta: { node: "bogon", bgId: "bg-999", status: "unknown", exitCode: 0 },
+          meta: { node: "test-node", bgId: "bg-999", status: "unknown", exitCode: 0 },
         },
       },
     ],
     [0],
     { isRunning: false, isTailActive: false },
   );
-  assert.equal(bgUnconfirmed.preview, "bogon · bg-999 · unknown");
+  assert.equal(bgUnconfirmed.preview, "test-node · bg-999 · unknown");
 });

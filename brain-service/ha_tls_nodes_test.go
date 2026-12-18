@@ -94,7 +94,7 @@ func TestReplicatedNodesRegistryAntiResurrectionAndMcpCompaction(t *testing.T) {
 		Type:       "import_nodes_if_empty",
 		OwnerToken: token,
 		NodesImport: &NodesImportRequest{
-			Nodes:            []ReplicatedNode{{Name: "odin", URL: "https://odin:18789", Token: "tok-odin", Approval: true}},
+			Nodes:            []ReplicatedNode{{Name: "node-a", URL: "https://node-a:18789", Token: "tok-node-a", Approval: true}},
 			BootstrapInvites: []string{"INV-1"},
 		},
 	})
@@ -108,7 +108,7 @@ func TestReplicatedNodesRegistryAntiResurrectionAndMcpCompaction(t *testing.T) {
 		Type:       "upsert_node",
 		OwnerToken: token,
 		NodeUpsert: &NodeUpsertRequest{
-			Node:              ReplicatedNode{Name: "odin", URL: "https://evil:18789", Token: "wrong-tok"},
+			Node:              ReplicatedNode{Name: "node-a", URL: "https://evil:18789", Token: "wrong-tok"},
 			RequireTokenMatch: true,
 			PreserveApproval:  true,
 		},
@@ -121,18 +121,18 @@ func TestReplicatedNodesRegistryAntiResurrectionAndMcpCompaction(t *testing.T) {
 		Type:       "upsert_node",
 		OwnerToken: token,
 		NodeUpsert: &NodeUpsertRequest{
-			Node:              ReplicatedNode{Name: "odin", URL: "https://odin-new:18789", Token: "tok-odin", Approval: false},
+			Node:              ReplicatedNode{Name: "node-a", URL: "https://node-a-new:18789", Token: "tok-node-a", Approval: false},
 			RequireTokenMatch: true,
 			PreserveApproval:  true,
 		},
 	})
-	if reReg.Err != nil || !reReg.NodesRegistry.Nodes[0].Approval || reReg.NodesRegistry.Nodes[0].URL != "https://odin-new:18789" {
+	if reReg.Err != nil || !reReg.NodesRegistry.Nodes[0].Approval || reReg.NodesRegistry.Nodes[0].URL != "https://node-a-new:18789" {
 		t.Fatalf("preserveApproval upsert failed: err=%v view=%+v", reReg.Err, reReg.NodesRegistry)
 	}
 
 	// 3. Delete all nodes; subsequent import_nodes_if_empty MUST NOT resurrect deleted nodes!
 	logIdx++
-	del := applyTestCmd(t, f, logIdx, 1, command{Type: "delete_node", OwnerToken: token, NodeName: "odin"})
+	del := applyTestCmd(t, f, logIdx, 1, command{Type: "delete_node", OwnerToken: token, NodeName: "node-a"})
 	if del.Err != nil || len(del.NodesRegistry.Nodes) != 0 || !del.NodesRegistry.NodesMigrated {
 		t.Fatalf("delete_node failed: err=%v view=%+v", del.Err, del.NodesRegistry)
 	}
@@ -185,7 +185,7 @@ func TestReplicatedNodesRegistryAntiResurrectionAndMcpCompaction(t *testing.T) {
 	}
 
 	// 5. runtime:mcp-exec:<node> wholesale compaction: blocked on 0-stage fresh session and while call open, compacted once completed!
-	mcpSid := "runtime:mcp-exec:odin"
+	mcpSid := "runtime:mcp-exec:node-a"
 	logIdx++
 	applyTestCmd(t, f, logIdx, 1, command{Type: "create_session", OwnerToken: token, Session: &Session{SessionID: mcpSid, BranchID: "main", Config: json.RawMessage(`{"kind":"mcp_exec"}`)}})
 	logIdx++
@@ -215,7 +215,7 @@ func TestReplicatedNodesRegistryAntiResurrectionAndMcpCompaction(t *testing.T) {
 	}
 
 	// 6. runtime:mcp-ctrl:<node> follows the exact same compaction lifecycle (0-stage/open blocked, completed compacted).
-	ctrlSid := "runtime:mcp-ctrl:odin"
+	ctrlSid := "runtime:mcp-ctrl:node-a"
 	logIdx++
 	applyTestCmd(t, f, logIdx, 1, command{Type: "create_session", OwnerToken: token, Session: &Session{SessionID: ctrlSid, BranchID: "main", Config: json.RawMessage(`{"kind":"mcp_ctrl"}`)}})
 	logIdx++

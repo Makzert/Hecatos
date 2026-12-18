@@ -241,21 +241,21 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
     assert.deepEqual(
       validateToolArguments(toPiAiTool(nodeStatus), {
         type: "toolCall", id: "st-stop", name: "node_status",
-        arguments: { tracking: { action: "stop", node: "bogon", kind: "bg", bgId: "bg-1" } },
+        arguments: { tracking: { action: "stop", node: "test-node", kind: "bg", bgId: "bg-1" } },
       }),
-      { tracking: { action: "stop", node: "bogon", kind: "bg", bgId: "bg-1" } },
+      { tracking: { action: "stop", node: "test-node", kind: "bg", bgId: "bg-1" } },
     );
     assert.deepEqual(
       validateToolArguments(toPiAiTool(nodeStatus), {
         type: "toolCall", id: "st-resume", name: "node_status",
-        arguments: { tracking: { action: "resume", node: "bogon", kind: "bg", bgId: "bg-1" } },
+        arguments: { tracking: { action: "resume", node: "test-node", kind: "bg", bgId: "bg-1" } },
       }),
-      { tracking: { action: "resume", node: "bogon", kind: "bg", bgId: "bg-1" } },
+      { tracking: { action: "resume", node: "test-node", kind: "bg", bgId: "bg-1" } },
     );
     assert.throws(
       () => validateToolArguments(toPiAiTool(nodeStatus), {
         type: "toolCall", id: "st-bad", name: "node_status",
-        arguments: { tracking: { action: "status", node: "bogon", kind: "bg", bgId: "bg-1" } },
+        arguments: { tracking: { action: "status", node: "test-node", kind: "bg", bgId: "bg-1" } },
       }),
       /expected one of \["stop","resume"\]/,
     );
@@ -269,37 +269,37 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
     assert.deepEqual(
       validateToolArguments(toPiAiTool(nodeRead), {
         type: "toolCall", id: "nr-1", name: "node_read",
-        arguments: { node: null, path: null, resultRef: { node: "bogon", id: "res-1" }, section: "stdout" },
+        arguments: { node: null, path: null, resultRef: { node: "test-node", id: "res-1" }, section: "stdout" },
       }),
-      { resultRef: { node: "bogon", id: "res-1" }, section: "stdout" },
+      { resultRef: { node: "test-node", id: "res-1" }, section: "stdout" },
     );
     assert.deepEqual(
       validateToolArguments(toPiAiTool(nodeRead), {
         type: "toolCall", id: "nr-2", name: "node_read",
-        arguments: { node: "bogon", path: "/tmp/a.log", grep: null, offset: null },
+        arguments: { node: "test-node", path: "/tmp/a.log", grep: null, offset: null },
       }),
-      { node: "bogon", path: "/tmp/a.log" },
+      { node: "test-node", path: "/tmp/a.log" },
     );
     assert.throws(
       () => validateToolArguments(toPiAiTool(nodeRead), {
         type: "toolCall", id: "nr-bad", name: "node_read",
-        arguments: { node: "bogon", path: "/tmp/a.log", offset: -1 },
+        arguments: { node: "test-node", path: "/tmp/a.log", offset: -1 },
       }),
       (err: any) => !/recovery:\s*missing/i.test(String(err?.message)) && /offset/.test(String(err?.message)),
     );
     assert.deepEqual(
       validateToolArguments(toPiAiTool(nodeExec), {
         type: "toolCall", id: "ne-1", name: "node_exec",
-        arguments: { node: "bogon", command: "echo ok", timeout: null, cwd: null, program: null },
+        arguments: { node: "test-node", command: "echo ok", timeout: null, cwd: null, program: null },
       }),
-      { node: "bogon", command: "echo ok" },
+      { node: "test-node", command: "echo ok" },
     );
     assert.deepEqual(
       validateToolArguments(toPiAiTool(nodeBg), {
         type: "toolCall", id: "nb-1", name: "node_bg",
-        arguments: { action: "write", node: "bogon", bgId: "b1", input: null, eof: true },
+        arguments: { action: "write", node: "test-node", bgId: "b1", input: null, eof: true },
       }),
-      { action: "write", node: "bogon", bgId: "b1", eof: true },
+      { action: "write", node: "test-node", bgId: "b1", eof: true },
     );
     const sessionPlanTool = tools.find((t) => t.name === "session_plan")!;
     assert.deepEqual(
@@ -323,7 +323,7 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
     assert.throws(
       () => validateToolArguments(legacyTool, {
         type: "toolCall", id: "rec-mix", name: "node_read",
-        arguments: { recovery: { operationRef: "op-1", action: "adopt" }, node: "bogon" },
+        arguments: { recovery: { operationRef: "op-1", action: "adopt" }, node: "test-node" },
       }),
       /node: unknown field/,
     );

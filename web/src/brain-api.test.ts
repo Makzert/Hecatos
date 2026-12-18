@@ -1319,7 +1319,7 @@ test("WebBrainClient.upgradeNodes posts to /nodes/upgrade and treats 403 managed
           ok: true,
           dryRun: false,
           summary: { total: 1, upgraded: 1, upToDate: 0, skipped: 0, failed: 0 },
-          results: [{ node: "bogon", status: "upgraded", previousVersion: "0.4.0-old", version: "0.4.1" }],
+          results: [{ node: "test-node", status: "upgraded", previousVersion: "0.4.0-old", version: "0.4.1" }],
         }),
         { status: 200, headers: { "content-type": "application/json" } },
       );
@@ -1329,15 +1329,15 @@ test("WebBrainClient.upgradeNodes posts to /nodes/upgrade and treats 403 managed
 
   try {
     const client = new WebBrainClient({ baseUrl: "http://127.0.0.1:9080", token: "tok" });
-    const okRes = await client.upgradeNodes({ nodes: ["bogon"] });
+    const okRes = await client.upgradeNodes({ nodes: ["test-node"] });
     assert.equal(okRes.ok, true);
     assert.equal(okRes.summary.upgraded, 1);
     assert.equal(seenRequests[0].method, "POST");
-    assert.deepEqual(JSON.parse(seenRequests[0].body ?? "{}"), { nodes: ["bogon"] });
+    assert.deepEqual(JSON.parse(seenRequests[0].body ?? "{}"), { nodes: ["test-node"] });
 
     mode = "local_disabled";
     await assert.rejects(
-      () => client.upgradeNodes({ nodes: ["bogon"] }),
+      () => client.upgradeNodes({ nodes: ["test-node"] }),
       (err: unknown) =>
         err instanceof WebBrainHttpError &&
         !(err instanceof WebBrainAuthError) &&
@@ -1347,7 +1347,7 @@ test("WebBrainClient.upgradeNodes posts to /nodes/upgrade and treats 403 managed
 
     mode = "forbidden_origin";
     await assert.rejects(
-      () => client.upgradeNodes({ nodes: ["bogon"] }),
+      () => client.upgradeNodes({ nodes: ["test-node"] }),
       (err: unknown) => err instanceof WebBrainAuthError && err.status === 403 && err.code === "forbidden_origin",
     );
   } finally {

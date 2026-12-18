@@ -714,8 +714,8 @@ test("toThreadMessageLike folds tool-calling assistant narration into data-step-
             role: "assistant",
             content: [
               { type: "thinking", thinking: "   \n  " },
-              { type: "text", text: "Checking bogon uptime..." },
-              { type: "toolCall", id: "tc-2", name: "node_exec", arguments: { node: "bogon", command: "uptime" } },
+              { type: "text", text: "Checking test-node uptime..." },
+              { type: "toolCall", id: "tc-2", name: "node_exec", arguments: { node: "test-node", command: "uptime" } },
             ],
             stopReason: "error",
             errorMessage: "upstream reset",
@@ -724,7 +724,7 @@ test("toThreadMessageLike folds tool-calling assistant narration into data-step-
             role: "assistant",
             content: [
               { type: "text", text: "   \n  " },
-              { type: "toolCall", id: "tc-2b", name: "node_exec", arguments: { node: "bogon", command: "df" } },
+              { type: "toolCall", id: "tc-2b", name: "node_exec", arguments: { node: "test-node", command: "df" } },
             ],
             stopReason: "error",
             errorMessage: "socket closed",
@@ -732,7 +732,7 @@ test("toThreadMessageLike folds tool-calling assistant narration into data-step-
           {
             role: "assistant",
             content: [
-              { type: "toolCall", id: "tc-3", name: "node_read", arguments: { node: "bogon", path: "/tmp/a" } },
+              { type: "toolCall", id: "tc-3", name: "node_read", arguments: { node: "test-node", path: "/tmp/a" } },
             ],
             stopReason: "aborted",
           },
@@ -776,7 +776,7 @@ test("toThreadMessageLike folds tool-calling assistant narration into data-step-
     like2.content.map((p: any) => p.type),
     ["data-step-note", "tool-call"],
   );
-  assert.deepEqual((like2.content[0] as any).data, { text: "Checking bogon uptime..." });
+  assert.deepEqual((like2.content[0] as any).data, { text: "Checking test-node uptime..." });
   assert.equal(like2.metadata?.custom?.interruption, "upstream reset");
 
   // Turn 2b: whitespace-only narration omitted; interruption surfaced via metadata without polluting text
@@ -819,7 +819,7 @@ test("streaming assistant transitions text to data-step-note on TOOL_CALL_START,
   let state = createInitialSessionState("s-stream-fold");
   state = applyAgUiEvent(state, { type: "RUN_STARTED" });
   state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_START", messageId: "stream-turn-1" });
-  state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_CONTENT", messageId: "stream-turn-1", delta: "Checking bogon..." });
+  state = applyAgUiEvent(state, { type: "TEXT_MESSAGE_CONTENT", messageId: "stream-turn-1", delta: "Checking test-node..." });
 
   // Before TOOL_CALL_START, streaming text renders visibly as text
   let msgs = buildUiMessages(state);
@@ -845,8 +845,8 @@ test("streaming assistant transitions text to data-step-note on TOOL_CALL_START,
       message: {
         role: "assistant",
         content: [
-          { type: "text", text: "Checking bogon..." },
-          { type: "toolCall", id: "tc-live", name: "node_exec", arguments: { node: "bogon", command: "uptime" } },
+          { type: "text", text: "Checking test-node..." },
+          { type: "toolCall", id: "tc-live", name: "node_exec", arguments: { node: "test-node", command: "uptime" } },
         ],
       },
     },
@@ -945,9 +945,9 @@ test("projectThreadMessages coalesces multi-turn tool runs + mid-turn bg events 
           {
             role: "assistant",
             content: [
-              { type: "thinking", thinking: "Start build on bogon" },
+              { type: "thinking", thinking: "Start build on test-node" },
               { type: "text", text: "Starting the build now." },
-              { type: "toolCall", id: "tc-99", name: "node_exec", arguments: { node: "bogon", command: "make" } },
+              { type: "toolCall", id: "tc-99", name: "node_exec", arguments: { node: "test-node", command: "make" } },
             ],
             stopReason: "toolUse",
             timestamp: 3,
@@ -957,21 +957,21 @@ test("projectThreadMessages coalesces multi-turn tool runs + mid-turn bg events 
             role: "custom",
             customType: "node-watcher-progress",
             content: "still running",
-            details: { node: "bogon", bgId: "bg-1", state: "running" },
+            details: { node: "test-node", bgId: "bg-1", state: "running" },
             timestamp: 4,
           },
           {
             role: "custom",
             customType: "node-bg-result",
-            content: "node: bogon\nstatus: done\nexitCode: 0\nstdout:\nok",
-            details: { node: "bogon", bgId: "bg-1", state: "done", result: { status: "done", exitCode: 0 } },
+            content: "node: test-node\nstatus: done\nexitCode: 0\nstdout:\nok",
+            details: { node: "test-node", bgId: "bg-1", state: "done", result: { status: "done", exitCode: 0 } },
             timestamp: 5,
           },
           {
             role: "assistant",
             content: [
               { type: "text", text: "Reading build artifact." },
-              { type: "toolCall", id: "tc-99", name: "node_read", arguments: { node: "bogon", path: "/tmp/out.log" } },
+              { type: "toolCall", id: "tc-99", name: "node_read", arguments: { node: "test-node", path: "/tmp/out.log" } },
             ],
             stopReason: "toolUse",
             timestamp: 6,

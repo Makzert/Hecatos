@@ -129,15 +129,15 @@ test("split direct gateway flags decouple explicitWaitMode from bypassRaftFencin
     assert.equal(isDirectGatewayExecution(), true);
   });
   assert.equal(resolveMcpMutationTargetNode("node_transfer", { sourceNode: "a", targetNode: "b" }), "b");
-  assert.equal(resolveMcpMutationTargetNode("node_write", { node: "odin" }), "odin");
-  assert.equal(resolveMcpMutationTargetNode("node_status", { node: "odin" }), undefined);
-  assert.equal(resolveMcpMutationTargetNode("node_fs", { node: "odin", action: "stat" }), undefined);
-  assert.equal(resolveMcpMutationTargetNode("node_fs", { node: "odin", action: "rm" }), "odin");
-  assert.equal(resolveMcpMutationTargetNode("node_session", { node: "odin", action: "start" }), "odin");
-  assert.equal(resolveMcpMutationTargetNode("node_session", { node: "odin", action: "close" }), "odin");
-  assert.equal(resolveMcpMutationTargetNode("node_session", { node: "odin", action: "state" }), undefined);
-  assert.equal(resolveMcpMutationTargetNode("node_bg", { node: "odin", action: "cancel" }), "odin");
-  assert.equal(resolveMcpMutationTargetNode("node_bg", { node: "odin", action: "status" }), undefined);
+  assert.equal(resolveMcpMutationTargetNode("node_write", { node: "node-a" }), "node-a");
+  assert.equal(resolveMcpMutationTargetNode("node_status", { node: "node-a" }), undefined);
+  assert.equal(resolveMcpMutationTargetNode("node_fs", { node: "node-a", action: "stat" }), undefined);
+  assert.equal(resolveMcpMutationTargetNode("node_fs", { node: "node-a", action: "rm" }), "node-a");
+  assert.equal(resolveMcpMutationTargetNode("node_session", { node: "node-a", action: "start" }), "node-a");
+  assert.equal(resolveMcpMutationTargetNode("node_session", { node: "node-a", action: "close" }), "node-a");
+  assert.equal(resolveMcpMutationTargetNode("node_session", { node: "node-a", action: "state" }), undefined);
+  assert.equal(resolveMcpMutationTargetNode("node_bg", { node: "node-a", action: "cancel" }), "node-a");
+  assert.equal(resolveMcpMutationTargetNode("node_bg", { node: "node-a", action: "status" }), undefined);
 });
 
 test("cluster /mcp fences mutations through runtime:mcp-exec:<node> in Raft, hides from GET /sessions, and reconciles open slots", async (t) => {

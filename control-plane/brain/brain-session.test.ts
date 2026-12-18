@@ -1972,10 +1972,10 @@ test("BrainSession routes legacy recovery validation separately so optional null
     if (turn === 1) {
       return makeAssistant(
         [
-          { type: "toolCall", id: "tc-normal-null", name: "node_read", arguments: { node: null, path: null, resultRef: { node: "bogon", id: "r1" }, section: "stdout" } },
+          { type: "toolCall", id: "tc-normal-null", name: "node_read", arguments: { node: null, path: null, resultRef: { node: "test-node", id: "r1" }, section: "stdout" } },
           { type: "toolCall", id: "tc-legacy-ok", name: "node_read", arguments: { recovery: { operationRef: "op-1", action: "adopt" } } },
-          { type: "toolCall", id: "tc-legacy-null", name: "node_read", arguments: { recovery: null, node: "bogon" } },
-          { type: "toolCall", id: "tc-bad-field", name: "node_read", arguments: { node: "bogon", path: "/a", bogus: 1 } },
+          { type: "toolCall", id: "tc-legacy-null", name: "node_read", arguments: { recovery: null, node: "test-node" } },
+          { type: "toolCall", id: "tc-bad-field", name: "node_read", arguments: { node: "test-node", path: "/a", bogus: 1 } },
         ],
         "toolUse",
       );
@@ -1987,7 +1987,7 @@ test("BrainSession routes legacy recovery validation separately so optional null
   await session.resumeCommittedQueue();
 
   assert.deepEqual(executedInputs, [
-    { resultRef: { node: "bogon", id: "r1" }, section: "stdout" },
+    { resultRef: { node: "test-node", id: "r1" }, section: "stdout" },
     { recovery: { operationRef: "op-1", action: "adopt" } },
   ]);
   const nullRecErr = projection.history.find((m) => m.role === "toolResult" && m.toolCallId === "tc-legacy-null");
