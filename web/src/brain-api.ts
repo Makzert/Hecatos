@@ -835,17 +835,39 @@ export class WebBrainClient {
     callbacks: SubscribeCallbacks,
     options: SubscribeSessionOptions = {},
   ): () => void {
+    return this.subscribeStream(
+      { kind: "session", sessionId, watchSessions: options.watchSessions !== false },
+      callbacks,
+    );
+  }
+
+  /**
+   * Subscribe to global lightweight cross-session summary updates (`GET /events?watchSessions=1`)
+   * with the same leader discovery, activation monitoring, and failover reconnection as `subscribeSession`.
+   */
+  subscribeGlobalSessions(
+    callbacks: Omit<SubscribeCallbacks, "onSessionNotFound">,
+  ): () => void {
+    return this.subscribeStream({ kind: "global" }, callbacks);
+  }
+
+  private subscribeStream(
+    target:
+      | { kind: "session"; sessionId: string; watchSessions: boolean }
+      | { kind: "global" },
+    callbacks: SubscribeCallbacks,
+  ): () => void {
     const lifetime = new AbortController();
-    const watchSessions = options.watchSessions !== false;
 
     let backoffMs = SSE_BACKOFF_INITIAL_MS;
     let reportedConnectErr: string | null = null;
     let reportedNotFound = false;
 
     const emitSessionNotFoundOnce = (reason: "deleted" | "not_found") => {
+      if (target.kind !== "session") return;
       if (reportedNotFound || lifetime.signal.aborted) return;
       reportedNotFound = true;
-      callbacks.onSessionNotFound?.(sessionId, reason);
+      callbacks.onSessionNotFound?.(target.sessionId, reason);
     };
 
     void (async () => {
@@ -876,7 +898,10 @@ export class WebBrainClient {
           const activationId = health.activationId;
           const base = this.baseUrl;
 
-          const eventsUrl = `${base}/sessions/${encodeURIComponent(sessionId)}/events${watchSessions ? "?watchSessions=1" : ""}`;
+          const eventsUrl =
+            target.kind === "session"
+              ? `${base}/sessions/${encodeURIComponent(target.sessionId)}/events${target.watchSessions ? "?watchSessions=1" : ""}`
+              : `${base}/events?watchSessions=1`;
           let res: Response;
           try {
             res = await fetch(eventsUrl, {
@@ -890,7 +915,7 @@ export class WebBrainClient {
           if (isAuthStatus(res.status)) {
             throw await parseAuthErrorFromResponse(res);
           }
-          if (res.status === 404) {
+          if (target.kind === "session" && res.status === 404) {
             const parsed = (await res.json().catch(() => null)) as { error?: unknown } | null;
             const errCode = typeof parsed?.error === "string" ? parsed.error.trim() : "";
             if (/^unknown session(?::|$)/i.test(errCode)) {
@@ -986,9 +1011,10 @@ export class WebBrainClient {
                 backoffMs = SSE_BACKOFF_INITIAL_MS;
                 consecutiveHealthFailures = 0;
                 if (
+                  target.kind === "session" &&
                   parsed?.type === "CUSTOM" &&
                   parsed.name === "session_deleted" &&
-                  (parsed.sessionId === sessionId || parsed.value?.sessionId === sessionId)
+                  (parsed.sessionId === target.sessionId || parsed.value?.sessionId === target.sessionId)
                 ) {
                   stopReconnectLoop = true;
                   conn.abort();

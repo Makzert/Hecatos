@@ -1661,3 +1661,164 @@ test("WebBrainClient.subscribeSession appends ?watchSessions=1, stops on confirm
     globalThis.clearInterval = originalClearInterval;
   }
 });
+
+test("subscribeGlobalSessions connects to /events?watchSessions=1, handles summary/legacy frames, retries 404/deleted/activation failover, and stops on 401", async () => {
+  const originalFetch = globalThis.fetch;
+  const originalSetInterval = globalThis.setInterval;
+  const originalClearInterval = globalThis.clearInterval;
+  const flush = () => new Promise((r) => setTimeout(r, 80));
+
+  try {
+    globalThis.setInterval = (() => 0 as any) as typeof setInterval;
+    globalThis.clearInterval = (() => {}) as typeof clearInterval;
+
+    // 1. Streams /events?watchSessions=1, forwards sessions_watch_ready + session_summary_changed + legacy {type:"state"},
+    //    and does NOT terminate loop on a stray CUSTOM session_deleted frame (global stream has no single target session)
+    const requestedUrls: string[] = [];
+    const received: any[] = [];
+    const statuses: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      requestedUrls.push(url);
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-g1" }), { status: 200 });
+      }
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "CUSTOM", name: "sessions_watch_ready", sessionId: "", activationId: "act-g1", value: {} })}\n\n` +
+                `data: ${JSON.stringify({ type: "CUSTOM", name: "session_deleted", sessionId: "s-other", value: { sessionId: "s-other" } })}\n\n` +
+                `data: ${JSON.stringify({ type: "CUSTOM", name: "session_summary_changed", sessionId: "s1", activationId: "act-g1", value: { sessionId: "s1", reason: "created" } })}\n\n` +
+                `data: ${JSON.stringify({ type: "state", leadership: {} })}\n\n`,
+            ),
+          );
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const client = new WebBrainClient({ baseUrl: "http://127.0.0.1:9080", token: "tok" });
+    const stop1 = client.subscribeGlobalSessions({
+      onStatus: (s) => statuses.push(s),
+      onEvent: (ev) => received.push(ev),
+    });
+    await flush();
+    stop1();
+
+    assert.ok(requestedUrls.some((u) => u.endsWith("/events?watchSessions=1")));
+    assert.ok(statuses.includes("connected"));
+    assert.equal(received.length, 4);
+    assert.equal(received[0].name, "sessions_watch_ready");
+    assert.equal(received[2].name, "session_summary_changed");
+    assert.equal(received[3].type, "state");
+
+    // 2. HTTP 404 with "unknown session" payload must NOT terminate global watch loop (retries and connects on attempt 2)
+    let retryEventsCalls = 0;
+    const retryEvents: any[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-g1" }), { status: 200 });
+      }
+      retryEventsCalls += 1;
+      if (retryEventsCalls === 1) {
+        return new Response(JSON.stringify({ error: "unknown session: foo" }), { status: 404 });
+      }
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "CUSTOM", name: "sessions_watch_ready", sessionId: "", activationId: "act-g1", value: {} })}\n\n`,
+            ),
+          );
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const stop404 = client.subscribeGlobalSessions({
+      onStatus: () => {},
+      onEvent: (ev) => retryEvents.push(ev),
+    });
+    await new Promise((r) => setTimeout(r, 450));
+    stop404();
+    assert.ok(retryEventsCalls >= 2, `expected retry after HTTP 404 in global mode, got ${retryEventsCalls}`);
+    assert.equal(retryEvents[0]?.name, "sessions_watch_ready");
+
+    // 3. /health activationId change aborts current global stream and reconnects to the new activation
+    const monitorCallbacks: Array<() => void> = [];
+    globalThis.setInterval = ((fn: () => void) => {
+      monitorCallbacks.push(fn);
+      return monitorCallbacks.length as any;
+    }) as typeof setInterval;
+    let currentActivation = "act-g1";
+    const connectedActivations: string[] = [];
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: currentActivation }), { status: 200 });
+      }
+      const act = currentActivation;
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream<Uint8Array>({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              `data: ${JSON.stringify({ type: "CUSTOM", name: "sessions_watch_ready", sessionId: "", activationId: act, value: {} })}\n\n`,
+            ),
+          );
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "content-type": "text/event-stream" } });
+    }) as typeof fetch;
+
+    const stopFailover = client.subscribeGlobalSessions({
+      onStatus: (s, h) => {
+        if (s === "connected" && h?.activationId) connectedActivations.push(h.activationId);
+      },
+      onEvent: () => {},
+    });
+    await flush();
+    assert.deepEqual(connectedActivations, ["act-g1"]);
+    currentActivation = "act-g2";
+    monitorCallbacks.at(-1)?.();
+    await new Promise((r) => setTimeout(r, 450));
+    stopFailover();
+    assert.ok(
+      connectedActivations.includes("act-g2"),
+      `expected reconnect to act-g2 after health activationId change, got ${JSON.stringify(connectedActivations)}`,
+    );
+
+    // 4. 401 unauthorized stops reconnect loop immediately and fires onAuthError once
+    globalThis.setInterval = (() => 0 as any) as typeof setInterval;
+    let authErrors = 0;
+    let eventFetches = 0;
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-g1" }), { status: 200 });
+      }
+      eventFetches += 1;
+      return new Response(JSON.stringify({ error: "unauthorized" }), { status: 401 });
+    }) as typeof fetch;
+
+    const stop2 = client.subscribeGlobalSessions({
+      onStatus: () => {},
+      onEvent: () => {},
+      onAuthError: () => {
+        authErrors += 1;
+      },
+    });
+    await new Promise((r) => setTimeout(r, 300));
+    stop2();
+    assert.equal(authErrors, 1);
+    assert.equal(eventFetches, 1);
+  } finally {
+    globalThis.fetch = originalFetch;
+    globalThis.setInterval = originalSetInterval;
+    globalThis.clearInterval = originalClearInterval;
+  }
+});

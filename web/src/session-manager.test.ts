@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createInitialSessionState } from "./ag-ui-state.ts";
 import type { BrainSessionSummary } from "./brain-api.ts";
+import { DRAFT_SESSION_ID } from "./draft-session.ts";
 import { assignSessionToGroup, createSessionGroup, EMPTY_SESSION_GROUP_STORE, toggleSessionGroupCollapsed } from "./session-groups.ts";
 import { SessionInputs } from "./session-inputs.ts";
 import {
@@ -12,7 +12,6 @@ import {
   computeSessionStatusCounts,
   DEFAULT_SESSION_VIEW_PREFS,
   filterSessionsByStatus,
-  findReusableEmptySessionId,
   flattenStepSessionIds,
   formatDocumentTitle,
   formatRelativeTime,
@@ -233,32 +232,83 @@ test("URL session query helpers validate security constraints and preserve subpa
   );
 });
 
-test("findReusableEmptySessionId checks live activeSessionState, deletingIds, firstMessage, and hasLocalInput", () => {
-  const empty1 = makeSession("e1");
-  const empty2 = makeSession("e2");
-  const titled = makeSession("t1", { config: { title: "Named" } });
-  const hasFirstMsg = makeSession("m1", { summary: { messageCount: 0, firstMessage: "queued prompt" } });
+test("SessionInputs isolates DRAFT_SESSION_ID from metaSnapshot/send and guards clearDraft + submitDraft", async () => {
+  const sent: Array<{ sessionId: string; text: string }> = [];
+  const inputs = new SessionInputs({
+    async sendInput(sessionId, input) {
+      sent.push({ sessionId, text: input.text });
+    },
+    async hasInputReceipt() { return false; },
+    async clearQueue() { return { steering: [], followUp: [] }; },
+  });
 
-  // Active empty session with live committed message is NOT reusable
-  const liveActive = { ...createInitialSessionState("e1"), committed: [{ role: "user", content: "hi" }] };
-  assert.equal(
-    findReusableEmptySessionId([empty1, titled, hasFirstMsg, empty2], "e1", {
-      hasLocalInput: () => false,
-      deletingIds: new Set(),
-      activeSessionState: liveActive,
-    }),
-    "e2",
-  );
+  // Typing in DRAFT_SESSION_ID must never leak into sidebar metaSnapshot
+  inputs.setDraft(DRAFT_SESSION_ID, { text: "draft hello" });
+  assert.equal(inputs.getMetaSnapshot().has(DRAFT_SESSION_ID), false);
+  assert.equal(inputs.get(DRAFT_SESSION_ID).draft.text, "draft hello");
 
-  // Deleting IDs and local input exclude e2 as well
-  assert.equal(
-    findReusableEmptySessionId([empty1, empty2], "e1", {
-      hasLocalInput: (id) => id === "e2",
-      deletingIds: new Set(["e1"]),
-      activeSessionState: null,
-    }),
-    null,
-  );
+  // submit(), submitDraft(), and clearQueue() must no-op on DRAFT_SESSION_ID (never POST /sessions/runtime:draft/*)
+  let clearedQueues = 0;
+  const inputsWithQueue = new SessionInputs({
+    async sendInput(sessionId, input) {
+      sent.push({ sessionId, text: input.text });
+    },
+    async hasInputReceipt() { return false; },
+    async clearQueue() {
+      clearedQueues += 1;
+      return { steering: [], followUp: [] };
+    },
+  });
+  await inputs.submit(DRAFT_SESSION_ID);
+  await inputs.submitDraft(DRAFT_SESSION_ID, { text: "draft hello", lane: "steer", images: [] });
+  await inputsWithQueue.clearQueue(DRAFT_SESSION_ID);
+  assert.deepEqual(sent, []);
+  assert.equal(clearedQueues, 0);
+
+  // clearDraft with mismatched expectedDraft preserves newer draft edits
+  const staleSnapshot = { text: "older text", lane: "steer" as const, images: [] };
+  inputs.clearDraft(DRAFT_SESSION_ID, staleSnapshot);
+  assert.equal(inputs.get(DRAFT_SESSION_ID).draft.text, "draft hello");
+
+  // clearDraft with matching expectedDraft clears draft cleanly
+  inputs.clearDraft(DRAFT_SESSION_ID, { text: "draft hello", lane: "steer", images: [] });
+  assert.equal(inputs.get(DRAFT_SESSION_ID).draft.text, "");
+
+  // submitDraft ignores empty drafts and dispatches valid drafts on real sessions
+  await inputs.submitDraft("s-real", { text: "   ", lane: "steer", images: [] });
+  assert.deepEqual(sent, []);
+  await inputs.submitDraft("s-real", { text: "  first prompt  ", lane: "steer", images: [] });
+  assert.deepEqual(sent, [{ sessionId: "s-real", text: "first prompt" }]);
+
+  // confirmPending removes in-flight "sending" silently (no spurious recovery banner),
+  // while confirming an "unknown" entry shows the confirmation banner.
+  let resolveSlowSend!: () => void;
+  const slowSendGate = new Promise<void>((resolve) => { resolveSlowSend = resolve; });
+  let shouldFailSend = false;
+  const confirmInputs = new SessionInputs({
+    async sendInput() {
+      if (shouldFailSend) throw new Error("network hiccup");
+      await slowSendGate;
+    },
+    async hasInputReceipt() { return false; },
+    async clearQueue() { return { steering: [], followUp: [] }; },
+  });
+  const inflight = confirmInputs.submitDraft("s-fast", { text: "hello", lane: "steer", images: [] });
+  const sendingOpId = confirmInputs.get("s-fast").pending[0]!.operationId;
+  assert.equal(confirmInputs.get("s-fast").pending[0]!.status, "sending");
+  confirmInputs.confirmPending("s-fast", sendingOpId);
+  assert.equal(confirmInputs.get("s-fast").pending.length, 0);
+  assert.equal(confirmInputs.get("s-fast").feedback, undefined);
+  resolveSlowSend();
+  await inflight;
+
+  shouldFailSend = true;
+  await confirmInputs.submitDraft("s-unknown", { text: "hello again", lane: "steer", images: [] });
+  const unknownPending = confirmInputs.get("s-unknown").pending[0]!;
+  assert.equal(unknownPending.status, "unknown");
+  confirmInputs.confirmPending("s-unknown", unknownPending.operationId);
+  assert.equal(confirmInputs.get("s-unknown").pending.length, 0);
+  assert.equal(confirmInputs.get("s-unknown").feedback, "Confirmed: original message was received.");
 });
 
 test("SessionInputs.getMetaSnapshot keeps reference stability on ordinary keystrokes and tracks hasLocalInput/deleteSession", async () => {

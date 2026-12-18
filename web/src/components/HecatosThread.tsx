@@ -39,6 +39,7 @@ import {
   matchExactSlashCommand,
   type SlashCommandId,
 } from "../composer-commands.ts";
+import { DRAFT_SESSION_ID } from "../draft-session.ts";
 import { INPUT_IMAGE_TYPES, type SessionInputs } from "../session-inputs.ts";
 import { extractLatestSessionPlan } from "../session-plan.ts";
 import { groupAssistantParts } from "../tool-display.ts";
@@ -206,6 +207,9 @@ export function HecatosThread({
   onNewSession,
   onOpenNodes,
   onOpenAllSettings,
+  onSubmitInput,
+  isCreatingSession = false,
+  submitDisabledReason = null,
 }: {
   client: WebBrainClient;
   sessionId: string;
@@ -235,6 +239,9 @@ export function HecatosThread({
   onNewSession: () => void;
   onOpenNodes: () => void;
   onOpenAllSettings: () => void;
+  onSubmitInput?: (options?: { asNew?: boolean; starter?: string }) => Promise<void> | void;
+  isCreatingSession?: boolean;
+  submitDisabledReason?: string | null;
 }) {
   const rawMessages = useMemo(() => buildUiMessages(state), [state]);
   const latestSessionPlan = useMemo(
@@ -292,6 +299,14 @@ export function HecatosThread({
   const [activeIndex, setActiveIndex] = useState(0);
   const [openModelSignal, setOpenModelSignal] = useState(0);
   const [slashNotice, setSlashNotice] = useState<string | null>(null);
+  const prevSubmitDisabledReasonRef = useRef<string | null>(submitDisabledReason);
+  useEffect(() => {
+    const prevReason = prevSubmitDisabledReasonRef.current;
+    prevSubmitDisabledReasonRef.current = submitDisabledReason;
+    if (prevReason && prevReason !== submitDisabledReason) {
+      setSlashNotice((cur) => (cur === prevReason ? null : cur));
+    }
+  }, [submitDisabledReason]);
   const [confirmingClearQueue, setConfirmingClearQueue] = useState(false);
   const [confirmingDismissRecovery, setConfirmingDismissRecovery] = useState(false);
   const recoveryBusy = recoveryAction !== null;
@@ -420,7 +435,7 @@ export function HecatosThread({
     () => detectComposerTrigger(input.draft.text, cursorPos, { hasImages }),
     [input.draft.text, cursorPos, hasImages],
   );
-  const activeTrigger = rawTrigger && rawTrigger.key !== dismissedKey ? rawTrigger : null;
+  const activeTrigger = !isCreatingSession && rawTrigger && rawTrigger.key !== dismissedKey ? rawTrigger : null;
 
   useEffect(() => {
     if (activeTrigger?.kind === "node") {
@@ -469,7 +484,7 @@ export function HecatosThread({
   }, [isCommandPopoverOpen, isNodeStatusPopoverOpen, activeTrigger]);
 
   const onCancel = useCallback(async () => {
-    if (abortingRef.current) return;
+    if (sessionId === DRAFT_SESSION_ID || abortingRef.current) return;
     const targetSessionId = sessionId;
     const seq = ++abortSeqRef.current;
     abortingRef.current = true;
@@ -490,6 +505,7 @@ export function HecatosThread({
   }, [client, sessionId, onError]);
 
   const autocompleteSlashCommand = useCallback((cmdName: string) => {
+    if (isCreatingSession) return;
     const nextText = `/${cmdName}`;
     const nextCursor = nextText.length;
     setSlashNotice(null);
@@ -504,9 +520,10 @@ export function HecatosThread({
       el.focus();
       el.setSelectionRange(nextCursor, nextCursor);
     });
-  }, [inputs, sessionId]);
+  }, [isCreatingSession, inputs, sessionId]);
 
   const executeSlashCommand = useCallback((cmdId: SlashCommandId) => {
+    if (isCreatingSession) return;
     setSlashNotice(null);
     setDismissedKey(null);
     setCursorPos(0);
@@ -536,10 +553,10 @@ export function HecatosThread({
         onOpenAllSettings();
         break;
     }
-  }, [inputs, sessionId, hasQueue, input.clearing, onNewSession, onOpenNodes, onCancel, onOpenAllSettings]);
+  }, [isCreatingSession, inputs, sessionId, hasQueue, input.clearing, onNewSession, onOpenNodes, onCancel, onOpenAllSettings]);
 
   const pickNodeMention = useCallback((nodeName: string) => {
-    if (!activeTrigger || activeTrigger.kind !== "node") return;
+    if (isCreatingSession || !activeTrigger || activeTrigger.kind !== "node") return;
     const { nextText, nextCursor } = applyNodeMention(input.draft.text, activeTrigger, nodeName);
     setSlashNotice(null);
     setDismissedKey(null);
@@ -553,9 +570,10 @@ export function HecatosThread({
       el.focus();
       el.setSelectionRange(nextCursor, nextCursor);
     });
-  }, [activeTrigger, input.draft.text, inputs, sessionId]);
+  }, [isCreatingSession, activeTrigger, input.draft.text, inputs, sessionId]);
 
   const insertNodeChip = useCallback((nodeName: string) => {
+    if (isCreatingSession) return;
     const currentDraft = inputs.get(sessionId).draft;
     const currentText = currentDraft.text;
     const trigger = detectComposerTrigger(currentText, cursorPos, { hasImages: currentDraft.images.length > 0 });
@@ -582,9 +600,25 @@ export function HecatosThread({
       el.focus();
       el.setSelectionRange(nextCursor, nextCursor);
     });
-  }, [cursorPos, inputs, sessionId]);
+  }, [isCreatingSession, cursorPos, inputs, sessionId]);
+
+  const submitInput = useCallback(
+    (options?: { asNew?: boolean; starter?: string }) => {
+      if (isCreatingSession) return;
+      if (submitDisabledReason) {
+        setSlashNotice(submitDisabledReason);
+        return;
+      }
+      if (onSubmitInput) {
+        return onSubmitInput(options);
+      }
+      return inputs.submit(sessionId, options);
+    },
+    [isCreatingSession, submitDisabledReason, onSubmitInput, inputs, sessionId],
+  );
 
   const submitComposer = useCallback(() => {
+    if (isCreatingSession) return;
     if (isCommandPopoverOpen && activeTrigger?.kind === "slash") {
       const cmd = slashItems[safeActiveIndex];
       if (cmd) {
@@ -606,10 +640,15 @@ export function HecatosThread({
       }
       return;
     }
+    if (submitDisabledReason) {
+      setSlashNotice(submitDisabledReason);
+      return;
+    }
     setSlashNotice(null);
     setAllowAutoScroll(true);
-    void inputs.submit(sessionId);
+    void submitInput();
   }, [
+    isCreatingSession,
     isCommandPopoverOpen,
     activeTrigger,
     slashItems,
@@ -620,6 +659,8 @@ export function HecatosThread({
     state.isRunning,
     inputs,
     sessionId,
+    submitDisabledReason,
+    submitInput,
   ]);
 
   const runtime = useExternalStoreRuntime<HecatosUiMessage>({
@@ -627,9 +668,10 @@ export function HecatosThread({
     messages,
     convertMessage: toThreadMessageLike,
     onNew: async (message) => {
+      if (isCreatingSession) return;
       const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n");
       setAllowAutoScroll(true);
-      await inputs.submit(sessionId, { starter: text });
+      await submitInput({ starter: text });
     },
     onCancel,
   });
@@ -1137,13 +1179,20 @@ export function HecatosThread({
               }
               rows={1}
               autoFocus
+              readOnly={isCreatingSession}
+              aria-busy={isCreatingSession || undefined}
               value={input.draft.text}
               onChange={(event) => {
+                if (isCreatingSession) return;
                 setSlashNotice(null);
                 setCursorPos(event.currentTarget.selectionStart ?? event.currentTarget.value.length);
                 inputs.setDraft(sessionId, { text: event.currentTarget.value });
               }}
               onPaste={(event) => {
+                if (isCreatingSession) {
+                  event.preventDefault();
+                  return;
+                }
                 const items = event.clipboardData?.items;
                 if (!items || items.length === 0) return;
                 const imageFiles: File[] = [];
@@ -1161,10 +1210,23 @@ export function HecatosThread({
                   void inputs.attach(sessionId, imageFiles);
                 }
               }}
-              onClick={(event) => setCursorPos(event.currentTarget.selectionStart ?? 0)}
-              onKeyUp={(event) => setCursorPos(event.currentTarget.selectionStart ?? 0)}
-              onSelect={(event) => setCursorPos(event.currentTarget.selectionStart ?? 0)}
+              onClick={(event) => {
+                if (isCreatingSession) return;
+                setCursorPos(event.currentTarget.selectionStart ?? 0);
+              }}
+              onKeyUp={(event) => {
+                if (isCreatingSession) return;
+                setCursorPos(event.currentTarget.selectionStart ?? 0);
+              }}
+              onSelect={(event) => {
+                if (isCreatingSession) return;
+                setCursorPos(event.currentTarget.selectionStart ?? 0);
+              }}
               onKeyDown={(event) => {
+                if (isCreatingSession) {
+                  if (event.key === "Enter" && !event.shiftKey) event.preventDefault();
+                  return;
+                }
                 if (event.nativeEvent.isComposing || event.keyCode === 229) return;
                 if ((isCommandPopoverOpen || isNodeStatusPopoverOpen) && activeTrigger) {
                   if (event.key === "Escape") {
@@ -1229,9 +1291,13 @@ export function HecatosThread({
                         type="button"
                         className="icon-btn draft-image-remove"
                         aria-label={`Remove ${displayName}`}
-                        onClick={() => inputs.setDraft(sessionId, {
-                          images: input.draft.images.filter((_, item) => item !== index),
-                        })}
+                        disabled={isCreatingSession}
+                        onClick={() => {
+                          if (isCreatingSession) return;
+                          inputs.setDraft(sessionId, {
+                            images: input.draft.images.filter((_, item) => item !== index),
+                          });
+                        }}
                       >
                         <X size={12} aria-hidden="true" />
                       </button>
@@ -1252,9 +1318,15 @@ export function HecatosThread({
                   onSelectThinking={onSelectThinking}
                   openModelSignal={openModelSignal}
                 />
-                {(input.readingImages || state.isRunning) && (
+                {(isCreatingSession || input.readingImages || state.isRunning || submitDisabledReason) && (
                   <span className="composer-hint">
-                    {input.readingImages ? "Reading attachments…" : <span className="hint-live">● Running</span>}
+                    {isCreatingSession
+                      ? "Starting session…"
+                      : input.readingImages
+                        ? "Reading attachments…"
+                        : state.isRunning
+                          ? <span className="hint-live">● Running</span>
+                          : submitDisabledReason}
                   </span>
                 )}
               </div>
@@ -1276,10 +1348,11 @@ export function HecatosThread({
                   onChange={(event) => {
                     const files = Array.from(event.currentTarget.files ?? []);
                     event.currentTarget.value = "";
+                    if (isCreatingSession) return;
                     void inputs.attach(sessionId, files);
                   }}
                 />
-                <button type="button" className="icon-btn" title="Attach image" disabled={input.readingImages} onClick={() => imagePicker.current?.click()}>
+                <button type="button" className="icon-btn" title="Attach image" disabled={isCreatingSession || input.readingImages} onClick={() => imagePicker.current?.click()}>
                   <ImagePlus size={15} />
                 </button>
                 {hasQueue && (
@@ -1299,11 +1372,11 @@ export function HecatosThread({
                   </button>
                 )}
                 {hasMatchingInput ? (
-                  <button type="button" className="composer-send-new" disabled={input.readingImages} onClick={() => void inputs.submit(sessionId, { asNew: true })}>
+                  <button type="button" className="composer-send-new" disabled={isCreatingSession || input.readingImages || Boolean(submitDisabledReason)} onClick={() => void submitInput({ asNew: true })}>
                     Send as new
                   </button>
                 ) : (
-                  <button type="submit" className="btn-send" title="Send" disabled={!hasDraft || input.readingImages}>
+                  <button type="submit" className="btn-send" title={submitDisabledReason ?? "Send"} disabled={!hasDraft || isCreatingSession || input.readingImages || Boolean(submitDisabledReason)}>
                     <SendHorizontal size={15} />
                   </button>
                 )}
@@ -1323,6 +1396,7 @@ export function HecatosThread({
                         key={node.name}
                         type="button"
                         className="welcome-chip"
+                        disabled={isCreatingSession}
                         aria-label={`Mention node @${node.name} (${node.online ? "online" : "offline"})`}
                         title={`${node.name} · ${meta}`}
                         onClick={() => insertNodeChip(node.name)}
@@ -1352,12 +1426,17 @@ export function HecatosThread({
                     key={item.label}
                     type="button"
                     className="welcome-chip"
-                    disabled={input.readingImages}
-                    title={item.prompt}
+                    disabled={isCreatingSession || input.readingImages || Boolean(submitDisabledReason)}
+                    title={submitDisabledReason ?? item.prompt}
                     onClick={() => {
+                      if (isCreatingSession) return;
+                      if (submitDisabledReason) {
+                        setSlashNotice(submitDisabledReason);
+                        return;
+                      }
                       setSlashNotice(null);
                       setAllowAutoScroll(true);
-                      void inputs.submit(sessionId, { starter: item.prompt });
+                      void submitInput({ starter: item.prompt });
                     }}
                   >
                     <Terminal size={12} className="welcome-chip-icon" aria-hidden="true" />

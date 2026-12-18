@@ -38,6 +38,8 @@ export interface SessionConfigLockInput {
   recovering: boolean;
   isUpdatingConfig: boolean;
   isRecoveryActionPending?: boolean;
+  isDraftMode?: boolean;
+  isCreatingDraftSession?: boolean;
 }
 
 export const initialSettingsMenuState: SettingsMenuState = {
@@ -94,6 +96,9 @@ export function normalizeConnectionDraft(draft: ConnectionDraft): ConnectionDraf
 }
 
 export function getSessionConfigLockReason(input: SessionConfigLockInput): string | null {
+  if (input.isDraftMode) {
+    return input.isCreatingDraftSession ? "Creating session…" : null;
+  }
   if (!input.activeSessionId || !input.hasSessionState) return "No active session";
   if (input.hydrated === false) return "Loading session…";
   if (input.isRunning) return "Turn in progress";

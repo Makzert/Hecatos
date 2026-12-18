@@ -45,19 +45,26 @@ import { HecatosThread, type ScrollMemory } from "./components/HecatosThread.tsx
 import { SessionList } from "./components/SessionList.tsx";
 import { SessionQuickSwitcher } from "./components/SessionQuickSwitcher.tsx";
 import { ProviderSettingsDialog, type AllSettingsSection } from "./components/ProviderSettingsDialog.tsx";
+import {
+  createDraftSessionState,
+  createOptimisticSessionSummary,
+  DRAFT_SESSION_ID,
+  EMPTY_DRAFT_PREFERENCES,
+  pruneDraftSessionPreferences,
+  resolveDraftSessionConfig,
+  type DraftSessionPreferences,
+} from "./draft-session.ts";
 import { SessionInputs } from "./session-inputs.ts";
 import {
   applyActiveSessionEventToSummary,
   applySessionSummaryChange,
   buildUrlWithSession,
   computeSessionStatusCounts,
-  findReusableEmptySessionId,
   flattenStepSessionIds,
   formatDocumentTitle,
   loadSessionViewPrefs,
   readSessionIdFromSearch,
   saveSessionViewPrefs,
-  sortSessionsByMode,
   sortSessionSummaries,
   type SessionViewPrefs,
   type StatusBucketId,
@@ -94,7 +101,6 @@ import {
   loadWelcomeBgPattern,
   normalizeConnectionDraft,
   removeProviderStatus,
-  resolveNewSessionModelRef,
   saveDisabledProviders,
   saveWelcomeBgPattern,
   setProviderEnabled,
@@ -317,6 +323,8 @@ export function App() {
   const [conn, dispatchConn] = useReducer(reduceConnectionState, initialConnectionState);
   const connStatusRef = useRef(conn.status);
   connStatusRef.current = conn.status;
+  const connActivationIdRef = useRef<string | undefined>(conn.health?.activationId);
+  connActivationIdRef.current = conn.health?.activationId;
   const [sessions, setSessions] = useState<BrainSessionSummary[]>([]);
   const sessionsRef = useRef<BrainSessionSummary[]>(sessions);
   sessionsRef.current = sessions;
@@ -325,15 +333,20 @@ export function App() {
   const fullRefreshPendingRef = useRef(false);
   const fullRefreshRetriesRef = useRef(0);
   const refreshDebounceTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const autoCreateFallbackSessionIdRef = useRef<string | null>(null);
   const deletingSessionsRef = useRef<Map<string, number>>(new Map());
   const prevStreamingRef = useRef<Map<string, boolean>>(new Map());
   const [unreadSessions, setUnreadSessions] = useState<Set<string>>(() => new Set());
   const unreadSessionsRef = useRef(unreadSessions);
   unreadSessionsRef.current = unreadSessions;
+  const [bootReady, setBootReady] = useState(false);
+  const bootReadyRef = useRef(false);
+  bootReadyRef.current = bootReady;
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null);
   const activeSessionIdRef = useRef<string | null>(null);
   activeSessionIdRef.current = activeSessionId;
+  const [draftPrefs, setDraftPrefs] = useState<DraftSessionPreferences>(EMPTY_DRAFT_PREFERENCES);
+  const [isCreatingDraftSession, setIsCreatingDraftSession] = useState(false);
+  const draftVisitSeqRef = useRef(0);
   const creatingSessionEpochRef = useRef<number | null>(null);
   const [sessionState, setSessionState] = useState<SessionUiState | null>(null);
   const sessionStateRef = useRef<SessionUiState | null>(null);
@@ -417,6 +430,7 @@ export function App() {
   }, []);
 
   const saveScrollMemory = useCallback((sessionId: string, pos: ScrollMemory) => {
+    if (sessionId === DRAFT_SESSION_ID) return;
     const map = scrollMemoryRef.current;
     if (map.has(sessionId)) map.delete(sessionId);
     map.set(sessionId, pos);
@@ -753,6 +767,8 @@ export function App() {
     () => filterCatalogByProviders(catalog, providers, disabledProviders),
     [catalog, providers, disabledProviders],
   );
+  const visibleCatalogRef = useRef<BrainCatalog | null>(visibleCatalog);
+  visibleCatalogRef.current = visibleCatalog;
 
   const retryModelsRefresh = useCallback(async (signal: AbortSignal) => {
     await refreshCatalogAfterProviderChange(signal);
@@ -799,6 +815,10 @@ export function App() {
   );
 
   useEffect(() => {
+    setDraftPrefs((prev) => pruneDraftSessionPreferences(prev, visibleCatalog));
+  }, [visibleCatalog]);
+
+  useEffect(() => {
     const epoch = connectEpoch;
     if (connectEpochRef.current !== epoch) return;
     let cancelled = false;
@@ -842,30 +862,16 @@ export function App() {
           setActiveSessionId(resolvedId);
           syncBrowserUrl(resolvedId, "replace");
         } else {
-          const initialVisible = filterCatalogByProviders(
-            cat,
-            provResp,
-            disabledProvidersRef.current,
-          );
-          const initialModelRef = resolveNewSessionModelRef(initialVisible);
-          const created = await client.createSession(initialModelRef ? { modelRef: initialModelRef } : {});
-          if (isStale()) return;
-          recordRecentSession(created);
-          const seeded = seedInitialSessionState(created, { model: initialModelRef ?? undefined });
-          activeSessionIdRef.current = created;
-          sessionStateRef.current = seeded;
-          setSessionState(seeded);
-          setActiveSessionId(created);
-          syncBrowserUrl(created, "replace");
-          const refreshed = await client.listSessions().catch((err) => {
-            if (!isStale()) dispatchConn({ type: "client_error", error: err });
-            return null;
-          });
-          if (isStale() || !refreshed) return;
-          sessionsSeqRef.current += 1;
-          lastListRefreshRef.current = Date.now();
-          commitSessions(sortSessions(refreshed));
+          draftVisitSeqRef.current += 1;
+          activeSessionIdRef.current = null;
+          sessionStateRef.current = null;
+          setActiveSessionId(null);
+          setSessionState(null);
+          setDraftPrefs(EMPTY_DRAFT_PREFERENCES);
+          syncBrowserUrl(null, "replace");
         }
+        bootReadyRef.current = true;
+        setBootReady(true);
       } catch (err) {
         if (!isStale()) {
           if (err instanceof WebBrainAuthError) {
@@ -880,13 +886,14 @@ export function App() {
 
     return () => {
       cancelled = true;
+      bootReadyRef.current = false;
+      setBootReady(false);
       clearRefreshDebounce();
       // Invalidate previous-epoch provider/model/session requests BEFORE the next commit's child effects run.
       sessionsSeqRef.current += 1;
       lastListRefreshRef.current = Date.now();
       fullRefreshPendingRef.current = false;
       fullRefreshRetriesRef.current = 0;
-      autoCreateFallbackSessionIdRef.current = null;
       scrollMemoryRef.current.clear();
       prevStreamingRef.current.clear();
       deletingSessionsRef.current.clear();
@@ -908,16 +915,91 @@ export function App() {
       setProvidersError(null);
       setModelsRefreshError(null);
     };
-  }, [clearRecentSessions, clearRefreshDebounce, client, commitSessions, connectEpoch, recordRecentSession, seedInitialSessionState]);
+  }, [clearRecentSessions, clearRefreshDebounce, client, commitSessions, connectEpoch, seedInitialSessionState]);
 
   const handleExternalSessionRemovedRef = useRef<(sessionId: string) => void>(() => {});
 
   useEffect(() => {
-    if (!activeSessionId) return;
+    if (!bootReady) return;
     const epoch = connectEpoch;
     if (connectEpochRef.current !== epoch) return;
     let unsubscribed = false;
     const isStale = () => unsubscribed || connectEpochRef.current !== epoch;
+
+    const handleSessionSummaryChange = (change: any) => {
+      const deletingIds = getDeletingIdsForEpoch(epoch);
+      const result = applySessionSummaryChange(sessionsRef.current, change, deletingIds);
+      if (result.changed) {
+        sessionsSeqRef.current += 1;
+        commitSessions(result.sessions);
+        if (change?.deleted === true && typeof change.sessionId === "string") {
+          setGroupStore((prev) => removeSessionFromGroupStore(prev, change.sessionId));
+          pruneRecentSession(change.sessionId);
+          scrollMemoryRef.current.delete(change.sessionId);
+          sessionInputs.deleteSession(change.sessionId);
+        }
+      }
+      if (result.needsFullRefresh) {
+        fullRefreshPendingRef.current = true;
+        fullRefreshRetriesRef.current = 0;
+        scheduleDebouncedRefresh();
+      }
+      if (
+        change?.deleted === true &&
+        typeof change.sessionId === "string" &&
+        change.sessionId === activeSessionIdRef.current
+      ) {
+        handleExternalSessionRemovedRef.current(change.sessionId);
+      }
+    };
+
+    if (!activeSessionId) {
+      let hasConnectedOnce = false;
+      let lastActivationId: string | undefined = connActivationIdRef.current;
+      const unsubscribe = client.subscribeGlobalSessions({
+        onStatus: (status, h) => {
+          if (isStale()) return;
+          dispatchConn({ type: "subscribe_status", status, health: h });
+          if (status === "connected") {
+            const activationChanged = Boolean(
+              h?.activationId && lastActivationId && h.activationId !== lastActivationId,
+            );
+            if (hasConnectedOnce || activationChanged) {
+              void refreshSessions({ silent: true }).then((list) => {
+                if (list === null && connectEpochRef.current === epoch) {
+                  fullRefreshPendingRef.current = true;
+                  fullRefreshRetriesRef.current = 0;
+                  scheduleDebouncedRefresh();
+                }
+              });
+              if (activationChanged) {
+                void refreshCatalogAfterProviderChange();
+              }
+            }
+            hasConnectedOnce = true;
+            if (h?.activationId) lastActivationId = h.activationId;
+          }
+        },
+        onAuthError: (err) => {
+          if (isStale()) return;
+          dispatchConn({ type: "auth_failure", error: err });
+        },
+        onConnectError: (err) => {
+          if (isStale()) return;
+          dispatchConn({ type: "client_error", error: err });
+        },
+        onEvent: (ev) => {
+          if (isStale()) return;
+          if (ev?.type === "CUSTOM" && ev.name === "session_summary_changed") {
+            handleSessionSummaryChange(ev.value);
+          }
+        },
+      });
+      return () => {
+        unsubscribed = true;
+        unsubscribe();
+      };
+    }
 
     setSessionState((prev) =>
       prev?.sessionId === activeSessionId && !prev.hydrated && prev.activationId === undefined
@@ -977,34 +1059,28 @@ export function App() {
       onEvent: (ev) => {
         if (isStale()) return;
         if (ev?.type === "CUSTOM" && ev.name === "session_summary_changed") {
-          const change = ev.value;
-          const deletingIds = getDeletingIdsForEpoch(epoch);
-          const result = applySessionSummaryChange(sessionsRef.current, change, deletingIds);
-          if (result.changed) {
-            sessionsSeqRef.current += 1;
-            commitSessions(result.sessions);
-            if (change?.deleted === true && typeof change.sessionId === "string") {
-              setGroupStore((prev) => removeSessionFromGroupStore(prev, change.sessionId));
-              pruneRecentSession(change.sessionId);
-              scrollMemoryRef.current.delete(change.sessionId);
-              sessionInputs.deleteSession(change.sessionId);
-            }
-          }
-          if (result.needsFullRefresh) {
-            fullRefreshPendingRef.current = true;
-            fullRefreshRetriesRef.current = 0;
-            scheduleDebouncedRefresh();
-          }
-          if (change?.deleted === true && change.sessionId === activeSessionIdRef.current) {
-            handleExternalSessionRemovedRef.current(change.sessionId);
-          }
+          handleSessionSummaryChange(ev.value);
           return;
         }
         if (typeof ev?.sessionId === "string" && ev.sessionId !== activeSessionId) return;
-        if (ev?.type === "STATE_SNAPSHOT" && autoCreateFallbackSessionIdRef.current === activeSessionId) {
-          autoCreateFallbackSessionIdRef.current = null;
-        }
         setSessionState((prev) => applyAgUiEvent(prev?.sessionId === activeSessionId ? prev : createInitialSessionState(activeSessionId), ev));
+        if (ev?.type === "STATE_SNAPSHOT") {
+          const queue = ev.snapshot?.queue;
+          const queuedIds = new Set<string>();
+          for (const lane of [queue?.steer, queue?.followUp]) {
+            if (!Array.isArray(lane)) continue;
+            for (const item of lane) {
+              if (typeof item?.itemId === "string") queuedIds.add(item.itemId);
+            }
+          }
+          for (const pending of sessionInputs.get(activeSessionId).pending) {
+            if (queuedIds.has(pending.operationId)) {
+              sessionInputs.confirmPending(activeSessionId, pending.operationId);
+            } else if (pending.status === "unknown") {
+              void sessionInputs.verify(activeSessionId, pending.operationId);
+            }
+          }
+        }
         if (ev?.type === "CUSTOM" && ev.name === "message_committed" && ev.value?.message?.role === "user" && typeof ev.value.itemId === "string") {
           sessionInputs.confirmPending(activeSessionId, ev.value.itemId);
         }
@@ -1034,12 +1110,14 @@ export function App() {
       unsubscribe();
     };
   }, [
-    client,
     activeSessionId,
+    bootReady,
+    client,
     commitSessions,
     connectEpoch,
     getDeletingIdsForEpoch,
     pruneRecentSession,
+    refreshCatalogAfterProviderChange,
     refreshSessions,
     scheduleDebouncedRefresh,
     seedInitialSessionState,
@@ -1245,6 +1323,7 @@ export function App() {
   const selectSession = useCallback(
     (sessionId: string, historyMode: "push" | "replace" | "none" = "push", seed?: InitialSessionSeed) => {
       if (sessionId !== activeSessionIdRef.current) {
+        draftVisitSeqRef.current += 1;
         dispatchConn({ type: "clear_banner" });
         const seeded = seedInitialSessionState(sessionId, seed);
         sessionStateRef.current = seeded;
@@ -1358,7 +1437,9 @@ export function App() {
             recentIds: recentSessionOrderRef.current,
           },
         );
-        if (orderedIds.length <= 1) return;
+        if (orderedIds.length === 0 || (orderedIds.length === 1 && orderedIds[0] === activeSessionIdRef.current)) {
+          return;
+        }
         const currentIdx = activeSessionIdRef.current ? orderedIds.indexOf(activeSessionIdRef.current) : -1;
         const nextIdx =
           currentIdx < 0
@@ -1392,11 +1473,13 @@ export function App() {
     sidebarOpen,
   ]);
 
+  const handleNewSessionRef = useRef<(options?: { historyMode?: "push" | "replace" | "none" }) => void>(() => {});
+
   useEffect(() => {
     const epoch = connectEpoch;
     const handlePopState = () => {
       if (connectEpochRef.current !== epoch) return;
-      if (!activeSessionIdRef.current) return;
+      if (!bootReadyRef.current) return;
       const requestedId = readSessionIdFromSearch(window.location.search);
       const deletingIds = getDeletingIdsForEpoch(epoch);
       if (
@@ -1407,6 +1490,11 @@ export function App() {
         if (requestedId !== activeSessionIdRef.current) {
           selectSession(requestedId, "none");
         }
+        return;
+      }
+      const hasSessionParam = new URLSearchParams(window.location.search).has("session");
+      if (!hasSessionParam) {
+        handleNewSessionRef.current({ historyMode: "none" });
         return;
       }
       syncBrowserUrl(activeSessionIdRef.current, "replace");
@@ -1567,68 +1655,165 @@ export function App() {
 
   const activeSessionState =
     activeSessionId && sessionState?.sessionId === activeSessionId ? sessionState : null;
+  const isDraftMode = bootReady && activeSessionId === null;
+  const draftConfig = useMemo(
+    () => resolveDraftSessionConfig(visibleCatalog, draftPrefs),
+    [visibleCatalog, draftPrefs],
+  );
+  const draftSessionState = useMemo(
+    () => createDraftSessionState(draftConfig),
+    [draftConfig],
+  );
+
+  const enterEmptyDraftMode = useCallback(
+    (historyMode: "push" | "replace" | "none", preferredModel: { provider: string; id: string } | null) => {
+      draftVisitSeqRef.current += 1;
+      setDraftPrefs(
+        pruneDraftSessionPreferences(
+          {
+            modelOverride: null,
+            preferredModel,
+            thinkingOverride: null,
+          },
+          visibleCatalogRef.current,
+        ),
+      );
+      activeSessionIdRef.current = null;
+      sessionStateRef.current = null;
+      setActiveSessionId(null);
+      setSessionState(null);
+      if (historyMode !== "none") {
+        syncBrowserUrl(null, historyMode);
+      }
+      dispatchConn({ type: "clear_banner" });
+      closeSidebar();
+      setFocusComposerSignal((n) => n + 1);
+    },
+    [closeSidebar],
+  );
 
   const handleNewSession = useCallback(
-    async (options?: { historyMode?: "push" | "replace"; skipReuse?: boolean; fromNotFoundFallback?: boolean }) => {
+    (options?: { historyMode?: "push" | "replace" | "none" }) => {
       const epoch = connectEpoch;
-      if (connectEpochRef.current !== epoch || creatingSessionEpochRef.current === epoch) return;
-      if (!options?.skipReuse) {
-        const reusableId = findReusableEmptySessionId(
-          sortSessionsByMode(sessionsRef.current, "updated", { recentIds: recentSessionOrderRef.current }),
-          activeSessionIdRef.current,
-          {
-            hasLocalInput: (id) => sessionInputs.hasLocalInput(id),
-            deletingIds: getDeletingIdsForEpoch(epoch),
-            activeSessionState: sessionStateRef.current,
-          },
-        );
-        if (reusableId) {
-          if (reusableId !== activeSessionIdRef.current) {
-            selectSession(reusableId, options?.historyMode ?? "push");
-          } else {
-            closeSidebar();
-          }
-          setFocusComposerSignal((n) => n + 1);
-          return;
-        }
+      if (!bootReadyRef.current || connectEpochRef.current !== epoch) return;
+      if (activeSessionIdRef.current === null) {
+        closeSidebar();
+        setFocusComposerSignal((n) => n + 1);
+        return;
       }
-      const originSessionId = activeSessionIdRef.current;
+      const prevModel = sessionStateRef.current?.model;
+      const preferredModel =
+        prevModel?.provider && prevModel?.id
+          ? { provider: prevModel.provider, id: prevModel.id }
+          : null;
+      enterEmptyDraftMode(options?.historyMode ?? "push", preferredModel);
+    },
+    [closeSidebar, connectEpoch, enterEmptyDraftMode],
+  );
+  handleNewSessionRef.current = handleNewSession;
+
+  const handleSubmitDraft = useCallback(
+    async (options?: { asNew?: boolean; starter?: string }) => {
+      const epoch = connectEpoch;
+      if (
+        !bootReadyRef.current ||
+        connectEpochRef.current !== epoch ||
+        creatingSessionEpochRef.current === epoch
+      ) {
+        return;
+      }
+      if (draftConfig.hasNoEnabledModels) {
+        dispatchConn({
+          type: "client_error",
+          error: new Error("No enabled models available. Enable a provider in Settings before starting a session."),
+        });
+        return;
+      }
+      const currentDraftState = sessionInputs.get(DRAFT_SESSION_ID);
+      if (currentDraftState.readingImages) return;
+      const draftSnapshot =
+        options?.starter !== undefined
+          ? { text: options.starter, lane: "steer" as const, images: [] }
+          : currentDraftState.draft;
+      if (!draftSnapshot.text.trim() && !draftSnapshot.images.length) return;
+
+      const selectedModel = draftConfig.model;
+      const selectedThinking = draftConfig.thinkingLevel;
+      const submitVisitSeq = draftVisitSeqRef.current;
+
       creatingSessionEpochRef.current = epoch;
+      setIsCreatingDraftSession(true);
       dispatchConn({ type: "clear_banner" });
       try {
-        const nextModelRef = resolveNewSessionModelRef(visibleCatalog, activeSessionState?.model);
-        const id = await client.createSession(nextModelRef ? { modelRef: nextModelRef } : {});
+        const createdId = await client.createSession({
+          ...(selectedModel ? { modelRef: { provider: selectedModel.provider, id: selectedModel.id } } : {}),
+          ...(selectedThinking !== "off" ? { thinkingLevel: selectedThinking } : {}),
+        });
         if (connectEpochRef.current !== epoch) return;
-        recordRecentSession(id);
-        if (options?.fromNotFoundFallback) {
-          autoCreateFallbackSessionIdRef.current = id;
+
+        if (options?.starter === undefined) {
+          sessionInputs.clearDraft(DRAFT_SESSION_ID, draftSnapshot);
         }
-        if (activeSessionIdRef.current === originSessionId || activeSessionIdRef.current === null) {
-          selectSession(id, options?.historyMode ?? "push", { model: nextModelRef ?? undefined });
-          setFocusComposerSignal((n) => n + 1);
+
+        const deletingIds = getDeletingIdsForEpoch(epoch);
+        if (!deletingIds.has(createdId) && !sessionsRef.current.some((s) => s.sessionId === createdId)) {
+          const optimistic = createOptimisticSessionSummary(createdId, {
+            model: selectedModel,
+            thinkingLevel: selectedThinking,
+            firstMessage: draftSnapshot.text.trim() || undefined,
+            nowMs: Date.now(),
+          });
+          sessionsSeqRef.current += 1;
+          commitSessions(sortSessions([optimistic, ...sessionsRef.current]));
         }
-        await refreshSessions();
+
+        const submitPromise = sessionInputs.submitDraft(createdId, draftSnapshot);
+        recordRecentSession(createdId);
+
+        if (activeSessionIdRef.current === null && draftVisitSeqRef.current === submitVisitSeq) {
+          setDraftPrefs(EMPTY_DRAFT_PREFERENCES);
+          selectSession(createdId, "replace", {
+            model: selectedModel ?? undefined,
+            thinkingLevel: selectedThinking,
+          });
+        }
+
+        void Promise.resolve(submitPromise).finally(() => {
+          if (connectEpochRef.current !== epoch) return;
+          void refreshSessions({ silent: true }).then((list) => {
+            if (list === null && connectEpochRef.current === epoch) {
+              fullRefreshPendingRef.current = true;
+              fullRefreshRetriesRef.current = 0;
+              scheduleDebouncedRefresh();
+            }
+          });
+        });
       } catch (err) {
         if (connectEpochRef.current === epoch) {
-          dispatchConn({ type: "client_error", error: err });
+          if (err instanceof WebBrainAuthError) {
+            dispatchConn({ type: "auth_failure", error: err });
+          } else {
+            dispatchConn({ type: "client_error", error: err });
+          }
         }
       } finally {
         if (creatingSessionEpochRef.current === epoch) {
           creatingSessionEpochRef.current = null;
+          setIsCreatingDraftSession(false);
         }
       }
     },
     [
-      activeSessionState?.model,
       client,
-      closeSidebar,
+      commitSessions,
       connectEpoch,
+      draftConfig,
       getDeletingIdsForEpoch,
       recordRecentSession,
       refreshSessions,
+      scheduleDebouncedRefresh,
       selectSession,
       sessionInputs,
-      visibleCatalog,
     ],
   );
 
@@ -1655,24 +1840,7 @@ export function App() {
       selectSession(nextCandidate.sessionId, "replace");
       return;
     }
-    if (autoCreateFallbackSessionIdRef.current === removedId) {
-      autoCreateFallbackSessionIdRef.current = null;
-      activeSessionIdRef.current = null;
-      setActiveSessionId(null);
-      setSessionState(null);
-      syncBrowserUrl(null, "replace");
-      dispatchConn({ type: "subscribe_status", status: "offline" });
-      dispatchConn({
-        type: "client_error",
-        error: new Error("Unable to subscribe to newly created session. Check Brain Host health and retry."),
-      });
-      return;
-    }
-    activeSessionIdRef.current = null;
-    setActiveSessionId(null);
-    setSessionState(null);
-    syncBrowserUrl(null, "replace");
-    void handleNewSession({ historyMode: "replace", skipReuse: true, fromNotFoundFallback: true });
+    enterEmptyDraftMode("replace", null);
   };
 
   const handleRenameSession = useCallback(
@@ -1724,11 +1892,7 @@ export function App() {
           if (nextCandidate) {
             selectSession(nextCandidate.sessionId, "replace");
           } else {
-            activeSessionIdRef.current = null;
-            setActiveSessionId(null);
-            setSessionState(null);
-            syncBrowserUrl(null, "replace");
-            void handleNewSession({ historyMode: "replace", skipReuse: true });
+            enterEmptyDraftMode("replace", null);
           }
         }
       } catch (err) {
@@ -1746,7 +1910,7 @@ export function App() {
         }
       }
     },
-    [client, commitSessions, connectEpoch, handleNewSession, pruneRecentSession, selectSession, sessionInputs],
+    [client, commitSessions, connectEpoch, enterEmptyDraftMode, pruneRecentSession, selectSession, sessionInputs],
   );
 
   const currentModelKey = activeSessionState?.model
@@ -1761,24 +1925,38 @@ export function App() {
     recovering: Boolean(activeSessionState?.recovering),
     isUpdatingConfig,
     isRecoveryActionPending: recoveryAction !== null,
+    isDraftMode,
+    isCreatingDraftSession,
   });
 
   const handleModelChange = async (value: string) => {
+    if (!value || configLockReason !== null) return;
+    const sep = value.indexOf(":");
+    if (sep <= 0 || sep === value.length - 1) return;
+    const provider = value.slice(0, sep);
+    const id = value.slice(sep + 1);
+    if (isDraftMode) {
+      if (creatingSessionEpochRef.current === connectEpoch) return;
+      const nextSupported = visibleCatalog?.thinkingLevels?.[value] ?? ["off"];
+      setDraftPrefs((prev) => ({
+        ...prev,
+        modelOverride: { provider, id },
+        thinkingOverride:
+          prev.thinkingOverride && nextSupported.includes(prev.thinkingOverride)
+            ? prev.thinkingOverride
+            : null,
+      }));
+      return;
+    }
     const targetId = activeSessionId;
     if (
       !targetId ||
-      !value ||
       value === currentModelKey ||
-      configLockReason !== null ||
       isUpdatingConfigRef.current ||
       recoveryActionRef.current !== null
     ) {
       return;
     }
-    const sep = value.indexOf(":");
-    if (sep <= 0 || sep === value.length - 1) return;
-    const provider = value.slice(0, sep);
-    const id = value.slice(sep + 1);
     const epoch = connectEpoch;
     if (connectEpochRef.current !== epoch) return;
     const seq = ++configUpdateSeqRef.current;
@@ -1843,12 +2021,20 @@ export function App() {
   };
 
   const handleThinkingChange = async (thinkingLevel: string) => {
+    if (!thinkingLevel || configLockReason !== null) return;
+    if (isDraftMode) {
+      if (creatingSessionEpochRef.current === connectEpoch) return;
+      if (!draftConfig.supportedThinking.includes(thinkingLevel)) return;
+      setDraftPrefs((prev) => ({
+        ...prev,
+        thinkingOverride: thinkingLevel === "off" ? null : thinkingLevel,
+      }));
+      return;
+    }
     const targetId = activeSessionId;
     if (
       !targetId ||
-      !thinkingLevel ||
       thinkingLevel === activeSessionState?.thinkingLevel ||
-      configLockReason !== null ||
       isUpdatingConfigRef.current ||
       recoveryActionRef.current !== null
     ) {
@@ -2008,7 +2194,12 @@ export function App() {
     clearRefreshDebounce();
     fullRefreshPendingRef.current = false;
     fullRefreshRetriesRef.current = 0;
-    autoCreateFallbackSessionIdRef.current = null;
+    bootReadyRef.current = false;
+    setBootReady(false);
+    draftVisitSeqRef.current += 1;
+    creatingSessionEpochRef.current = null;
+    setIsCreatingDraftSession(false);
+    setDraftPrefs(EMPTY_DRAFT_PREFERENCES);
     scrollMemoryRef.current.clear();
     syncBrowserUrl(null, "replace");
     activeSessionIdRef.current = null;
@@ -2049,16 +2240,18 @@ export function App() {
     ? getSessionDisplayTitle(activeSession)
     : activeSessionId
       ? `Session ${activeSessionId.slice(0, 8)}`
-      : "Connecting…";
+      : bootReady
+        ? "New session"
+        : "Connecting…";
   const previewEmpty = Boolean(
     activeSessionId &&
-      (activeSession
-        ? activeSession.summary?.messageCount === 0 &&
-          !(typeof activeSession.summary?.firstMessage === "string" && activeSession.summary.firstMessage.trim().length > 0) &&
-          !activeSession.summary?.hasPendingQueue &&
-          !activeSession.runtime?.isStreaming &&
-          !activeSession.runtime?.recovering
-        : recentSessionOrder.has(activeSessionId)),
+      activeSession &&
+      activeSession.summary?.messageCount === 0 &&
+      !(typeof activeSession.summary?.firstMessage === "string" && activeSession.summary.firstMessage.trim().length > 0) &&
+      !activeSession.summary?.hasPendingQueue &&
+      !activeSession.runtime?.isStreaming &&
+      !activeSession.runtime?.recovering &&
+      !sessionInputs.hasLocalInput(activeSessionId),
   );
   const clusterPillLabel = getClusterPillLabel(conn, activeSessionState?.index);
   const onlineNodeCount = nodes.filter((n) => n.online).length;
@@ -2111,7 +2304,12 @@ export function App() {
           </div>
         </div>
 
-        <button type="button" className="btn-new-session" onClick={() => void handleNewSession()}>
+        <button
+          type="button"
+          className="btn-new-session"
+          disabled={!bootReady}
+          onClick={() => handleNewSession()}
+        >
           <MessageSquarePlus size={15} />
           <span>New Session</span>
         </button>
@@ -2226,7 +2424,7 @@ export function App() {
         connectionEpoch={connectEpoch}
         catalog={visibleCatalog}
         hiddenDefaultModel={hiddenDefaultModel}
-        currentModel={activeSessionState?.model}
+        currentModel={activeSessionId ? activeSessionState?.model : (draftConfig.model ?? undefined)}
         onLoadProviders={loadProviders}
         onToggleProviderEnabled={handleToggleProviderEnabled}
         onSaveProviderApiKey={saveProviderApiKey}
@@ -2335,39 +2533,78 @@ export function App() {
         )}
 
         <div className="workspace-body">
-          {activeSessionId && activeSessionState ? (
-            <HecatosThread
-              key={activeSessionId}
-              client={client}
-              sessionId={activeSessionId}
-              state={activeSessionState}
-              inputs={sessionInputs}
-              onError={handleThreadError}
-              catalog={visibleCatalog}
-              thinkingLevel={activeSessionState.thinkingLevel}
-              supportedThinking={supportedThinking}
-              configLockReason={configLockReason}
-              isUpdatingConfig={isUpdatingConfig}
-              recoveryAction={recoveryAction}
-              onRetryRecovery={() => void handleRetryRecovery()}
-              onDismissRecovery={() => void handleDismissRecovery()}
-              nodes={nodes}
-              nodesLoaded={nodesLoaded}
-              nodesLoading={nodesLoading}
-              nodesError={nodesError}
-              initialScrollMemory={scrollMemoryRef.current.get(activeSessionId)}
-              onSaveScrollMemory={saveScrollMemory}
-              focusComposerSignal={focusComposerSignal}
-              previewEmpty={previewEmpty}
-              onEnsureNodesLoaded={ensureNodesLoaded}
-              onRetryNodes={() => void refreshNodes(true)}
-              onSelectModel={(key) => void handleModelChange(key)}
-              onSelectThinking={(lvl) => void handleThinkingChange(lvl)}
-              onNewSession={() => void handleNewSession()}
-              onOpenNodes={openNodes}
-              onOpenAllSettings={() => openAllSettings(null, "general")}
-            />
-          ) : (
+          {isDraftMode ? (
+              <HecatosThread
+                key={DRAFT_SESSION_ID}
+                client={client}
+                sessionId={DRAFT_SESSION_ID}
+                state={draftSessionState}
+                inputs={sessionInputs}
+                onError={handleThreadError}
+                catalog={visibleCatalog}
+                thinkingLevel={draftConfig.thinkingLevel}
+                supportedThinking={draftConfig.supportedThinking}
+                configLockReason={configLockReason}
+                isUpdatingConfig={false}
+                recoveryAction={null}
+                onRetryRecovery={() => {}}
+                onDismissRecovery={() => {}}
+                nodes={nodes}
+                nodesLoaded={nodesLoaded}
+                nodesLoading={nodesLoading}
+                nodesError={nodesError}
+                initialScrollMemory={undefined}
+                onSaveScrollMemory={undefined}
+                focusComposerSignal={focusComposerSignal}
+                previewEmpty={true}
+                onEnsureNodesLoaded={ensureNodesLoaded}
+                onRetryNodes={() => void refreshNodes(true)}
+                onSelectModel={(key) => void handleModelChange(key)}
+                onSelectThinking={(lvl) => void handleThinkingChange(lvl)}
+                onNewSession={() => handleNewSession()}
+                onOpenNodes={openNodes}
+                onOpenAllSettings={() => openAllSettings(null, "general")}
+                onSubmitInput={handleSubmitDraft}
+                isCreatingSession={isCreatingDraftSession}
+                submitDisabledReason={
+                  draftConfig.hasNoEnabledModels
+                    ? "No enabled models. Enable a provider in Settings."
+                    : null
+                }
+              />
+            ) : activeSessionId && activeSessionState ? (
+              <HecatosThread
+                key={activeSessionId}
+                client={client}
+                sessionId={activeSessionId}
+                state={activeSessionState}
+                inputs={sessionInputs}
+                onError={handleThreadError}
+                catalog={visibleCatalog}
+                thinkingLevel={activeSessionState.thinkingLevel}
+                supportedThinking={supportedThinking}
+                configLockReason={configLockReason}
+                isUpdatingConfig={isUpdatingConfig}
+                recoveryAction={recoveryAction}
+                onRetryRecovery={() => void handleRetryRecovery()}
+                onDismissRecovery={() => void handleDismissRecovery()}
+                nodes={nodes}
+                nodesLoaded={nodesLoaded}
+                nodesLoading={nodesLoading}
+                nodesError={nodesError}
+                initialScrollMemory={scrollMemoryRef.current.get(activeSessionId)}
+                onSaveScrollMemory={saveScrollMemory}
+                focusComposerSignal={focusComposerSignal}
+                previewEmpty={previewEmpty}
+                onEnsureNodesLoaded={ensureNodesLoaded}
+                onRetryNodes={() => void refreshNodes(true)}
+                onSelectModel={(key) => void handleModelChange(key)}
+                onSelectThinking={(lvl) => void handleThinkingChange(lvl)}
+                onNewSession={() => handleNewSession()}
+                onOpenNodes={openNodes}
+                onOpenAllSettings={() => openAllSettings(null, "general")}
+              />
+            ) : (
             <div className="thread-empty">
               <p>Connecting to Hecatos Brain Host ({baseUrl})…</p>
             </div>

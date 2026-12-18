@@ -1,4 +1,3 @@
-import type { SessionUiState } from "./ag-ui-state.ts";
 import type { BrainSessionSummary } from "./brain-api.ts";
 import { buildGroupedSessions, getSessionDisplayTitle, type SessionGroupStore } from "./session-groups.ts";
 import type { SessionInputMeta } from "./session-inputs.ts";
@@ -504,61 +503,6 @@ export function buildUrlWithSession(href: string, sessionId: string | null): str
     url.searchParams.delete("session");
   }
   return `${url.pathname}${url.search}${url.hash}`;
-}
-
-export interface ReusableEmptySessionOptions {
-  hasLocalInput: (sessionId: string) => boolean;
-  deletingIds: ReadonlySet<string>;
-  activeSessionState?: SessionUiState | null;
-}
-
-export function isReusableEmptySession(
-  item: BrainSessionSummary,
-  opts: ReusableEmptySessionOptions,
-): boolean {
-  if (opts.deletingIds.has(item.sessionId)) return false;
-  if ((item.summary?.messageCount ?? 0) > 0) return false;
-  if (typeof item.summary?.firstMessage === "string" && item.summary.firstMessage.trim().length > 0) return false;
-  if (typeof item.config?.title === "string" && item.config.title.trim().length > 0) return false;
-  if (item.runtime?.isStreaming) return false;
-  if (isSessionAttention(item)) return false;
-  if (item.summary?.hasPendingQueue) return false;
-  if (opts.hasLocalInput(item.sessionId)) return false;
-
-  const active = opts.activeSessionState;
-  if (active && active.sessionId === item.sessionId) {
-    if (
-      active.committed.length > 0 ||
-      active.isRunning ||
-      active.recovering ||
-      Boolean(active.streamingMessage) ||
-      active.userQueue.steer.length > 0 ||
-      active.userQueue.followUp.length > 0
-    ) {
-      return false;
-    }
-  }
-  return true;
-}
-
-export function findReusableEmptySessionId(
-  sessions: readonly BrainSessionSummary[],
-  activeSessionId: string | null,
-  opts: ReusableEmptySessionOptions,
-): string | null {
-  if (activeSessionId) {
-    const active = sessions.find((s) => s.sessionId === activeSessionId);
-    if (active && isReusableEmptySession(active, opts)) {
-      return active.sessionId;
-    }
-  }
-  for (const item of sessions) {
-    if (item.sessionId === activeSessionId) continue;
-    if (isReusableEmptySession(item, opts)) {
-      return item.sessionId;
-    }
-  }
-  return null;
 }
 
 export function formatDocumentTitle(

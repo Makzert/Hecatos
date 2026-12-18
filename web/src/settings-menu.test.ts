@@ -728,3 +728,20 @@ test("formatDefaultModelError maps auth, network, timeout, legacy host, validati
     "Could not update default model. Retry in a moment.",
   );
 });
+
+test("getSessionConfigLockReason unlocks idle Draft Mode and locks while creating session", () => {
+  const base = {
+    activeSessionId: null,
+    hasSessionState: false,
+    hydrated: false,
+    isRunning: false,
+    recovering: false,
+    isUpdatingConfig: false,
+  };
+  assert.equal(getSessionConfigLockReason(base), "No active session");
+  assert.equal(getSessionConfigLockReason({ ...base, isDraftMode: true, isCreatingDraftSession: false }), null);
+  assert.equal(
+    getSessionConfigLockReason({ ...base, isDraftMode: true, isCreatingDraftSession: true }),
+    "Creating session…",
+  );
+});

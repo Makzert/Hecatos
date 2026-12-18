@@ -19,6 +19,7 @@ export interface HostSseHost {
   };
   readonly runtime: {
     readonly activationId?: string;
+    readonly executable?: boolean;
     readonly leadership?: unknown;
   };
   onEvent(fn: (event: unknown) => void): () => void;
@@ -40,6 +41,7 @@ export interface HostSseController {
   serveGlobalEvents(ctx: {
     request: IncomingMessage;
     response: ServerResponse;
+    url?: URL;
     corsHeaders: Record<string, string>;
     send: (status: number, value: unknown) => void;
   }): void;
@@ -81,10 +83,18 @@ export function createHostSseController(host: HostSseHost): HostSseController {
   function serveGlobalEvents(ctx: {
     request: IncomingMessage;
     response: ServerResponse;
+    url?: URL;
     corsHeaders: Record<string, string>;
     send: (status: number, value: unknown) => void;
   }): void {
-    const { request, response, corsHeaders, send } = ctx;
+    const { request, response, url, corsHeaders, send } = ctx;
+    const watchParam = url?.searchParams.get("watchSessions");
+    const watchSessions = watchParam === "1" || watchParam === "true";
+    const activationId = host.runtime.activationId;
+    if (watchSessions && (host.runtime.executable === false || !activationId)) {
+      send(503, { error: "leader_not_ready" });
+      return;
+    }
     const releaseSseSlot = acquireSseSlot();
     if (!releaseSseSlot) {
       send(429, { error: "too_many_sse_subscribers", message: "Too many concurrent SSE subscribers" });
@@ -93,6 +103,7 @@ export function createHostSseController(host: HostSseHost): HostSseController {
     response.writeHead(200, {
       "content-type": "text/event-stream",
       "cache-control": "no-cache",
+      ...(watchSessions ? { connection: "keep-alive" } : {}),
       ...corsHeaders,
     });
     let off = () => {};
@@ -120,7 +131,21 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       }
       response.write(frame);
     };
-    off = host.onEvent(writeEvent);
+    if (watchSessions) {
+      off = host.onEvent((rawEvent: unknown) => {
+        if (closed || response.destroyed) return;
+        if (!rawEvent || typeof rawEvent !== "object") return;
+        const event = rawEvent as Record<string, unknown>;
+        if (event.leadership !== activationId) return;
+        if (typeof event.sessionId !== "string" || !isUserSessionId(event.sessionId)) return;
+        const summaryFrame = translateCrossSessionEvent(event, activationId!);
+        if (summaryFrame) {
+          writeEvent(summaryFrame);
+        }
+      });
+    } else {
+      off = host.onEvent(writeEvent);
+    }
     response.once("close", closeGlobalStream);
     response.once("error", closeGlobalStream);
     request.once("aborted", closeGlobalStream);
@@ -129,7 +154,18 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       closeGlobalStream();
       return;
     }
-    writeEvent({ type: "state", leadership: host.runtime.leadership });
+    if (watchSessions) {
+      writeEvent({
+        type: "CUSTOM",
+        name: "sessions_watch_ready",
+        timestamp: Date.now(),
+        sessionId: "",
+        activationId: activationId!,
+        value: { leadership: host.runtime.leadership },
+      });
+    } else {
+      writeEvent({ type: "state", leadership: host.runtime.leadership });
+    }
   }
 
   async function serveSessionEvents(ctx: {

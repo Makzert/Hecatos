@@ -373,7 +373,7 @@ export function createBrainHostServer(
       }
 
       if (request.method === "GET" && url.pathname === "/events") {
-        sseController.serveGlobalEvents({ request, response, corsHeaders, send });
+        sseController.serveGlobalEvents({ request, response, url, corsHeaders, send });
         return;
       }
 

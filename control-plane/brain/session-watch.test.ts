@@ -815,3 +815,119 @@ test("concurrent configure() during suspended activate() serializes cleanly on l
     await host.stop();
   }
 });
+
+test("GET /events?watchSessions=1 enforces executable readiness, emits sessions_watch_ready + filtered summaries, and preserves raw GET /events", async () => {
+  const store = new MemoryBrainStageStore();
+  const host = new ManagedBrainHost({
+    store,
+    compactionIntervalMs: 0,
+    mcpReconcileIntervalMs: 0,
+    llmProvider: makeFakeLlmProvider(() => "Global watch reply"),
+  });
+  await host.start();
+  const srv = await startServer(host);
+  try {
+    // 1. Raw GET /events (no watchSessions) stays 100% raw-compatible
+    const rawStream = await openSseReader(`${srv.baseUrl}/events`, srv.headers);
+    try {
+      const initial = await rawStream.nextEvent();
+      assert.equal(initial?.type, "state");
+    } finally {
+      await rawStream.close();
+    }
+
+    // 2. GET /events?watchSessions=1 returns sessions_watch_ready + keep-alive and streams only lightweight user session summaries
+    const watchStream = await openSseReader(`${srv.baseUrl}/events?watchSessions=1`, srv.headers);
+    try {
+      assert.equal(watchStream.res.headers.get("connection")?.toLowerCase(), "keep-alive");
+      const readyFrame = await watchStream.nextEvent();
+      assert.equal(readyFrame?.type, "CUSTOM");
+      assert.equal(readyFrame?.name, "sessions_watch_ready");
+      assert.equal(readyFrame?.sessionId, "");
+      assert.equal(readyFrame?.activationId, host.runtime.activationId);
+
+      // Emit disallowed / stale / internal events directly through host publish pipeline and verify they are ignored
+      const publish = (host as any).publish.bind(host);
+      const activeActivation = host.runtime.activationId;
+      publish(null);
+      publish({ type: "message_update", sessionId: "user-s1", leadership: activeActivation, delta: "SECRET_DELTA" });
+      publish({ type: "session_created", sessionId: "runtime:internal", leadership: activeActivation });
+      publish({ type: "session_created", sessionId: "user-stale", leadership: "stale-activation" });
+
+      // Create and run a real user session; watch stream receives session_summary_changed with zero assistant/tool body leak
+      const createdId = await host.createSession({ title: "Draft Watch Target" });
+      const received: any[] = [];
+      const createdEv = await watchStream.nextEvent();
+      received.push(createdEv);
+      assert.equal(createdEv?.type, "CUSTOM");
+      assert.equal(createdEv?.name, "session_summary_changed");
+      assert.equal(createdEv?.sessionId, createdId);
+      assert.equal(createdEv?.value?.reason, "created");
+
+      const inputRes = await fetch(`${srv.baseUrl}/sessions/${encodeURIComponent(createdId)}/input`, {
+        method: "POST",
+        headers: { ...srv.headers, "content-type": "application/json" },
+        body: JSON.stringify({ text: "hello global watch", lane: "steer", operationId: "op-watch-1" }),
+      });
+      assert.equal(inputRes.status, 202);
+      let sawUserMessage = false;
+      const deadline = Date.now() + 4000;
+      while (Date.now() < deadline && !sawUserMessage) {
+        const ev = await watchStream.nextEvent(1500);
+        if (!ev) break;
+        received.push(ev);
+        assert.equal(ev.type, "CUSTOM");
+        assert.equal(ev.name, "session_summary_changed");
+        if (ev.value?.reason === "message" && ev.value?.firstMessage === "hello global watch") {
+          sawUserMessage = true;
+        }
+      }
+      assert.equal(sawUserMessage, true, "expected session_summary_changed for user message");
+      const serialized = JSON.stringify(received);
+      assert.equal(serialized.includes("SECRET_DELTA"), false);
+      assert.equal(serialized.includes("runtime:internal"), false);
+      assert.equal(serialized.includes("user-stale"), false);
+      assert.equal(serialized.includes("Global watch reply"), false, "assistant response text must not leak in summary stream");
+    } finally {
+      await watchStream.close();
+    }
+
+    // 3. Non-executable runtime (e.g., retiring / expired lease while activationId still set) fails closed with 503
+    const origRuntime = host.runtime;
+    Object.defineProperty(host, "runtime", {
+      configurable: true,
+      get: () => ({ ...origRuntime, executable: false, activationId: "act-retiring" }),
+    });
+    try {
+      const resNotExec = await fetch(`${srv.baseUrl}/events?watchSessions=1`, { headers: srv.headers });
+      assert.equal(resNotExec.status, 503);
+      assert.equal((await resNotExec.json() as any).error, "leader_not_ready");
+    } finally {
+      Object.defineProperty(host, "runtime", {
+        configurable: true,
+        value: origRuntime,
+        writable: true,
+      });
+    }
+
+    // 4. Missing activationId fails closed with 503
+    Object.defineProperty(host, "runtime", {
+      configurable: true,
+      get: () => ({ ...origRuntime, executable: true, activationId: undefined }),
+    });
+    try {
+      const resNoAct = await fetch(`${srv.baseUrl}/events?watchSessions=true`, { headers: srv.headers });
+      assert.equal(resNoAct.status, 503);
+      assert.equal((await resNoAct.json() as any).error, "leader_not_ready");
+    } finally {
+      Object.defineProperty(host, "runtime", {
+        configurable: true,
+        value: origRuntime,
+        writable: true,
+      });
+    }
+  } finally {
+    await srv.close();
+    await host.stop();
+  }
+});

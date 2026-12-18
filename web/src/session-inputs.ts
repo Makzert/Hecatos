@@ -5,6 +5,7 @@ import {
   type BrainInputLane,
   type WebBrainClient,
 } from "./brain-api.ts";
+import { DRAFT_SESSION_ID } from "./draft-session.ts";
 
 export const INPUT_IMAGE_TYPES = ["image/png", "image/jpeg", "image/gif", "image/webp"] as const;
 const MAX_INPUT_IMAGE_BYTES = 256 * 1024;
@@ -13,7 +14,7 @@ interface DraftImage extends BrainInputImage {
   name: string;
 }
 
-interface InputDraft {
+export interface InputDraft {
   text: string;
   lane: BrainInputLane;
   images: readonly DraftImage[];
@@ -139,6 +140,7 @@ export class SessionInputs {
   };
 
   private syncMetaSnapshot(sessionId: string, nextMeta: SessionInputMeta | null): void {
+    if (sessionId === DRAFT_SESSION_ID) return;
     const prevMeta = this.metaSnapshot.get(sessionId) ?? null;
     if (
       prevMeta === null && nextMeta === null ||
@@ -179,6 +181,23 @@ export class SessionInputs {
     this.update(sessionId, (state) => ({ ...state, draft: { ...state.draft, ...patch } }));
   }
 
+  clearDraft(sessionId: string, expectedDraft?: InputDraft) {
+    this.update(sessionId, (state) => {
+      if (expectedDraft !== undefined && !sameInput(state.draft, expectedDraft)) {
+        return state;
+      }
+      if (
+        state.draft.text === "" &&
+        state.draft.lane === "steer" &&
+        state.draft.images.length === 0 &&
+        state.feedback === undefined
+      ) {
+        return state;
+      }
+      return { ...state, draft: EMPTY_DRAFT, feedback: undefined };
+    });
+  }
+
   async attach(sessionId: string, files: readonly File[]) {
     const state = this.get(sessionId);
     if (!files.length || state.readingImages) return;
@@ -213,6 +232,7 @@ export class SessionInputs {
   }
 
   submit(sessionId: string, options: { asNew?: boolean; starter?: string } = {}) {
+    if (sessionId === DRAFT_SESSION_ID) return;
     const state = this.get(sessionId);
     const draft: InputDraft = options.starter === undefined ? state.draft : { ...EMPTY_DRAFT, text: options.starter };
     if ((!draft.text.trim() && !draft.images.length) || state.readingImages) return;
@@ -223,6 +243,18 @@ export class SessionInputs {
     const pending: PendingInput = { operationId: makeOperationId(), draft, status: "sending" };
     this.update(sessionId, (previous) => ({ ...previous,
       draft: options.starter === undefined ? EMPTY_DRAFT : previous.draft,
+      pending: [...previous.pending, pending],
+      feedback: undefined,
+    }));
+    return this.send(sessionId, pending);
+  }
+
+  submitDraft(sessionId: string, draft: InputDraft) {
+    if (sessionId === DRAFT_SESSION_ID) return;
+    if (!draft.text.trim() && !draft.images.length) return;
+    const pending: PendingInput = { operationId: makeOperationId(), draft, status: "sending" };
+    this.update(sessionId, (previous) => ({
+      ...previous,
       pending: [...previous.pending, pending],
       feedback: undefined,
     }));
@@ -277,7 +309,9 @@ export class SessionInputs {
 
   confirmPending(sessionId: string, operationId: string) {
     const pending = this.get(sessionId).pending.find((input) => input.operationId === operationId);
-    if (pending) this.replace(sessionId, pending, undefined, "Confirmed: original message was received.");
+    if (!pending) return;
+    const feedback = pending.status === "sending" ? undefined : "Confirmed: original message was received.";
+    this.replace(sessionId, pending, undefined, feedback);
   }
 
   dismiss(sessionId: string, operationId: string) {
@@ -287,6 +321,7 @@ export class SessionInputs {
   }
 
   async clearQueue(sessionId: string) {
+    if (sessionId === DRAFT_SESSION_ID) return;
     if (this.get(sessionId).clearing) return;
     const expected = this.options.getQueueStamp?.(sessionId);
     this.update(sessionId, (state) => ({ ...state, clearing: true }));
