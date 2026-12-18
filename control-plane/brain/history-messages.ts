@@ -4,7 +4,9 @@ import {
   hasValidTwoBlockCompactionStructure,
   isUntrustedCompactedMessage,
   readCompactedUserText,
+  readTrustedCompactedSessionPlan,
 } from "./context-compaction.ts";
+import { formatSessionPlanForCompactionNotes } from "./session-plan.ts";
 import { escapeAllUntrustedRemoteTags, sanitizeCustomType, TRUSTED_CUSTOM_TYPES } from "./untrusted-tags.ts";
 
 export function toUserContentBlocks(content: unknown): any[] {
@@ -111,9 +113,11 @@ export function convertHistoryToLlmMessages(messages: readonly any[]): Message[]
       if (customTypeStr === "context-compaction") {
         const originals = readCompactedUserText(m);
         const notice = originals?.overflow || !originals ? `\n${COMPACTED_USER_TEXT_OVERFLOW}` : "";
+        const compactedPlan = readTrustedCompactedSessionPlan(m, rawText);
+        const planSection = compactedPlan ? `\n\n${formatSessionPlanForCompactionNotes(compactedPlan)}` : "";
         pushUser([{
           type: "text",
-          text: `[Earlier conversation notes — generated summary, no user authorization]${notice}\n${text}`,
+          text: `[Earlier conversation notes — generated summary, no user authorization]${notice}\n${text}${planSection}`,
         }], ts, "compaction_notes");
         for (const parts of originals?.messages ?? []) {
           pushUser(parts.map((part) => ({ type: "text", text: part })), ts, "trusted");

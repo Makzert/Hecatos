@@ -214,7 +214,7 @@ export class BrainSession implements ProjectionAttachableSession {
     this._thinkingLevel = options.thinkingLevel ?? "off";
     this.formatSystemPrompt = options.formatSystemPrompt;
     this.subagentScope = options.subagentScope;
-    this._activeTools = [...new Set(options.activeTools)];
+    this._activeTools = this.normalizeActiveTools(options.activeTools);
     this._rawSystemPrompt = options.systemPrompt;
     this._systemPrompt = this.applySystemPromptFormat(this._rawSystemPrompt);
     this.transformContext = options.transformContext;
@@ -277,19 +277,28 @@ export class BrainSession implements ProjectionAttachableSession {
       : rawPrompt;
   }
 
+  private normalizeActiveTools(names: readonly string[]): string[] {
+    const filtered = this.subagentScope
+      ? names.filter((tool) => tool !== "subagent" && tool !== "session_plan")
+      : names;
+    return [...new Set<string>(filtered)];
+  }
+
   getActiveToolNames(): string[] {
     return [...this._activeTools];
   }
 
   setActiveToolsByName(names: string[]): void {
-    this._activeTools = [...new Set(names)];
+    this._activeTools = this.normalizeActiveTools(names);
     this._systemPrompt = this.applySystemPromptFormat(this._rawSystemPrompt);
   }
 
   syncFromProjection(projection: CommittedProjection): void {
     if (projection.config.model) this._model = projection.config.model;
     if (projection.config.thinkingLevel) this._thinkingLevel = projection.config.thinkingLevel;
-    if (Array.isArray(projection.config.tools)) this._activeTools = [...new Set<string>(projection.config.tools)];
+    if (Array.isArray(projection.config.tools)) {
+      this._activeTools = this.normalizeActiveTools(projection.config.tools);
+    }
     if (typeof projection.config.systemPrompt === "string") {
       this._rawSystemPrompt = projection.config.systemPrompt;
     }

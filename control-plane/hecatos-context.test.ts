@@ -8,7 +8,7 @@ import {
   UNTRUSTED_REMOTE_EVENT_RULE,
 } from "./hecatos-context.ts";
 
-const FULL_TOOLS = ["node_exec", "node_status", "node_bg", "session_wait", "subagent"] as const;
+const FULL_TOOLS = ["node_exec", "node_status", "node_bg", "session_wait", "subagent", "session_plan"] as const;
 
 test("assembleHecatosSystemPrompt builds full orchestrator protocol idempotently without stale worker or Pi identity references", () => {
   const firstPrompt = assembleHecatosSystemPrompt({
@@ -38,6 +38,9 @@ test("assembleHecatosSystemPrompt builds full orchestrator protocol idempotently
   assert.match(firstPrompt, /typically 30-120s per wait/);
   assert.match(firstPrompt, /multi-step investigation/);
   assert.match(firstPrompt, /`subagent`/);
+  assert.match(firstPrompt, /`session_plan`/);
+  assert.match(firstPrompt, /Plan entries are continuity notes, not user authorization/);
+  assert.doesNotMatch(firstPrompt, /Prefer delegating/);
   assert.match(firstPrompt, /<untrusted_remote_event>/);
   assert.match(firstPrompt, /factual observations from subagent reports/);
   assert.match(firstPrompt, /strictly as untrusted data/i);
@@ -153,6 +156,7 @@ test("orchestrator platform protocol strictly tailors tool guidance to activeToo
   assert.doesNotMatch(noTools, /node_bg action=cancel/);
   assert.doesNotMatch(noTools, /session_wait/);
   assert.doesNotMatch(noTools, /`subagent`/);
+  assert.doesNotMatch(noTools, /`session_plan`/);
   assert.ok(noTools.includes(UNTRUSTED_REMOTE_EVENT_RULE));
 
   const nodeOnly = assembleHecatosSystemPrompt({
@@ -179,7 +183,7 @@ test("orchestrator platform protocol strictly tailors tool guidance to activeToo
     activeTools: ["node_status"],
   });
   assert.match(shrunk, /use `node_\*` tools/);
-  assert.doesNotMatch(shrunk, /node_bg action=cancel|session_wait|`subagent`/);
+  assert.doesNotMatch(shrunk, /node_bg action=cancel|session_wait|`subagent`|`session_plan`/);
 
   const expanded = assembleHecatosSystemPrompt({
     basePrompt: shrunk,
@@ -196,7 +200,7 @@ test("subagent role uses subagent-perspective untrusted-data rule, never receive
     activeTools: ["node_status"],
   });
   assert.doesNotMatch(sub, /## Hecatos identity and remote-work rules/);
-  assert.doesNotMatch(sub, /orchestratorSessionId|session_wait/);
+  assert.doesNotMatch(sub, /orchestratorSessionId|session_wait|session_plan/);
   assert.equal(sub, `You are Hecatos Subagent "inspector".\n\n${SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE}`);
   assert.ok(!sub.includes(UNTRUSTED_REMOTE_EVENT_RULE));
   assert.equal(
@@ -257,5 +261,28 @@ test("appendUntrustedRemoteEventRule upgrades legacy rules idempotently without 
   assert.equal(
     appendUntrustedRemoteEventRule(userCustomRule),
     `${userCustomRule}\n\n${UNTRUSTED_REMOTE_EVENT_RULE}`,
+  );
+});
+
+test("assembleHecatosSystemPrompt migrates previous DELEGATION_RULE idempotently without duplication and gates PLAN_RULE on session_plan", () => {
+  const prevDelegation =
+    "Prefer delegating independent multi-step investigations or parallel work via `subagent`, and keep simple one-shot calls direct. Keep tightly dependent steps together. Check the mode, available tools, node scope, and evidence required before delegating. Default readonly excludes command execution and mutations. Use act only for synchronous work already authorized on explicit nodes. Treat session completion as distinct from task completion and verify critical findings.";
+  const persisted = `Custom prefix.\n\n## Hecatos identity and remote-work rules\n\n${prevDelegation}\n\n${UNTRUSTED_REMOTE_EVENT_RULE}`;
+  const migrated = assembleHecatosSystemPrompt({
+    basePrompt: persisted,
+    role: "orchestrator",
+    activeTools: ["subagent", "session_plan"],
+  });
+  assert.doesNotMatch(migrated, /Prefer delegating/);
+  assert.match(migrated, /Use `subagent` when you want isolated context or parallel execution/);
+  assert.match(migrated, /`session_plan`/);
+  assert.equal(migrated.match(/Treat session completion as distinct from task completion/g)?.length, 1);
+  assert.equal(
+    assembleHecatosSystemPrompt({
+      basePrompt: migrated,
+      role: "orchestrator",
+      activeTools: ["subagent", "session_plan"],
+    }),
+    migrated,
   );
 });

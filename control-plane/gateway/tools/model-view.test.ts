@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { validateToolArguments } from "@earendil-works/pi-ai";
 import { toPiAiTool } from "../../runtime/tool-contract.ts";
+import { createSessionPlanToolDefinition } from "../../brain/session-plan.ts";
 import { createSubagentToolDefinition } from "../../subagents/tool.ts";
 import { buildMcpToolList, toMcpAdvertisedSchema } from "../mcp-protocol.ts";
 import { createGatewayServices } from "../runtime.ts";
@@ -13,6 +14,7 @@ test("all gateway + subagent modelView schemas are flat objects (zero top-level 
     const tools = [
       ...buildGatewayTools(services),
       createSubagentToolDefinition({ getActiveTools: () => [], getThinkingLevel: () => "off" }),
+      createSessionPlanToolDefinition(),
     ];
     const active = new Set(tools.map((t) => t.name));
 
@@ -158,6 +160,7 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
     const tools = [
       ...buildGatewayTools(services),
       createSubagentToolDefinition({ getActiveTools: () => [], getThinkingLevel: () => "off" }),
+      createSessionPlanToolDefinition(),
     ];
     const active = new Set(tools.map((t) => t.name));
 
@@ -166,7 +169,7 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
       assert.equal(JSON.stringify(tool.parameters).includes("~optional"), false, `${tool.name} raw parameters leaked ~optional`);
       const orch = toPiAiTool(tool, { activeTools: active, recovering: false });
       assert.equal(JSON.stringify(orch.parameters).includes("~optional"), false, `${tool.name} orch modelView leaked ~optional`);
-      if (tool.name !== "subagent") {
+      if (tool.name !== "subagent" && tool.name !== "session_plan") {
         const sub = toPiAiTool(tool, {
           activeTools: active,
           subagent: { mode: "readonly", allowedNodes: ["alpha"] },
@@ -254,6 +257,14 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
         arguments: { action: "write", node: "bogon", bgId: "b1", input: null, eof: true },
       }),
       { action: "write", node: "bogon", bgId: "b1", eof: true },
+    );
+    const sessionPlanTool = tools.find((t) => t.name === "session_plan")!;
+    assert.deepEqual(
+      validateToolArguments(toPiAiTool(sessionPlanTool), {
+        type: "toolCall", id: "sp-1", name: "session_plan",
+        arguments: { goal: null, steps: [{ title: "Inspect", status: "in_progress", note: null }] },
+      }),
+      { steps: [{ title: "Inspect", status: "in_progress" }] },
     );
 
     // 4. Legacy recovery schema stays available and fail-closed on legacyRecoveryParameters.

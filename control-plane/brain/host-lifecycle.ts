@@ -25,7 +25,7 @@ import type { BrainHostOptions, HostedSession } from "./host.ts";
 export const DEFAULT_HOST_TOOLS = [
   "node_exec", "node_read", "node_image", "node_video", "node_image_model", "node_video_model",
   "node_write", "node_edit", "node_session", "node_bg", "node_fs", "node_upload", "node_download",
-  "node_transfer", "node_list", "node_update", "node_status", "session_wait", "node_recover", "subagent",
+  "node_transfer", "node_list", "node_update", "node_status", "session_wait", "node_recover", "subagent", "session_plan",
 ];
 export const VALID_THINKING_LEVELS = new Set(["off", "minimal", "low", "medium", "high", "xhigh", "max"]);
 
@@ -641,7 +641,7 @@ export async function createHostSessionNow(
   if (typeof cwd !== "string" || !isAbsolute(cwd)) throw new Error("committed session cwd must be an absolute project identity");
   const isSubagent = isSubagentSessionId(sessionId);
   const configuredTools: string[] = Array.isArray(config.tools) ? config.tools : DEFAULT_HOST_TOOLS;
-  const sessionTools = [...new Set(isSubagent ? configuredTools.filter((t) => t !== "subagent") : configuredTools)];
+  const sessionTools = [...new Set(isSubagent ? configuredTools.filter((t) => t !== "subagent" && t !== "session_plan") : configuredTools)];
   if (config.thinkingLevel !== undefined && !VALID_THINKING_LEVELS.has(config.thinkingLevel)) {
     throw new Error("invalid thinking level");
   }

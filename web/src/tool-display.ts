@@ -1,4 +1,5 @@
 import { parseBgWatcherEventDisplay, type BgStepPayload, type BgWatcherEventMeta } from "./ag-ui-state.ts";
+import { formatSessionPlanPreview } from "./session-plan.ts";
 
 export interface MediaDetails {
   node: string;
@@ -258,6 +259,9 @@ function formatToolActionPreview(toolName: string, args: unknown): string | unde
       return `${tasks.length} task${tasks.length === 1 ? "" : "s"}`;
     }
   }
+  if (toolName === "session_plan") {
+    return formatSessionPlanPreview(rec);
+  }
   if (typeof rec.command === "string" && rec.command.trim()) {
     return compactPreview(isExec ? `$ ${rec.command}` : rec.command);
   }
@@ -416,10 +420,10 @@ export function summarizeProcessGroup(
         toolCount > 1
           ? `Running ${activeTool.toolName}… (${doneTools}/${toolCount})`
           : `Running ${activeTool.toolName}…`;
-      preview = activeTool.preview;
+      preview = activeTool.preview ?? latestNoteText;
     } else if (runningToolCount > 1) {
       label = `Running ${runningToolCount} tools… (${doneTools}/${toolCount})`;
-      preview = activeTool?.preview;
+      preview = activeTool?.preview ?? latestNoteText;
     } else if (totalSteps > 0) {
       const unit = totalSteps === 1 ? "step" : "steps";
       label = hasRunningReasoning
@@ -435,7 +439,7 @@ export function summarizeProcessGroup(
       pendingToolCount > 0
         ? `1 step · ${lastTool.toolName} (unfinished)`
         : `1 step · ${lastTool.toolName}`;
-    preview = lastTool.preview;
+    preview = lastTool.preview ?? latestNoteText;
   } else if (totalSteps === 1 && bgEventCount === 1) {
     label = "1 background event";
     preview = latestBgPreview;
@@ -444,6 +448,7 @@ export function summarizeProcessGroup(
       pendingToolCount > 0
         ? `${totalSteps} steps (${pendingToolCount} unfinished)`
         : `${totalSteps} steps`;
+    preview = latestNoteText;
   } else if (noteCount > 0) {
     label = noteCount === 1 ? "1 intermediate note" : `${noteCount} intermediate notes`;
     preview = latestNoteText;

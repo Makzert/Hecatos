@@ -40,10 +40,12 @@ import {
   type SlashCommandId,
 } from "../composer-commands.ts";
 import { INPUT_IMAGE_TYPES, type SessionInputs } from "../session-inputs.ts";
+import { extractLatestSessionPlan } from "../session-plan.ts";
 import { groupAssistantParts } from "../tool-display.ts";
 import { ComposerModelPicker } from "./ComposerModelPicker.tsx";
 import { HecatosLogo } from "./HecatosLogo.tsx";
 import { MarkdownText } from "./MarkdownText.tsx";
+import { SessionPlanPanel } from "./SessionPlanPanel.tsx";
 import {
   BgWatcherCard,
   createHecatosToolFallback,
@@ -235,6 +237,10 @@ export function HecatosThread({
   onOpenAllSettings: () => void;
 }) {
   const rawMessages = useMemo(() => buildUiMessages(state), [state]);
+  const latestSessionPlan = useMemo(
+    () => extractLatestSessionPlan(state.committed),
+    [state.committed],
+  );
   const messages = useMemo(
     () => projectThreadMessages(rawMessages, state.isRunning),
     [rawMessages, state.isRunning],
@@ -928,6 +934,13 @@ export function HecatosThread({
                 </>
               )}
             </section>
+          )}
+          {!isWelcomeMode && latestSessionPlan && (
+            <SessionPlanPanel
+              key={sessionId}
+              plan={latestSessionPlan}
+              isRunning={state.isRunning}
+            />
           )}
           {hasQueue && (
             <section className="session-input-panel" aria-label="Queued messages">

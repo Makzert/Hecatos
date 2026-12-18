@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { parseBgWatcherEventDisplay, type BgWatcherEventMeta } from "../ag-ui-state.ts";
 import type { WebBrainClient } from "../brain-api.ts";
+import { formatSessionPlanPreview } from "../session-plan.ts";
 import {
   extractMediaDetails,
   extractToolResultText,
@@ -545,7 +546,9 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
         ? isRunning || isUnfinished
           ? `${subagentBatch.total} task${subagentBatch.total === 1 ? "" : "s"}`
           : `${subagentBatch.succeeded}/${subagentBatch.total} succeeded`
-        : typeof argsObj.command === "string" && argsObj.command.trim()
+        : toolName === "session_plan"
+          ? formatSessionPlanPreview(argsObj)
+          : typeof argsObj.command === "string" && argsObj.command.trim()
           ? argsObj.command.trim()
           : typeof argsObj.program === "string" && argsObj.program.trim()
             ? [

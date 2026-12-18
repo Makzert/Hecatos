@@ -115,6 +115,7 @@ import {
 } from "../subagents/managed-runner.ts";
 import { createSubagentGateHandler, createSubagentTurnTransform } from "../subagents/gate.ts";
 import { createSubagentToolDefinition } from "../subagents/tool.ts";
+import { createSessionPlanToolDefinition } from "./session-plan.ts";
 import {
   isInternalSessionId,
   isSubagentSessionId,
@@ -1065,7 +1066,7 @@ export class ManagedBrainHost {
     originalCalls = setOriginalRecoveryCalls(view.sessionId, pending.map((item) => item.callInstanceId));
 
     const configuredTools: string[] = Array.isArray(view.config.tools) ? view.config.tools : DEFAULT_HOST_TOOLS;
-    const sessionTools = isSubagent ? configuredTools.filter((t) => t !== "subagent") : configuredTools;
+    const sessionTools = isSubagent ? configuredTools.filter((t) => t !== "subagent" && t !== "session_plan") : configuredTools;
 
     const toolRegistry = new HecatosToolRegistry();
     registerHecatosGatewayTools(toolRegistry, getSharedGatewayServices());
@@ -1075,6 +1076,7 @@ export class ManagedBrainHost {
         getActiveTools: () => createdSession?.getActiveToolNames() ?? sessionTools,
         getThinkingLevel: () => createdSession?.thinkingLevel ?? "off",
       }));
+      toolRegistry.register(createSessionPlanToolDefinition());
     }
 
     const subagentGate = isSubagent && subagentMeta
@@ -1732,7 +1734,11 @@ export class ManagedBrainHost {
       if (changes.thinkingLevel !== undefined && !VALID_THINKING_LEVELS.has(changes.thinkingLevel)) throw new Error("invalid thinking level");
       if (config.model && !config.model.reasoning) config.thinkingLevel = "off";
       if (config.systemPrompt !== undefined && typeof config.systemPrompt !== "string") throw new Error("systemPrompt must be text");
-      if (config.tools && (!Array.isArray(config.tools) || config.tools.some((tool: unknown) => typeof tool !== "string" || !DEFAULT_HOST_TOOLS.includes(tool)))) throw new Error("invalid managed tool set");
+      if (Object.hasOwn(changes, "tools") && changes.tools !== undefined) {
+        if (!Array.isArray(config.tools) || config.tools.some((tool: unknown) => typeof tool !== "string" || !DEFAULT_HOST_TOOLS.includes(tool))) {
+          throw new Error("invalid managed tool set");
+        }
+      }
       if (Array.isArray(config.tools)) config.tools = [...new Set(config.tools)];
       const epoch = this.incarnationEpoch;
       const token = hosted.token;

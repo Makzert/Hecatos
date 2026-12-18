@@ -5,6 +5,12 @@ import type { CommittedStage } from "./stage-store.ts";
 import { toolInvocations } from "./tool-invocations.ts";
 import { truncateUtf8 } from "../subagents/utf8.ts";
 import {
+  formatSessionPlanForCompactionNotes,
+  readCompactedSessionPlan,
+  readSessionPlanSnapshot,
+  type SessionPlanSnapshot,
+} from "./session-plan.ts";
+import {
   containsUntrustedRemoteTagToken,
   sanitizeUntrustedRoleLabel,
   sanitizeUntrustedTagType,
@@ -98,11 +104,51 @@ function collectCompactedUserText(
   return out;
 }
 
+export function readTrustedCompactedSessionPlan(
+  message: any,
+  rawOverride?: string,
+): SessionPlanSnapshot | undefined {
+  if (message?.role !== "custom" || message.customType !== "context-compaction") return undefined;
+  const rawText = rawOverride ?? messagePlainText(message);
+  const isTrusted = !isUntrustedCompactedMessage(message) || hasValidTwoBlockCompactionStructure(message, rawText);
+  if (!isTrusted) return undefined;
+  return readCompactedSessionPlan(message);
+}
+
+function collectCompactedSessionPlan(
+  stages: readonly CommittedStage[],
+  cutIndex: number,
+): SessionPlanSnapshot | undefined {
+  let priorCheckpoint: CommittedStage | undefined;
+  for (const item of stages) {
+    if (item.stage.kind === "compaction_checkpoint") priorCheckpoint = item;
+  }
+  const priorPayload = priorCheckpoint?.stage.payload as any;
+  const priorPruneUpToIndex =
+    typeof priorPayload?.pruneUpToIndex === "number" && Number.isFinite(priorPayload.pruneUpToIndex)
+      ? priorPayload.pruneUpToIndex
+      : 0;
+  let latest = readTrustedCompactedSessionPlan(priorPayload?.summaryMessage);
+  for (const { stage, receipt } of stages) {
+    if (stage.kind === "compaction_checkpoint" || receipt.index <= priorPruneUpToIndex || receipt.index > cutIndex) continue;
+    if (stage.kind !== "tool_result") continue;
+    const msg = stage.historyDelta as any;
+    if (msg?.role !== "toolResult" || msg.toolName !== "session_plan" || msg.isError) continue;
+    const parsed = readSessionPlanSnapshot(msg.details?.sessionPlan);
+    if (!parsed) continue;
+    latest = parsed.steps.length === 0 ? undefined : parsed;
+  }
+  return latest;
+}
+
 function estimateMessageChars(message: any): number {
   if (!message || typeof message !== "object") return 0;
   const originals = readCompactedUserText(message);
-  const extra = originals ? originals.messages.reduce((n, turn) =>
-    n + 24 + turn.reduce((sum, text) => sum + text.length + 8, 0), 0) : 0;
+  const plan = readTrustedCompactedSessionPlan(message);
+  const extra =
+    (originals ? originals.messages.reduce((n, turn) =>
+      n + 24 + turn.reduce((sum, text) => sum + text.length + 8, 0), 0) : 0) +
+    (plan ? formatSessionPlanForCompactionNotes(plan).length + 2 : 0);
   const content = message.content;
   if (typeof content === "string") return content.length + extra;
   if (Array.isArray(content)) {
@@ -115,9 +161,9 @@ function estimateMessageChars(message: any): number {
         try { total += JSON.stringify(part).length; } catch { total += 64; }
       }
     }
-    return total;
+    return total + extra;
   }
-  try { return JSON.stringify(content ?? "").length; } catch { return 64; }
+  try { return JSON.stringify(content ?? "").length + extra; } catch { return 64 + extra; }
 }
 
 export function estimateHistoryTokens(messages: readonly any[]): number {
@@ -471,8 +517,18 @@ export async function generateCompactionSummaryMessage(params: {
   const summaryOverhead = Buffer.byteLength(notice + untrustedSuffix + COMPACTED_USER_TEXT_OVERFLOW) + 256;
   const userText = collectCompactedUserText(chosenPrunedStages, chosenCutIndex,
     Math.min(summaryInputBytes - digestBytes, finalContextBytes - summaryOverhead - 512));
-  const mainSummaryBytes = Math.min(MAX_SUMMARY_BYTES,
-    Math.max(0, finalContextBytes - summaryOverhead - wireBytes(userText) - userText.messages.reduce((n, turn) => n + 24 + 8 * turn.length, 0)));
+  const remainingAfterUserText = Math.max(
+    0,
+    finalContextBytes - summaryOverhead - wireBytes(userText) - userText.messages.reduce((n, turn) => n + 24 + 8 * turn.length, 0),
+  );
+  const candidateSessionPlan = collectCompactedSessionPlan(chosenPrunedStages, chosenCutIndex);
+  const planPromptBytes = candidateSessionPlan
+    ? Buffer.byteLength(`\n\n${formatSessionPlanForCompactionNotes(candidateSessionPlan)}`, "utf8")
+    : 0;
+  const preservedSessionPlan =
+    candidateSessionPlan && planPromptBytes <= remainingAfterUserText ? candidateSessionPlan : undefined;
+  const effectivePlanBytes = preservedSessionPlan ? planPromptBytes : 0;
+  const mainSummaryBytes = Math.min(MAX_SUMMARY_BYTES, Math.max(0, remainingAfterUserText - effectivePlanBytes));
   let summaryText = truncateUtf8(trustedDigest, mainSummaryBytes).text;
   if (!hasCustomStreamOverride && mainSummaryBytes > 0 && (notes.length || userText.messages.length)
     && digestBytes + wireBytes(userText) <= summaryInputBytes) {
@@ -518,6 +574,7 @@ export async function generateCompactionSummaryMessage(params: {
       includesUntrustedOutputs: Boolean(includesUntrustedOutputs),
       compactionFormat: TWO_BLOCK_COMPACTION_FORMAT,
       userText,
+      ...(preservedSessionPlan ? { sessionPlan: preservedSessionPlan } : {}),
     },
     timestamp: Date.now(),
   };

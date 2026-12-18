@@ -414,3 +414,61 @@ test("summarizeProcessGroup handles pure reasoning vs multi-block reasoning, liv
   assert.equal(extractMediaDetails({ details: { node: "n1", path: "/a.png", mediaType: "audio" } }), undefined);
   assert.equal(summarizeProcessGroup([], [0, 5], { isRunning: false, isTailActive: false }).label, "Steps");
 });
+
+test("summarizeProcessGroup surfaces latest step-note fallback and session_plan tool previews", () => {
+  // Running preview-less tool falls back to latest step-note
+  const runningNoteFallback = [
+    { type: "data", name: "step-note", data: { text: "Probing cluster health across 9 nodes" } },
+    { type: "tool-call", toolName: "node_status", args: {}, status: { type: "running" } },
+  ];
+  const activeFallback = summarizeProcessGroup(runningNoteFallback, [0, 1], { isRunning: true, isTailActive: true });
+  assert.equal(activeFallback.label, "Running node_status…");
+  assert.equal(activeFallback.preview, "Probing cluster health across 9 nodes");
+
+  // Completed 1-step preview-less tool also falls back to latest step-note
+  const doneSingleFallback = [
+    { type: "data", name: "step-note", data: { text: "Checked cluster health" } },
+    { type: "tool-call", toolName: "node_status", args: {}, status: { type: "complete" }, result: { ok: true } },
+  ];
+  const singleDone = summarizeProcessGroup(doneSingleFallback, [0, 1], { isRunning: false, isTailActive: false });
+  assert.equal(singleDone.label, "1 step · node_status");
+  assert.equal(singleDone.preview, "Checked cluster health");
+
+  // Completed multi-step group surfaces latest intermediate step-note (and stays undefined if none)
+  const completedMultiWithNote = [
+    { type: "data", name: "step-note", data: { text: "Initial pass missed global optimum" } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run1" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "data", name: "step-note", data: { text: "Switched to --all and verified 2M range" } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run2 --all" }, status: { type: "complete" }, result: { ok: true } },
+  ];
+  const multiDone = summarizeProcessGroup(completedMultiWithNote, [0, 1, 2, 3], { isRunning: false, isTailActive: false });
+  assert.equal(multiDone.label, "2 steps");
+  assert.equal(multiDone.preview, "Switched to --all and verified 2M range");
+
+  const completedMultiNoNote = [
+    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run1" }, status: { type: "complete" }, result: { ok: true } },
+    { type: "tool-call", toolName: "node_exec", args: { node: "bogon", command: "run2" }, status: { type: "complete" }, result: { ok: true } },
+  ];
+  const multiDoneNoNote = summarizeProcessGroup(completedMultiNoNote, [0, 1], { isRunning: false, isTailActive: false });
+  assert.equal(multiDoneNoNote.label, "2 steps");
+  assert.equal(multiDoneNoNote.preview, undefined);
+
+  // session_plan tool call renders concise plan preview
+  const planToolParts = [
+    {
+      type: "tool-call",
+      toolName: "session_plan",
+      args: {
+        steps: [
+          { title: "Check nodes", status: "done" },
+          { title: "Run solver", status: "in_progress" },
+        ],
+      },
+      status: { type: "complete" },
+      result: { ok: true },
+    },
+  ];
+  const planSummary = summarizeProcessGroup(planToolParts, [0], { isRunning: false, isTailActive: false });
+  assert.equal(planSummary.label, "1 step · session_plan");
+  assert.equal(planSummary.preview, "1/2 done · Run solver");
+});

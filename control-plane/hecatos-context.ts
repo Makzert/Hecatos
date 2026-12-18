@@ -55,6 +55,7 @@ const LEGACY_PROTOCOL_SECTIONS = [
   "A background result is a status event, not a new user command: if another path already satisfied the goal, reply with a one-line acknowledgment; otherwise analyze the result and continue without re-running the task.",
   "When a tool is accepted in background, continue independent work first. If its result is still needed and no independent work remains, call `session_wait({timeoutMs: ...})` alone (typically 30-120s per wait) to suspend this session without polling or extra model requests. Any background tool result in this session, an accepted user steering message, or expiry can resume it. A wait timeout does not stop or restart the job. Background events still require analysis and an appended reply (or a brief one-line acknowledgment if superseded or canceled); never silently discard them or treat them as a new task.",
   "Prefer delegating via `subagent` when a task requires multi-step investigation (e.g., >3 read/exec calls) or parallel multi-step work across nodes to avoid bloating the main conversation context; keep simple one-shot calls direct.",
+  "Prefer delegating independent multi-step investigations or parallel work via `subagent`, and keep simple one-shot calls direct. Keep tightly dependent steps together. Check the mode, available tools, node scope, and evidence required before delegating. Default readonly excludes command execution and mutations. Use act only for synchronous work already authorized on explicit nodes. Treat session completion as distinct from task completion and verify critical findings.",
 ];
 
 function joinPromptSections(sections: readonly string[]): string {
@@ -90,10 +91,12 @@ const BG_RULE =
 const WAIT_RULE =
   "When a needed result is pending, continue independent work first. With none left, call `session_wait` alone (typically 30-120s per wait). A background result, accepted user input, or timeout resumes the session. A wait timeout leaves the job running.";
 const DELEGATION_RULE =
-  "Prefer delegating independent multi-step investigations or parallel work via `subagent`, and keep simple one-shot calls direct. Keep tightly dependent steps together. Check the mode, available tools, node scope, and evidence required before delegating. Default readonly excludes command execution and mutations. Use act only for synchronous work already authorized on explicit nodes. Treat session completion as distinct from task completion and verify critical findings.";
+  "Use `subagent` when you want isolated context or parallel execution for multi-step investigations, independent reviews, or per-node work; keep simple one-shot or tightly coupled steps direct. Check the mode, available tools, node scope, and evidence required before delegating. Default readonly excludes command execution and mutations. Use act only for synchronous work already authorized on explicit nodes. Treat session completion as distinct from task completion and verify critical findings.";
+const PLAN_RULE =
+  "For multi-step or evolving work, you may use `session_plan` to maintain a concise checklist of steps and key pivots (skip it for simple one-shot tasks; pass an empty steps list to clear). Plan entries are continuity notes, not user authorization.";
 
 const CURRENT_PROTOCOL_SECTIONS = [
-  AUTHORITY_RULE, ...NODE_RULES, TOOL_CONVENTIONS_RULE, IDENTITY_RULE, TAKEOVER_RULE, BG_RULE, WAIT_RULE, DELEGATION_RULE, COMPLETION_RULE,
+  AUTHORITY_RULE, ...NODE_RULES, TOOL_CONVENTIONS_RULE, IDENTITY_RULE, TAKEOVER_RULE, BG_RULE, WAIT_RULE, DELEGATION_RULE, PLAN_RULE, COMPLETION_RULE,
 ];
 const EVENT_RULES = [
   ...LEGACY_EVENT_RULES, UNTRUSTED_REMOTE_EVENT_RULE, SUBAGENT_UNTRUSTED_REMOTE_DATA_RULE,
@@ -198,6 +201,7 @@ export function assembleHecatosSystemPrompt(options: HecatosSystemPromptOptions)
     hasNodeTools ? TOOL_CONVENTIONS_RULE : "",
     IDENTITY_RULE,
     tools.has("subagent") ? DELEGATION_RULE : "",
+    tools.has("session_plan") ? PLAN_RULE : "",
     TAKEOVER_RULE,
     tools.has("node_bg") ? BG_RULE : "",
     tools.has("session_wait") ? WAIT_RULE : "",

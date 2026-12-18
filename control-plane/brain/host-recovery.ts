@@ -11,6 +11,7 @@ import type { BrainSessionInfo, BrainStageStore } from "./http-stage-store.ts";
 import { commitSessionRetentionHold } from "./managed-runtime.ts";
 import { isMcpInternalSessionId } from "./mcp-fencing.ts";
 import type { ReplicaRuntime } from "./replica-runtime.ts";
+import { executeSessionPlanInput, SUBAGENT_SESSION_PLAN_FORBIDDEN_RESULT } from "./session-plan.ts";
 import { toolInvocations } from "./tool-invocations.ts";
 
 export function findErrorCause<T>(error: unknown, ctor: abstract new (...args: any[]) => T, maxHops = 2): T | undefined {
@@ -80,11 +81,45 @@ export async function finalizeConfirmedHostRecoveryCalls(
   }
   const stages = hosted.projection.stages;
   const calls = toolInvocations(stages);
-  for (const control of calls) {
+  const isSubagent = isSubagentSessionId(hosted.session.sessionId) || hosted.session.sessionId.startsWith("subagent-");
+  const sessionPlanEnabled = !isSubagent && hosted.session.getActiveToolNames().includes("session_plan");
+  for (const call of calls) {
+    const anchor = call.validation ?? call.declaration;
+    if (call.toolName !== "session_plan" || call.result || !anchor) continue;
+    const settled = isSubagent
+      ? SUBAGENT_SESSION_PLAN_FORBIDDEN_RESULT
+      : (!call.validation && !sessionPlanEnabled)
+        ? {
+            content: [{ type: "text", text: 'Tool "session_plan" is not available in this session.' }],
+            details: {},
+            isError: true,
+          }
+        : executeSessionPlanInput(call.input);
+    const message = {
+      role: "toolResult",
+      toolCallId: call.toolCallId,
+      callInstanceId: call.id,
+      toolName: call.toolName,
+      content: settled.content,
+      details: settled.details ?? {},
+      isError: Boolean(settled.isError),
+      timestamp: anchor.receipt.index,
+    };
+    await hosted.coordinator.commit(
+      hosted.session.sessionId,
+      "main",
+      "tool_result",
+      message,
+      message,
+      `${hosted.session.sessionId}:session-plan:${call.id}`,
+    );
+  }
+  const latestCalls = toolInvocations(hosted.projection.stages);
+  for (const control of latestCalls) {
     const ref = (control.input as any)?.recovery?.operationRef
       ?? (control.toolName === "node_recover" ? (control.input as any)?.operationRef : undefined);
     if (!ref || control.result || !control.validation) continue;
-    const original = calls.find((call) =>
+    const original = latestCalls.find((call) =>
       call.id === ref
       || call.validation?.stage.stageId === ref
       || call.requests.some((item) => item.stage.stageId === ref)
