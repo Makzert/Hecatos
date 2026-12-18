@@ -1,6 +1,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useReducer,
   useRef,
@@ -45,6 +46,8 @@ import { HecatosThread, type ScrollMemory } from "./components/HecatosThread.tsx
 import { SessionList } from "./components/SessionList.tsx";
 import { SessionQuickSwitcher } from "./components/SessionQuickSwitcher.tsx";
 import { ProviderSettingsDialog, type AllSettingsSection } from "./components/ProviderSettingsDialog.tsx";
+import { useMediaQuery } from "./components/useMediaQuery.ts";
+import { WelcomeBgLayer } from "./components/WelcomeBgLayer.tsx";
 import {
   createDraftSessionState,
   createOptimisticSessionSummary,
@@ -98,10 +101,12 @@ import {
   formatProviderAuthError,
   getSessionConfigLockReason,
   loadDisabledProviders,
+  loadWelcomeBgAnimated,
   loadWelcomeBgPattern,
   normalizeConnectionDraft,
   removeProviderStatus,
   saveDisabledProviders,
+  saveWelcomeBgAnimated,
   saveWelcomeBgPattern,
   setProviderEnabled,
   type ConnectionDraft,
@@ -123,22 +128,6 @@ const STORAGE_TOKEN_KEY = "hecatos.brain.token";
 const STORAGE_PEERS_KEY = "hecatos.brain.allowedPeerOrigins";
 const STORAGE_THEME_KEY = "hecatos.ui.theme";
 const STORAGE_SIDEBAR_COLLAPSED_KEY = "hecatos.ui.sidebarCollapsed";
-
-function useMediaQuery(query: string): boolean {
-  const [matches, setMatches] = useState(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return false;
-    return window.matchMedia(query).matches;
-  });
-  useEffect(() => {
-    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
-    const mql = window.matchMedia(query);
-    setMatches(mql.matches);
-    const onChange = (event: MediaQueryListEvent) => setMatches(event.matches);
-    mql.addEventListener("change", onChange);
-    return () => mql.removeEventListener("change", onChange);
-  }, [query]);
-  return matches;
-}
 
 function parsePeerOrigins(raw: string): string[] {
   return raw
@@ -179,6 +168,9 @@ export function App() {
   });
   const [welcomeBg, setWelcomeBg] = useState<WelcomeBgPattern>(() =>
     loadWelcomeBgPattern(getBrowserStorage()),
+  );
+  const [welcomeBgAnimated, setWelcomeBgAnimated] = useState<boolean>(() =>
+    loadWelcomeBgAnimated(getBrowserStorage()),
   );
   const [baseUrl, setBaseUrl] = useState(() => sessionStorage.getItem(STORAGE_URL_KEY) || "/api");
   const [token, setToken] = useState(() => sessionStorage.getItem(STORAGE_TOKEN_KEY) || "");
@@ -249,17 +241,30 @@ export function App() {
   const disabledProvidersRef = useRef(disabledProviders);
   disabledProvidersRef.current = disabledProviders;
 
-  useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-    localStorage.setItem(STORAGE_THEME_KEY, theme);
+  useLayoutEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.theme = theme;
+    }
+    try {
+      localStorage.setItem(STORAGE_THEME_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
   }, [theme]);
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (typeof document !== "undefined") {
       document.documentElement.dataset.welcomeBg = welcomeBg;
     }
     saveWelcomeBgPattern(getBrowserStorage(), welcomeBg);
   }, [welcomeBg]);
+
+  useLayoutEffect(() => {
+    if (typeof document !== "undefined") {
+      document.documentElement.dataset.welcomeBgAnimated = welcomeBgAnimated ? "true" : "false";
+    }
+    saveWelcomeBgAnimated(getBrowserStorage(), welcomeBgAnimated);
+  }, [welcomeBgAnimated]);
 
   useEffect(() => {
     try {
@@ -2411,6 +2416,8 @@ export function App() {
         onToggleTheme={() => setTheme((t) => (t === "dark" ? "light" : "dark"))}
         welcomeBg={welcomeBg}
         onChangeWelcomeBg={setWelcomeBg}
+        welcomeBgAnimated={welcomeBgAnimated}
+        onToggleWelcomeBgAnimated={() => setWelcomeBgAnimated((prev) => !prev)}
         conn={conn}
         baseUrl={baseUrl}
         draft={connDraft}
@@ -2533,7 +2540,11 @@ export function App() {
         )}
 
         <div className="workspace-body">
-          {isDraftMode ? (
+          <div className="thread-stage">
+            {(isDraftMode || Boolean(activeSessionId && activeSessionState)) && (
+              <WelcomeBgLayer pattern={welcomeBg} animated={welcomeBgAnimated} theme={theme} />
+            )}
+            {isDraftMode ? (
               <HecatosThread
                 key={DRAFT_SESSION_ID}
                 client={client}
@@ -2605,10 +2616,11 @@ export function App() {
                 onOpenAllSettings={() => openAllSettings(null, "general")}
               />
             ) : (
-            <div className="thread-empty">
-              <p>Connecting to Hecatos Brain Host ({baseUrl})…</p>
-            </div>
-          )}
+              <div className="thread-empty">
+                <p>Connecting to Hecatos Brain Host ({baseUrl})…</p>
+              </div>
+            )}
+          </div>
 
           <NodesDrawer
             client={client}

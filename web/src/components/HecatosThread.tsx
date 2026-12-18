@@ -787,42 +787,6 @@ export function HecatosThread({
   return (
     <AssistantRuntimeProvider runtime={runtime}>
       <ThreadPrimitive.Root className={`thread-root ${isWelcomeMode ? "thread-root-welcome" : ""}`}>
-        <div className="welcome-bg-layer" aria-hidden="true">
-          <svg
-            className="welcome-bg-mesh"
-            viewBox="0 0 960 600"
-            preserveAspectRatio="xMidYMid slice"
-            aria-hidden="true"
-          >
-            <g stroke="currentColor" strokeWidth="1" fill="none">
-              <line x1="120" y1="110" x2="290" y2="180" />
-              <line x1="290" y1="180" x2="470" y2="95" />
-              <line x1="470" y1="95" x2="660" y2="170" />
-              <line x1="660" y1="170" x2="840" y2="115" />
-              <line x1="290" y1="180" x2="210" y2="330" />
-              <line x1="290" y1="180" x2="480" y2="275" />
-              <line x1="660" y1="170" x2="480" y2="275" />
-              <line x1="660" y1="170" x2="760" y2="320" />
-              <line x1="210" y1="330" x2="395" y2="415" />
-              <line x1="480" y1="275" x2="395" y2="415" />
-              <line x1="480" y1="275" x2="610" y2="405" />
-              <line x1="760" y1="320" x2="610" y2="405" />
-              <line x1="395" y1="415" x2="610" y2="405" />
-            </g>
-            <g fill="currentColor">
-              <circle cx="120" cy="110" r="2.5" />
-              <circle cx="290" cy="180" r="3" />
-              <circle cx="470" cy="95" r="2.5" />
-              <circle cx="660" cy="170" r="3" />
-              <circle cx="840" cy="115" r="2.5" />
-              <circle cx="210" cy="330" r="2.5" />
-              <circle cx="480" cy="275" r="3.5" />
-              <circle cx="760" cy="320" r="2.5" />
-              <circle cx="395" cy="415" r="2.5" />
-              <circle cx="610" cy="405" r="2.5" />
-            </g>
-          </svg>
-        </div>
         <ThreadPrimitive.Viewport
           ref={viewportRef}
           className="thread-viewport"

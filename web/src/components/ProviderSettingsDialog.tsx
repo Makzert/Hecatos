@@ -49,6 +49,8 @@ export interface ProviderSettingsDialogProps {
   onToggleTheme: () => void;
   welcomeBg: WelcomeBgPattern;
   onChangeWelcomeBg: (pattern: WelcomeBgPattern) => void;
+  welcomeBgAnimated: boolean;
+  onToggleWelcomeBgAnimated: () => void;
   conn: ConnectionState;
   baseUrl: string;
   draft: ConnectionDraft;
@@ -93,6 +95,8 @@ export function ProviderSettingsDialog({
   onToggleTheme,
   welcomeBg,
   onChangeWelcomeBg,
+  welcomeBgAnimated,
+  onToggleWelcomeBgAnimated,
   conn,
   baseUrl,
   draft,
@@ -661,6 +665,8 @@ export function ProviderSettingsDialog({
                 onToggleTheme={onToggleTheme}
                 welcomeBg={welcomeBg}
                 onChangeWelcomeBg={onChangeWelcomeBg}
+                welcomeBgAnimated={welcomeBgAnimated}
+                onToggleWelcomeBgAnimated={onToggleWelcomeBgAnimated}
                 catalog={catalog}
                 modelList={modelList}
                 configuredDefaultModel={configuredDefaultModel}

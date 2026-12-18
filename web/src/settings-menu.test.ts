@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { WebBrainAuthError, WebBrainConnectError, WebBrainHttpError } from "./brain-api.ts";
 import {
+  DEFAULT_WELCOME_BG_ANIMATED,
   DEFAULT_WELCOME_BG_PATTERN,
   DISABLED_PROVIDERS_STORAGE_KEY,
   MAX_DISABLED_PROVIDERS,
@@ -9,6 +10,7 @@ import {
   MODEL_CONTEXT_WINDOW_MIN,
   MODEL_MAX_TOKENS_MAX,
   MODEL_MAX_TOKENS_MIN,
+  WELCOME_BG_ANIMATED_STORAGE_KEY,
   WELCOME_BG_STORAGE_KEY,
   applyUpdatedProviderStatus,
   classifyModelFamily,
@@ -31,6 +33,7 @@ import {
   isThinkingConfigurable,
   isWelcomeBgPattern,
   loadDisabledProviders,
+  loadWelcomeBgAnimated,
   loadWelcomeBgPattern,
   navigateSettingsMenu,
   normalizeConnectionDraft,
@@ -41,6 +44,7 @@ import {
   removeProviderStatus,
   resolveNewSessionModelRef,
   saveDisabledProviders,
+  saveWelcomeBgAnimated,
   saveWelcomeBgPattern,
   setProviderEnabled,
   shouldRestoreSettingsOpener,
@@ -744,4 +748,33 @@ test("getSessionConfigLockReason unlocks idle Draft Mode and locks while creatin
     getSessionConfigLockReason({ ...base, isDraftMode: true, isCreatingDraftSession: true }),
     "Creating session…",
   );
+});
+
+test("welcome background animated preference defaults false, validates strictly, and tolerates throwing storage", () => {
+  const data = new Map<string, string>();
+  const storage = {
+    getItem: (k: string) => (data.has(k) ? data.get(k)! : null),
+    setItem: (k: string, v: string) => { data.set(k, v); },
+  };
+
+  assert.equal(loadWelcomeBgAnimated(null), DEFAULT_WELCOME_BG_ANIMATED);
+  assert.equal(loadWelcomeBgAnimated(storage), false);
+
+  saveWelcomeBgAnimated(storage, true);
+  assert.equal(data.get(WELCOME_BG_ANIMATED_STORAGE_KEY), "true");
+  assert.equal(loadWelcomeBgAnimated(storage), true);
+
+  saveWelcomeBgAnimated(storage, false);
+  assert.equal(data.get(WELCOME_BG_ANIMATED_STORAGE_KEY), "false");
+  assert.equal(loadWelcomeBgAnimated(storage), false);
+
+  data.set(WELCOME_BG_ANIMATED_STORAGE_KEY, "yes");
+  assert.equal(loadWelcomeBgAnimated(storage), false);
+
+  const throwing = {
+    getItem() { throw new Error("blocked"); },
+    setItem() { throw new Error("quota"); },
+  };
+  assert.equal(loadWelcomeBgAnimated(throwing), false);
+  assert.doesNotThrow(() => saveWelcomeBgAnimated(throwing, true));
 });

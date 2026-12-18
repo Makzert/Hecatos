@@ -2,6 +2,7 @@ import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, use
 import { Check, ChevronDown, ChevronRight, Loader2, Moon, Search, Sun } from "lucide-react";
 import type { BrainCatalog, BrainModelInfo } from "../../brain-api.ts";
 import { groupModelsByProvider, WELCOME_BG_OPTIONS, type WelcomeBgPattern } from "../../settings-menu.ts";
+import { usePrefersReducedMotion } from "../useMediaQuery.ts";
 import type { BusyAction, GeneralSettingsHandle } from "./shared.ts";
 
 export interface GeneralSettingsSectionProps {
@@ -10,6 +11,8 @@ export interface GeneralSettingsSectionProps {
   onToggleTheme: () => void;
   welcomeBg: WelcomeBgPattern;
   onChangeWelcomeBg: (pattern: WelcomeBgPattern) => void;
+  welcomeBgAnimated: boolean;
+  onToggleWelcomeBgAnimated: () => void;
   catalog: BrainCatalog | null;
   modelList: readonly BrainModelInfo[];
   configuredDefaultModel: BrainModelInfo | null;
@@ -35,6 +38,8 @@ export const GeneralSettingsSection = forwardRef<GeneralSettingsHandle, GeneralS
       onToggleTheme,
       welcomeBg,
       onChangeWelcomeBg,
+      welcomeBgAnimated,
+      onToggleWelcomeBgAnimated,
       catalog,
       modelList,
       configuredDefaultModel,
@@ -53,6 +58,8 @@ export const GeneralSettingsSection = forwardRef<GeneralSettingsHandle, GeneralS
     const defaultPickerId = useId();
     const defaultListboxId = useId();
     const defaultGroupIdPrefix = useId();
+    const motionDescId = useId();
+    const prefersReducedMotion = usePrefersReducedMotion();
     const defaultTriggerRef = useRef<HTMLButtonElement>(null);
     const defaultPanelRef = useRef<HTMLDivElement>(null);
     const defaultSearchRef = useRef<HTMLInputElement>(null);
@@ -237,6 +244,59 @@ export const GeneralSettingsSection = forwardRef<GeneralSettingsHandle, GeneralS
               })}
             </div>
           </div>
+          {(() => {
+            const motionDisabled = welcomeBg === "none";
+            const visualChecked = !motionDisabled && welcomeBgAnimated;
+            const motionDesc = motionDisabled
+              ? "Choose Dots, Grid, or Mesh to enable animated backgrounds."
+              : prefersReducedMotion
+                ? "System Reduced Motion is enabled; backgrounds stay static."
+                : "Animate the active background pattern (Dots wave, Grid pulses, or rippling Mesh).";
+            const motionLabel = motionDisabled
+              ? "Off"
+              : prefersReducedMotion
+                ? welcomeBgAnimated
+                  ? "Static (OS)"
+                  : "Static"
+                : welcomeBgAnimated
+                  ? "Animated"
+                  : "Static";
+            const motionTitle = motionDisabled
+              ? "Select Dots, Grid, or Mesh to animate the background"
+              : prefersReducedMotion
+                ? welcomeBgAnimated
+                  ? "Animated preference is saved, but OS Reduced Motion keeps backgrounds static"
+                  : "Enable animated background (paused while OS Reduced Motion is on)"
+                : welcomeBgAnimated
+                  ? "Switch to static background"
+                  : "Switch to animated background";
+            return (
+              <div className="all-settings-row">
+                <div>
+                  <strong>Background motion</strong>
+                  <span id={motionDescId}>{motionDesc}</span>
+                </div>
+                <span className="provider-detail-toggle all-settings-switch-control">
+                  <span className="provider-detail-toggle-label" aria-hidden="true">
+                    {motionLabel}
+                  </span>
+                  <button
+                    type="button"
+                    role="switch"
+                    className={`provider-switch ${visualChecked ? "provider-switch-on" : ""}`}
+                    aria-checked={visualChecked}
+                    aria-label="Animate chat background"
+                    aria-describedby={motionDescId}
+                    title={motionTitle}
+                    disabled={motionDisabled}
+                    onClick={onToggleWelcomeBgAnimated}
+                  >
+                    <span className="provider-switch-thumb" aria-hidden="true" />
+                  </button>
+                </span>
+              </div>
+            );
+          })()}
         </div>
 
         <div className="provider-settings-model-summary">

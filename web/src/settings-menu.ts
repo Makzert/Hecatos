@@ -586,6 +586,8 @@ export type WelcomeBgPattern = "none" | "dots" | "grid" | "mesh";
 
 export const WELCOME_BG_STORAGE_KEY = "hecatos.ui.welcomeBg";
 export const DEFAULT_WELCOME_BG_PATTERN: WelcomeBgPattern = "dots";
+export const WELCOME_BG_ANIMATED_STORAGE_KEY = "hecatos.ui.welcomeBgAnimated";
+export const DEFAULT_WELCOME_BG_ANIMATED = false;
 
 export const WELCOME_BG_OPTIONS: readonly { id: WelcomeBgPattern; label: string }[] = [
   { id: "none", label: "None" },
@@ -620,6 +622,31 @@ export function saveWelcomeBgPattern(
   if (!storage || !isWelcomeBgPattern(pattern)) return;
   try {
     storage.setItem(WELCOME_BG_STORAGE_KEY, pattern);
+  } catch {
+    // Ignore storage quota or private-mode restrictions.
+  }
+}
+
+export function loadWelcomeBgAnimated(
+  storage: Pick<Storage, "getItem"> | null | undefined,
+): boolean {
+  if (!storage) return DEFAULT_WELCOME_BG_ANIMATED;
+  let raw: string | null;
+  try {
+    raw = storage.getItem(WELCOME_BG_ANIMATED_STORAGE_KEY);
+  } catch {
+    return DEFAULT_WELCOME_BG_ANIMATED;
+  }
+  return raw === "true";
+}
+
+export function saveWelcomeBgAnimated(
+  storage: Pick<Storage, "setItem"> | null | undefined,
+  animated: boolean,
+): void {
+  if (!storage) return;
+  try {
+    storage.setItem(WELCOME_BG_ANIMATED_STORAGE_KEY, animated ? "true" : "false");
   } catch {
     // Ignore storage quota or private-mode restrictions.
   }
