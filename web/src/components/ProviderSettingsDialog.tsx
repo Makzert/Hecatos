@@ -20,6 +20,7 @@ import {
   type ConnectionDraft,
   type WelcomeBgPattern,
 } from "../settings-menu.ts";
+import type { UsageDisplayMode } from "../session-usage.ts";
 import { decideProviderSelection, resolveDialogEscapeAction } from "./settings/model-helpers.ts";
 import { ConnectionSettingsSection } from "./settings/ConnectionSettingsSection.tsx";
 import { GeneralSettingsSection } from "./settings/GeneralSettingsSection.tsx";
@@ -51,6 +52,8 @@ export interface ProviderSettingsDialogProps {
   onChangeWelcomeBg: (pattern: WelcomeBgPattern) => void;
   welcomeBgAnimated: boolean;
   onToggleWelcomeBgAnimated: () => void;
+  usageDisplayMode: UsageDisplayMode;
+  onChangeUsageDisplayMode: (mode: UsageDisplayMode) => void;
   conn: ConnectionState;
   baseUrl: string;
   draft: ConnectionDraft;
@@ -97,6 +100,8 @@ export function ProviderSettingsDialog({
   onChangeWelcomeBg,
   welcomeBgAnimated,
   onToggleWelcomeBgAnimated,
+  usageDisplayMode,
+  onChangeUsageDisplayMode,
   conn,
   baseUrl,
   draft,
@@ -667,6 +672,8 @@ export function ProviderSettingsDialog({
                 onChangeWelcomeBg={onChangeWelcomeBg}
                 welcomeBgAnimated={welcomeBgAnimated}
                 onToggleWelcomeBgAnimated={onToggleWelcomeBgAnimated}
+                usageDisplayMode={usageDisplayMode}
+                onChangeUsageDisplayMode={onChangeUsageDisplayMode}
                 catalog={catalog}
                 modelList={modelList}
                 configuredDefaultModel={configuredDefaultModel}

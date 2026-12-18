@@ -1158,3 +1158,66 @@ test("projectThreadMessages coalesces multi-turn tool runs + mid-turn bg events 
   assert.equal(invalidSeeded.model, undefined);
   assert.equal(invalidSeeded.thinkingLevel, "off");
 });
+
+test("buildUiMessages + projectThreadMessages + toThreadMessageLike expose aggregated turnUsage and fail closed when streaming or incomplete", () => {
+  const s = applyAgUiEvent(createInitialSessionState("s-usage"), {
+    type: "STATE_SNAPSHOT",
+    sessionId: "s-usage",
+    index: 6,
+    snapshot: {
+      sessionId: "s-usage",
+      index: 6,
+      runtime: { isStreaming: false },
+      config: {},
+      history: {
+        head: 6,
+        entries: [
+          { role: "user", content: "Inspect nodes", timestamp: 100 },
+          {
+            role: "assistant",
+            provider: "deepseek",
+            model: "deepseek-chat",
+            stopReason: "toolUse",
+            timestamp: 101,
+            content: [{ type: "toolCall", id: "tc-1", name: "node_status", arguments: {} }],
+            usage: { input: 200, output: 30, cacheRead: 800, cacheWrite: 0, totalTokens: 1030, cost: { total: 0.001 } },
+          },
+          { role: "toolResult", toolCallId: "tc-1", toolName: "node_status", content: [{ type: "text", text: "ok" }], isError: false, timestamp: 102 },
+          { role: "custom", customType: "node-bg-result", content: "bg finished", timestamp: 103 },
+          {
+            role: "assistant",
+            provider: "deepseek",
+            model: "deepseek-chat",
+            stopReason: "stop",
+            timestamp: 104,
+            content: [{ type: "text", text: "All nodes healthy." }],
+            usage: { input: 100, output: 50, cacheRead: 1900, cacheWrite: 0, totalTokens: 2050, cost: { total: 0.0015 } },
+          },
+        ],
+      },
+      queue: { head: 6, steer: [], followUp: [] },
+    },
+  });
+
+  const projected = projectThreadMessages(buildUiMessages(s), false);
+  assert.equal(projected.length, 2);
+  const assistantLike = toThreadMessageLike(projected[1]);
+  const turnUsage = (assistantLike.metadata?.custom as any)?.turnUsage;
+  assert.ok(turnUsage, "completed multi-step turn must attach turnUsage metadata");
+  assert.equal(turnUsage.uncachedInputTokens, 300);
+  assert.equal(turnUsage.cacheReadTokens, 2700);
+  assert.equal(turnUsage.billedInputTokens, 3000);
+  assert.equal(turnUsage.outputTokens, 80);
+  assert.equal(turnUsage.totalTokens, 3080);
+  assert.equal(turnUsage.cacheHitPercent, "90");
+  assert.deepEqual(turnUsage.routes, [{ provider: "deepseek", model: "deepseek-chat" }]);
+
+  // Streaming turn fails closed (omits turnUsage).
+  const streamingState = applyAgUiEvent(
+    applyAgUiEvent(s, { type: "RUN_STARTED", sessionId: "s-usage", threadId: "s-usage", runId: "r1" }),
+    { type: "TEXT_MESSAGE_CONTENT", sessionId: "s-usage", messageId: "m-live", delta: "Working..." },
+  );
+  const streamingProjected = projectThreadMessages(buildUiMessages(streamingState), true);
+  const liveLike = toThreadMessageLike(streamingProjected[streamingProjected.length - 1]);
+  assert.equal((liveLike.metadata?.custom as any)?.turnUsage, undefined);
+});

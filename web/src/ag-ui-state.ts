@@ -1,5 +1,12 @@
 import type { ThreadMessageLike } from "@assistant-ui/react";
 import { formatDurationMs } from "./duration.ts";
+import {
+  deriveTurnUsage,
+  extractAssistantModelRoute,
+  extractAssistantStepUsage,
+  type AssistantStepUsage,
+  type ModelRoute,
+} from "./session-usage.ts";
 
 export interface ToolCallView {
   toolCallId: string;
@@ -40,6 +47,8 @@ export interface HecatosUiMessage {
   toolCalls: ToolCallView[];
   streaming?: boolean;
   interruption?: { reason: "error" | "cancelled" | "length"; message: string };
+  stepUsage?: AssistantStepUsage;
+  modelRoute?: ModelRoute;
 }
 
 export interface ParsedBgWatcherDisplay {
@@ -818,6 +827,8 @@ export function buildUiMessages(state: SessionUiState): HecatosUiMessage[] {
       const displayText = textIsInterruption && interruption
         ? (interruption.reason === "cancelled" ? interruption.message : `[Error] ${interruption.message}`)
         : extractedText;
+      const stepUsage = extractAssistantStepUsage(raw);
+      const modelRoute = extractAssistantModelRoute(raw);
       out.push({
         id: state.committedMessageIds[i] ?? `committed-${i}`,
         role: "assistant",
@@ -827,6 +838,8 @@ export function buildUiMessages(state: SessionUiState): HecatosUiMessage[] {
         interruption,
         thinking: extractThinkingContent(raw.content) || undefined,
         toolCalls,
+        ...(stepUsage ? { stepUsage } : {}),
+        ...(modelRoute ? { modelRoute } : {}),
       });
       continue;
     }
@@ -1097,6 +1110,8 @@ export function toThreadMessageLike(msg: HecatosUiMessage): ThreadMessageLike {
       ? msg.interruption.message
       : undefined;
 
+  const turnUsage = deriveTurnUsage(steps);
+
   return {
     id: msg.id,
     role: "assistant",
@@ -1106,7 +1121,12 @@ export function toThreadMessageLike(msg: HecatosUiMessage): ThreadMessageLike {
       : msg.interruption
         ? { type: "incomplete", reason: msg.interruption.reason, error: msg.interruption.message }
         : { type: "complete", reason: "stop" },
-    metadata: { custom: { interruption: interruptionBanner } },
+    metadata: {
+      custom: {
+        interruption: interruptionBanner,
+        ...(turnUsage ? { turnUsage } : {}),
+      },
+    },
     content: parts,
   };
 }

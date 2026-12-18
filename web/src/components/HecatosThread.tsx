@@ -42,11 +42,21 @@ import {
 import { DRAFT_SESSION_ID } from "../draft-session.ts";
 import { INPUT_IMAGE_TYPES, type SessionInputs } from "../session-inputs.ts";
 import { extractLatestSessionPlan } from "../session-plan.ts";
+import {
+  DEFAULT_USAGE_DISPLAY_MODE,
+  deriveContextOccupancy,
+  deriveSessionUsage,
+  type UsageDisplayMode,
+} from "../session-usage.ts";
 import { groupAssistantParts } from "../tool-display.ts";
 import { ComposerModelPicker } from "./ComposerModelPicker.tsx";
+import { ContextMeter } from "./ContextMeter.tsx";
 import { HecatosLogo } from "./HecatosLogo.tsx";
 import { MarkdownText } from "./MarkdownText.tsx";
 import { SessionPlanPanel } from "./SessionPlanPanel.tsx";
+import { SessionUsageBar } from "./SessionUsageBar.tsx";
+import { TurnUsagePopover } from "./TurnUsagePopover.tsx";
+import { UsageDisplayModeContext } from "./UsageStatPopover.tsx";
 import { useSessionCompaction } from "./useSessionCompaction.ts";
 import {
   BgWatcherCard,
@@ -211,6 +221,8 @@ export function HecatosThread({
   onSubmitInput,
   isCreatingSession = false,
   submitDisabledReason = null,
+  usageDisplayMode = DEFAULT_USAGE_DISPLAY_MODE,
+  currentModelContextWindow,
 }: {
   client: WebBrainClient;
   sessionId: string;
@@ -243,11 +255,21 @@ export function HecatosThread({
   onSubmitInput?: (options?: { asNew?: boolean; starter?: string }) => Promise<void> | void;
   isCreatingSession?: boolean;
   submitDisabledReason?: string | null;
+  usageDisplayMode?: UsageDisplayMode;
+  currentModelContextWindow?: number;
 }) {
   const rawMessages = useMemo(() => buildUiMessages(state), [state]);
   const latestSessionPlan = useMemo(
     () => extractLatestSessionPlan(state.committed),
     [state.committed],
+  );
+  const sessionUsage = useMemo(
+    () => deriveSessionUsage(state.committed),
+    [state.committed],
+  );
+  const contextOccupancy = useMemo(
+    () => deriveContextOccupancy(sessionUsage.latestContext, state.model, currentModelContextWindow),
+    [sessionUsage.latestContext, state.model, currentModelContextWindow],
   );
   const messages = useMemo(
     () => projectThreadMessages(rawMessages, state.isRunning),
@@ -386,7 +408,7 @@ export function HecatosThread({
   useEffect(() => {
     if (!focusComposerSignal) return;
     const raf = requestAnimationFrame(() => {
-      if (document.querySelector("dialog[open], .composer-model-controls [role='dialog']")) return;
+      if (document.querySelector("dialog[open], .composer-model-controls [role='dialog'], [data-usage-popover]")) return;
       const active = document.activeElement;
       if (
         active instanceof Element &&
@@ -727,6 +749,7 @@ export function HecatosThread({
   const AssistantMessage = useCallback(
     function AssistantMessage() {
       const interruption = useAuiState((s) => s.message.metadata.custom.interruption);
+      const isLast = useAuiState((s) => s.message.isLast);
       const [groupToggleState, setGroupToggleState] = useState<{
         expanded: Record<number, boolean>;
         opened: Record<number, boolean>;
@@ -746,7 +769,10 @@ export function HecatosThread({
       }, []);
 
       return (
-      <MessagePrimitive.Root className="msg-row msg-row-assistant">
+      <MessagePrimitive.Root
+        className="msg-row msg-row-assistant"
+        data-last-message={isLast ? "true" : undefined}
+      >
         <div className="msg-avatar" aria-hidden="true">
           <HecatosLogo size={18} />
         </div>
@@ -799,6 +825,7 @@ export function HecatosThread({
                 <Check size={13} className="icon-copied" />
                 <span>Copy</span>
               </ActionBarPrimitive.Copy>
+              <TurnUsagePopover />
             </ActionBarPrimitive.Root>
           </div>
         </div>
@@ -811,6 +838,7 @@ export function HecatosThread({
   const SystemMessage = SystemMessageRow;
 
   return (
+    <UsageDisplayModeContext.Provider value={usageDisplayMode}>
     <AssistantRuntimeProvider runtime={runtime}>
       <ThreadPrimitive.Root className={`thread-root ${isWelcomeMode ? "thread-root-welcome" : ""}`}>
         <ThreadPrimitive.Viewport
@@ -1308,6 +1336,7 @@ export function HecatosThread({
                   onSelectThinking={onSelectThinking}
                   openModelSignal={openModelSignal}
                 />
+                {!isWelcomeMode && <ContextMeter occupancy={contextOccupancy} />}
                 {(isCreatingSession || compacting || input.readingImages || state.isRunning || submitDisabledReason) && (
                   <span className="composer-hint">
                     {isCreatingSession
@@ -1376,6 +1405,8 @@ export function HecatosThread({
             </div>
           </form>
 
+          {!isWelcomeMode && <SessionUsageBar usage={sessionUsage} mode={usageDisplayMode} />}
+
           {isWelcomeMode && (
             <div className="welcome-quickbar">
               {visibleWelcomeNodes.length > 0 && (
@@ -1441,5 +1472,6 @@ export function HecatosThread({
         </div>
       </ThreadPrimitive.Root>
     </AssistantRuntimeProvider>
+    </UsageDisplayModeContext.Provider>
   );
 }

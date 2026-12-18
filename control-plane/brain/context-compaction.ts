@@ -17,6 +17,8 @@ import {
   readSessionPlanSnapshot,
   type SessionPlanSnapshot,
 } from "./session-plan.ts";
+import { collectCompactedUsage, readCompactedUsageFromMessage, type CompactedUsageSnapshot } from "./usage-summary.ts";
+export { readCompactedUsageFromMessage, type CompactedUsageSnapshot };
 import {
   buildCompactionSections,
   buildDeterministicCompactionSummary,
@@ -464,6 +466,11 @@ function summarizeToolArguments(
   return lines;
 }
 
+interface SummaryCallOutcome {
+  message: AssistantMessage;
+  isErrorEvent: boolean;
+}
+
 async function summarizeWithDeadline(
   provider: LlmProvider,
   model: Model<Api>,
@@ -471,7 +478,7 @@ async function summarizeWithDeadline(
   maxTokens: number,
   signal: AbortSignal,
   timeoutMs: number,
-): Promise<AssistantMessage | undefined> {
+): Promise<SummaryCallOutcome | undefined> {
   if (signal.aborted) return;
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
@@ -484,17 +491,23 @@ async function summarizeWithDeadline(
       combined.addEventListener("abort", onAbort, { once: true });
       if (combined.aborted) onAbort();
     });
-    const collect = async () => {
+    const collect = async (): Promise<SummaryCallOutcome | undefined> => {
       try {
         // Deliberately omit the main sessionId so one-shot summarization (different
         // system prompt, zero tools) never pollutes the main conversation's KV cache
         // affinity or Anthropic thread continuation state.
         const stream = provider.stream(model, context, { signal: combined, maxTokens });
         for await (const event of stream) {
-          if (combined.aborted || event.type === "error") return undefined;
-          if (event.type === "done") return event.message;
+          if (combined.aborted) return undefined;
+          if (event.type === "error") return { message: event.error, isErrorEvent: true };
+          if (event.type === "done") return { message: event.message, isErrorEvent: false };
         }
-        return combined.aborted ? undefined : await stream.result();
+        if (combined.aborted) return undefined;
+        const result = await stream.result();
+        return {
+          message: result,
+          isErrorEvent: result.stopReason === "error" || result.stopReason === "aborted",
+        };
       } catch {
         return undefined;
       }
@@ -529,7 +542,7 @@ export async function generateCompactionSummaryMessage(params: {
 }): Promise<Record<string, unknown>> {
   const { model, llmProvider, hasCustomStreamOverride, summaryTimeoutMs, signal, plan, finalContextBytes } = params;
   const validatedInstructions = validateCompactionInstructions(params.instructions);
-  const { chosenCutIndex, chosenPrunedMessages, chosenPrunedStages } = plan;
+  const { chosenCutIndex, chosenPrunedMessages, chosenPrunedStages, retainedMessages } = plan;
   const includesUntrustedOutputs = chosenPrunedMessages.some(isUntrustedCompactedMessage);
   const nonUserPruned = chosenPrunedMessages.filter((message) => message?.role !== "user");
 
@@ -637,6 +650,7 @@ export async function generateCompactionSummaryMessage(params: {
   const [fbHeading, ...fbNotes] = fallbackTrustedLines;
   const fallbackDigest = [fbHeading, ...fallbackToolArgLines, ...fbNotes].join("\n");
   let summaryText = truncateUtf8(fallbackDigest, mainSummaryBytes).text;
+  let summaryUsage: unknown;
 
   const llmInputTokens = estimateTextTokens(llmTrustedDigest) + userTextTokens + systemPromptTokens + summaryTokens + 64;
   if (
@@ -661,11 +675,19 @@ export async function generateCompactionSummaryMessage(params: {
           })),
         ],
       };
-      const finalMsg = await summarizeWithDeadline(
+      const outcome = await summarizeWithDeadline(
         llmProvider, model, summaryContext, summaryTokens, signal, summaryTimeoutMs,
       );
-      if (finalMsg && finalMsg.stopReason !== "error" && finalMsg.stopReason !== "aborted") {
-        const collected = messagePlainText(finalMsg);
+      if (outcome) {
+        summaryUsage = outcome.message.usage;
+      }
+      const stopReason = outcome?.message.stopReason;
+      if (
+        outcome &&
+        !outcome.isErrorEvent &&
+        (stopReason === "stop" || stopReason === "length" || stopReason === "toolUse")
+      ) {
+        const collected = messagePlainText(outcome.message);
         if (collected) {
           const sanitized = sanitizeLlmSummaryText(collected, mainSummaryBytes).trim();
           if (sanitized) {
@@ -677,7 +699,12 @@ export async function generateCompactionSummaryMessage(params: {
       // Fallback cleanly to deterministic summary above.
     }
   }
-
+  const compactedUsage = collectCompactedUsage(
+    chosenPrunedStages,
+    chosenCutIndex,
+    retainedMessages.length,
+    summaryUsage,
+  );
   return {
     role: "custom",
     customType: "context-compaction",
@@ -690,6 +717,7 @@ export async function generateCompactionSummaryMessage(params: {
       includesUntrustedOutputs: Boolean(includesUntrustedOutputs),
       compactionFormat: TWO_BLOCK_COMPACTION_FORMAT,
       userText,
+      compactedUsage,
       ...(preservedSessionPlan ? { sessionPlan: preservedSessionPlan } : {}),
     },
     timestamp: Date.now(),

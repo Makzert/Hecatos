@@ -47,6 +47,7 @@ import { SessionList } from "./components/SessionList.tsx";
 import { SessionQuickSwitcher } from "./components/SessionQuickSwitcher.tsx";
 import { ProviderSettingsDialog, type AllSettingsSection } from "./components/ProviderSettingsDialog.tsx";
 import { useMediaQuery } from "./components/useMediaQuery.ts";
+import { useUsageDisplayMode } from "./components/useUsageDisplayMode.ts";
 import { WelcomeBgLayer } from "./components/WelcomeBgLayer.tsx";
 import {
   createDraftSessionState,
@@ -172,6 +173,7 @@ export function App() {
   const [welcomeBgAnimated, setWelcomeBgAnimated] = useState<boolean>(() =>
     loadWelcomeBgAnimated(getBrowserStorage()),
   );
+  const [usageDisplayMode, setUsageDisplayMode] = useUsageDisplayMode();
   const [baseUrl, setBaseUrl] = useState(() => sessionStorage.getItem(STORAGE_URL_KEY) || "/api");
   const [token, setToken] = useState(() => sessionStorage.getItem(STORAGE_TOKEN_KEY) || "");
   const [allowedPeersText, setAllowedPeersText] = useState(
@@ -1922,6 +1924,11 @@ export function App() {
     ? `${activeSessionState.model.provider}:${activeSessionState.model.id}`
     : "";
   const supportedThinking = (catalog?.thinkingLevels?.[currentModelKey] ?? ["off"]) as string[];
+  const currentModelContextWindow = activeSessionState?.model
+    ? catalog?.modelList.find(
+        (m) => m.provider === activeSessionState.model!.provider && m.id === activeSessionState.model!.id,
+      )?.contextWindow
+    : undefined;
   const configLockReason = getSessionConfigLockReason({
     activeSessionId,
     hasSessionState: activeSessionState !== null,
@@ -2418,6 +2425,8 @@ export function App() {
         onChangeWelcomeBg={setWelcomeBg}
         welcomeBgAnimated={welcomeBgAnimated}
         onToggleWelcomeBgAnimated={() => setWelcomeBgAnimated((prev) => !prev)}
+        usageDisplayMode={usageDisplayMode}
+        onChangeUsageDisplayMode={setUsageDisplayMode}
         conn={conn}
         baseUrl={baseUrl}
         draft={connDraft}
@@ -2582,6 +2591,7 @@ export function App() {
                     ? "No enabled models. Enable a provider in Settings."
                     : null
                 }
+                usageDisplayMode={usageDisplayMode}
               />
             ) : activeSessionId && activeSessionState ? (
               <HecatosThread
@@ -2614,6 +2624,8 @@ export function App() {
                 onNewSession={() => handleNewSession()}
                 onOpenNodes={openNodes}
                 onOpenAllSettings={() => openAllSettings(null, "general")}
+                usageDisplayMode={usageDisplayMode}
+                currentModelContextWindow={currentModelContextWindow}
               />
             ) : (
               <div className="thread-empty">

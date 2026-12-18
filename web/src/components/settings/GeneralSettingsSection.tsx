@@ -1,6 +1,7 @@
 import { forwardRef, useEffect, useId, useImperativeHandle, useMemo, useRef, useState, type RefObject } from "react";
 import { Check, ChevronDown, ChevronRight, Loader2, Moon, Search, Sun } from "lucide-react";
 import type { BrainCatalog, BrainModelInfo } from "../../brain-api.ts";
+import { USAGE_DISPLAY_MODE_OPTIONS, type UsageDisplayMode } from "../../session-usage.ts";
 import { groupModelsByProvider, WELCOME_BG_OPTIONS, type WelcomeBgPattern } from "../../settings-menu.ts";
 import { usePrefersReducedMotion } from "../useMediaQuery.ts";
 import type { BusyAction, GeneralSettingsHandle } from "./shared.ts";
@@ -13,6 +14,8 @@ export interface GeneralSettingsSectionProps {
   onChangeWelcomeBg: (pattern: WelcomeBgPattern) => void;
   welcomeBgAnimated: boolean;
   onToggleWelcomeBgAnimated: () => void;
+  usageDisplayMode: UsageDisplayMode;
+  onChangeUsageDisplayMode: (mode: UsageDisplayMode) => void;
   catalog: BrainCatalog | null;
   modelList: readonly BrainModelInfo[];
   configuredDefaultModel: BrainModelInfo | null;
@@ -40,6 +43,8 @@ export const GeneralSettingsSection = forwardRef<GeneralSettingsHandle, GeneralS
       onChangeWelcomeBg,
       welcomeBgAnimated,
       onToggleWelcomeBgAnimated,
+      usageDisplayMode,
+      onChangeUsageDisplayMode,
       catalog,
       modelList,
       configuredDefaultModel,
@@ -297,6 +302,28 @@ export const GeneralSettingsSection = forwardRef<GeneralSettingsHandle, GeneralS
               </div>
             );
           })()}
+          <div className="all-settings-row all-settings-row-stack">
+            <div>
+              <strong>Usage metrics</strong>
+              <span>Show session totals, per-turn usage, and cache hit rate detail.</span>
+            </div>
+            <div className="usage-mode-picker" role="group" aria-label="Usage metrics">
+              {USAGE_DISPLAY_MODE_OPTIONS.map((opt) => {
+                const active = usageDisplayMode === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    className={`usage-mode-option ${active ? "usage-mode-option-active" : ""}`}
+                    aria-pressed={active}
+                    onClick={() => onChangeUsageDisplayMode(opt.id)}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         <div className="provider-settings-model-summary">
