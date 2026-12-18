@@ -15,7 +15,7 @@ import { createHecatosToolContext } from "../runtime/tool-contract.ts";
 import { createSubagentGateHandler } from "../subagents/gate.ts";
 import { getNodeHealth } from "./capabilities.ts";
 import { createCommandLanes } from "./command-lanes.ts";
-import { validateToolArguments } from "./mcp-protocol.ts";
+import { formatMcpToolResult, validateToolArguments } from "./mcp-protocol.ts";
 import {
   callAgentStatus,
   callNode,
@@ -1090,4 +1090,262 @@ test("node_read grep pagination gating, header clarity, budget retry, and legacy
     assert.ok(typeof err === "string" && err.length > 0, `expected error for ${JSON.stringify(invalid)}`);
     assert.doesNotMatch(err, /recovery/);
   }
+});
+
+test("node_read directory grep surfaces actionable sourceEncoding hints for file_decode_failed without altering metadata", async (t) => {
+  let caps = [
+    "command-journal-v1",
+    "persistent-results-v1",
+    "result-grep-v1",
+    "read-lines-grep-v1",
+    "read-completeness-v1",
+    "grep-pagination-v1",
+    "text-encoding-v1",
+  ];
+  let responder: (url: string, body: any) => any = () => ({});
+
+  const cfg = await startMockNodeServer(t, "grep-decode-hint", (req, res, body) => {
+    if (req.url === "/health") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, hostname: "h", os: "darwin", arch: "arm64", version: "0.4.0", capabilities: caps }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(responder(req.url ?? "", body)));
+  });
+
+  setNodesConfigProvider(() => ({ nodes: [cfg] }));
+  t.after(() => setNodesConfigProvider(undefined));
+  invalidateNodeHealthCache(cfg);
+
+  const lanes = createCommandLanes();
+  const nodeRead: any = createFileTools(lanes).node_read;
+  const ctx = createHecatosToolContext({ sessionId: "s-grep-decode-hint" });
+
+  // 1. Default/auto sourceEncoding normalization matrix (omitted, "", "  ", "auto", " AUTO ", "_AUTO_") + metadata/MCP/budget parity.
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 2,
+    filesScanned: 3,
+    truncated: true,
+    complete: false,
+    hasMore: false,
+    truncationReason: "file_decode_failed",
+    partialReasons: ["file_decode_failed"],
+    encoding: "utf8",
+    content: "good.txt:2: needle",
+  });
+  for (const sourceEncoding of [undefined, "", "  ", "auto", " AUTO ", "_AUTO_", "-auto-", 123]) {
+    const params: Record<string, unknown> = { node: cfg.name, path: "/logs", grep: "needle" };
+    if (sourceEncoding !== undefined) params.sourceEncoding = sourceEncoding;
+    const res = await nodeRead.execute("gd-auto", params, undefined, undefined, ctx);
+    assert.equal(res.isError, false);
+    const text = (res.content[0] as any).text as string;
+    assert.match(text, /\) — partial \(file_decode_failed; try sourceEncoding e\.g\. gbk\/utf16le\)\n/);
+    const metaText = (res.content[1] as any).text as string;
+    assert.equal(
+      metaText,
+      '[node_read metadata] {"path":"/logs","encoding":"utf8","hasMore":false,"truncated":true,"truncationReason":"file_decode_failed","completeness":"partial","matches":2,"filesScanned":3,"partialReasons":["file_decode_failed"]}',
+    );
+    assert.deepEqual((res.details as any).partialReasons, ["file_decode_failed"]);
+    assert.equal((res.details as any).truncationReason, "file_decode_failed");
+    assert.ok(modelResultBytes(res.content) <= MODEL_RESULT_BYTES);
+    const mcpRes = formatMcpToolResult("node_read", res);
+    assert.equal((mcpRes.content[0] as any).text, text);
+  }
+
+  // 2. Explicit non-auto sourceEncoding (including explicit "utf8"/"UTF-8" and "gbk") suggests trying another encoding or narrowing path,
+  //    and never interpolates the caller's raw value.
+  for (const sourceEncoding of ["gbk", "utf8", "UTF-8", "utf16le", "latin-1\nINJECT"]) {
+    const res = await nodeRead.execute("gd-explicit", { node: cfg.name, path: "/logs", grep: "needle", sourceEncoding }, undefined, undefined, ctx);
+    assert.equal(res.isError, false);
+    const header = ((res.content[0] as any).text as string).split("\n")[0];
+    assert.match(header, /\) — partial \(file_decode_failed; try another sourceEncoding or narrow path\)$/);
+    assert.doesNotMatch(header, /gbk\/utf16le/);
+    assert.doesNotMatch(header, /INJECT/);
+  }
+
+  // 3. Multi-reason attribution and deduplication (including duplicate entries in partialReasons).
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 1,
+    filesScanned: 5,
+    truncated: true,
+    complete: false,
+    hasMore: false,
+    truncationReason: "skipped_oversized_file",
+    partialReasons: ["skipped_oversized_file", "file_decode_failed", "file_decode_failed"],
+    encoding: "utf8",
+    content: "a.txt:1: needle",
+  });
+  const multiReason = await nodeRead.execute("gd-multi", { node: cfg.name, path: "/logs", grep: "needle" }, undefined, undefined, ctx);
+  assert.match(
+    ((multiReason.content[0] as any).text as string).split("\n")[0],
+    /\) — partial \(skipped_oversized_file, file_decode_failed; for file_decode_failed, try sourceEncoding e\.g\. gbk\/utf16le\)$/,
+  );
+
+  // 4. hasMore: true combinations (nextMatchOffset, max_match_offset, output_budget, multi-extra, and truncationReason-only).
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 200,
+    filesScanned: 4,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    nextMatchOffset: 200,
+    truncationReason: "max_matches",
+    partialReasons: ["file_decode_failed", "max_matches"],
+    encoding: "utf8",
+    content: "a.txt:1: needle",
+  });
+  const hasMoreSingle = await nodeRead.execute("gd-more-single", { node: cfg.name, path: "/logs", grep: "needle" }, undefined, undefined, ctx);
+  assert.match(
+    ((hasMoreSingle.content[0] as any).text as string).split("\n")[0],
+    /\) — partial \(more available — continue with matchOffset: 200; also partial: file_decode_failed; try sourceEncoding e\.g\. gbk\/utf16le separately\)$/,
+  );
+
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 200,
+    filesScanned: 4,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    nextMatchOffset: 200,
+    truncationReason: "max_matches",
+    partialReasons: ["skipped_oversized_file", "file_decode_failed", "max_matches"],
+    encoding: "utf8",
+    content: "a.txt:1: needle",
+  });
+  const hasMoreMulti = await nodeRead.execute("gd-more-multi", { node: cfg.name, path: "/logs", grep: "needle", sourceEncoding: "gbk" }, undefined, undefined, ctx);
+  assert.match(
+    ((hasMoreMulti.content[0] as any).text as string).split("\n")[0],
+    /\) — partial \(more available — continue with matchOffset: 200; also partial: skipped_oversized_file, file_decode_failed; for file_decode_failed, try another sourceEncoding or narrow path separately\)$/,
+  );
+
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 0,
+    filesScanned: 2,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    truncationReason: "file_decode_failed",
+    encoding: "utf8",
+    content: "",
+  });
+  const hasMoreReasonOnly = await nodeRead.execute("gd-more-reason-only", { node: cfg.name, path: "/logs", grep: "needle" }, undefined, undefined, ctx);
+  assert.match(
+    ((hasMoreReasonOnly.content[0] as any).text as string).split("\n")[0],
+    /\) — partial \(output budget too small for next match — reduce contextLines or narrow path\/pattern; also partial: file_decode_failed; try sourceEncoding e\.g\. gbk\/utf16le separately\)$/,
+  );
+
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 200,
+    filesScanned: 2,
+    matchOffset: 100_000,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    truncationReason: "max_match_offset",
+    encoding: "utf8",
+    content: "100001: needle",
+  });
+  const ceilingReasonOnly = await nodeRead.execute("gd-ceil-reason-only", { node: cfg.name, path: "/logs", grep: "needle", matchOffset: 100_000 }, undefined, undefined, ctx);
+  assert.match(
+    ((ceilingReasonOnly.content[0] as any).text as string).split("\n")[0],
+    /\) — partial \(matchOffset ceiling reached — narrow path\/pattern\)$/,
+  );
+
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 200,
+    filesScanned: 2,
+    matchOffset: 100_000,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    truncationReason: "max_match_offset",
+    partialReasons: ["file_decode_failed", "max_match_offset"],
+    encoding: "utf8",
+    content: "100001: needle",
+  });
+  const ceilingWithDecode = await nodeRead.execute("gd-ceil-decode", { node: cfg.name, path: "/logs", grep: "needle", matchOffset: 100_000 }, undefined, undefined, ctx);
+  assert.match(
+    ((ceilingWithDecode.content[0] as any).text as string).split("\n")[0],
+    /\) — partial \(matchOffset ceiling reached — narrow path\/pattern; also partial: file_decode_failed; try sourceEncoding e\.g\. gbk\/utf16le separately\)$/,
+  );
+
+  // 5. Negative guards: resultRef grep never emits sourceEncoding hint; complete responses never emit hint;
+  //    nodes lacking text-encoding-v1 never emit sourceEncoding hint.
+  responder = () => ({
+    section: "stdout",
+    matches: 1,
+    truncated: true,
+    complete: false,
+    hasMore: false,
+    truncationReason: "file_decode_failed",
+    partialReasons: ["file_decode_failed"],
+    encoding: "utf8",
+    content: "1: needle",
+  });
+  const resRefGrep = await nodeRead.execute("gd-resref", { resultRef: { node: cfg.name, id: "r1" }, grep: "needle" }, undefined, undefined, ctx);
+  assert.equal(resRefGrep.isError, false);
+  const resRefHeader = ((resRefGrep.content[0] as any).text as string).split("\n")[0];
+  assert.match(resRefHeader, /\) — partial \(file_decode_failed\)$/);
+  assert.doesNotMatch(resRefHeader, /sourceEncoding/);
+
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 1,
+    filesScanned: 1,
+    truncated: false,
+    complete: true,
+    hasMore: false,
+    truncationReason: "file_decode_failed",
+    encoding: "utf8",
+    content: "1: needle",
+  });
+  const completeGrep = await nodeRead.execute("gd-complete", { node: cfg.name, path: "/logs", grep: "needle" }, undefined, undefined, ctx);
+  assert.match(((completeGrep.content[0] as any).text as string).split("\n")[0], /\) — complete$/);
+
+  caps = ["command-journal-v1", "read-lines-grep-v1", "read-completeness-v1"];
+  invalidateNodeHealthCache(cfg);
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 1,
+    filesScanned: 2,
+    truncated: true,
+    complete: false,
+    hasMore: false,
+    truncationReason: "file_decode_failed",
+    partialReasons: ["file_decode_failed"],
+    encoding: "utf8",
+    content: "a.txt:1: needle",
+  });
+  const noTextEncodingCap = await nodeRead.execute("gd-no-cap", { node: cfg.name, path: "/logs", grep: "needle" }, undefined, undefined, ctx);
+  assert.equal(noTextEncodingCap.isError, false);
+  const noCapHeader = ((noTextEncodingCap.content[0] as any).text as string).split("\n")[0];
+  assert.match(noCapHeader, /\) — partial \(file_decode_failed\)$/);
+  assert.doesNotMatch(noCapHeader, /sourceEncoding/);
+
+  responder = (_url, body) => ({
+    path: body.path,
+    matches: 200,
+    filesScanned: 4,
+    truncated: true,
+    complete: false,
+    hasMore: true,
+    nextMatchOffset: 200,
+    truncationReason: "max_matches",
+    partialReasons: ["file_decode_failed", "max_matches"],
+    encoding: "utf8",
+    content: "a.txt:1: needle",
+  });
+  const noCapHasMore = await nodeRead.execute("gd-no-cap-more", { node: cfg.name, path: "/logs", grep: "needle" }, undefined, undefined, ctx);
+  assert.equal(noCapHasMore.isError, false);
+  const noCapMoreHeader = ((noCapHasMore.content[0] as any).text as string).split("\n")[0];
+  assert.match(noCapMoreHeader, /\) — partial \(more available — continue with matchOffset: 200; also partial: file_decode_failed\)$/);
+  assert.doesNotMatch(noCapMoreHeader, /sourceEncoding/);
 });

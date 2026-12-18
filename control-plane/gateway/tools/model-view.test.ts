@@ -122,7 +122,22 @@ test("conditional descriptions never leak disabled tool names and subagent model
     const vidView = toPiAiTool(tools.find((t) => t.name === "node_video")!, { activeTools: minimal, recovering: false });
     assert.doesNotMatch(vidView.description, /node_video_model/);
     const bgOnlyView = toPiAiTool(tools.find((t) => t.name === "node_bg")!, { activeTools: new Set(["node_bg"]), recovering: false });
-    assert.doesNotMatch(bgOnlyView.description, /node_exec/);
+    assert.doesNotMatch(JSON.stringify(bgOnlyView), /node_exec|session_wait/);
+    const bgWithWaitNormal = toPiAiTool(tools.find((t) => t.name === "node_bg")!, { activeTools: new Set(["node_bg", "session_wait"]), recovering: false });
+    const bgWithWaitRecovering = toPiAiTool(tools.find((t) => t.name === "node_bg")!, { activeTools: new Set(["node_bg", "session_wait"]), recovering: true });
+    assert.equal(JSON.stringify(bgWithWaitNormal), JSON.stringify(bgWithWaitRecovering));
+    assert.doesNotMatch(JSON.stringify(bgWithWaitNormal), /node_exec|node_status|node_read/);
+    const bgWaitAction = (bgWithWaitNormal.parameters as any).properties.action;
+    assert.deepEqual(bgWaitAction.enum, ["status", "read", "write", "kill", "cancel", "list"]);
+    assert.match(bgWaitAction.description, /status snapshots state\/output.*prefer session_wait over polling status to avoid duplicate receipts/);
+    assert.match(bgWaitAction.description, /read pages incremental output via cursor/);
+    const bgSubWithWait = toPiAiTool(tools.find((t) => t.name === "node_bg")!, {
+      activeTools: new Set(["node_bg", "session_wait"]),
+      subagent: { mode: "readonly", allowedNodes: ["n1"] },
+      recovering: false,
+    });
+    assert.doesNotMatch(JSON.stringify(bgSubWithWait), /session_wait/);
+    assert.deepEqual((bgSubWithWait.parameters as any).properties.action.enum, ["status", "list", "read"]);
     const fsView = toPiAiTool(tools.find((t) => t.name === "node_fs")!, { activeTools: new Set(["node_fs"]), recovering: false });
     assert.doesNotMatch(fsView.description, /mkdir/);
     const transferWithFs = toPiAiTool(tools.find((t) => t.name === "node_transfer")!, { activeTools: new Set(["node_transfer", "node_fs"]), recovering: false });

@@ -131,23 +131,59 @@ function searchMetadata(value: any, supportsCompleteness: boolean) {
   return readMetadata({ ...value, completeness });
 }
 
-function formatGrepStatusSuffix(r: any, metadata: Record<string, unknown>, reqOffset: number): string {
+function grepDecodeHint(sourceEncoding: unknown): string {
+  const normalized = typeof sourceEncoding === "string"
+    ? sourceEncoding.trim().toLowerCase().replace(/[-_]/g, "")
+    : "";
+  return normalized === "" || normalized === "auto"
+    ? "try sourceEncoding e.g. gbk/utf16le"
+    : "try another sourceEncoding or narrow path";
+}
+
+function formatGrepStatusSuffix(
+  r: any,
+  metadata: Record<string, unknown>,
+  reqOffset: number,
+  options?: { canSpecifySourceEncoding?: boolean; sourceEncoding?: unknown },
+): string {
   const partialReasons = Array.isArray(metadata.partialReasons) ? (metadata.partialReasons as string[]) : [];
-  const extraReasons = partialReasons.filter((reason) => reason !== "max_matches" && reason !== "output_budget" && reason !== "max_match_offset");
-  const extraNote = extraReasons.length > 0 ? `; also partial: ${extraReasons.join(", ")}` : "";
+  const reason = typeof r.truncationReason === "string" && r.truncationReason ? r.truncationReason : undefined;
+  const allReasons = Array.from(new Set([
+    ...(reason ? [reason] : []),
+    ...partialReasons.filter((x) => x.length > 0),
+  ]));
+  const extraReasons = allReasons.filter((x) => x !== "max_matches" && x !== "output_budget" && x !== "max_match_offset");
+  const canHintDecode = options?.canSpecifySourceEncoding === true;
   if (r.hasMore === true) {
+    let extraNote = "";
+    if (extraReasons.length > 0) {
+      extraNote = `; also partial: ${extraReasons.join(", ")}`;
+      if (canHintDecode && extraReasons.includes("file_decode_failed")) {
+        const hint = grepDecodeHint(options?.sourceEncoding);
+        extraNote += extraReasons.length === 1
+          ? `; ${hint} separately`
+          : `; for file_decode_failed, ${hint} separately`;
+      }
+    }
     if (typeof r.nextMatchOffset === "number" && r.nextMatchOffset > reqOffset) {
       return `partial (more available — continue with matchOffset: ${r.nextMatchOffset}${extraNote})`;
     }
-    if (partialReasons.includes("max_match_offset")) {
+    if (allReasons.includes("max_match_offset")) {
       return `partial (matchOffset ceiling reached — narrow path/pattern${extraNote})`;
     }
     return `partial (output budget too small for next match — reduce contextLines or narrow path/pattern${extraNote})`;
   }
   if (r.truncated === true || metadata.completeness === "partial") {
-    const reason = typeof r.truncationReason === "string" && r.truncationReason ? r.truncationReason : undefined;
-    const reasonParts = [...(reason ? [reason] : []), ...partialReasons.filter((x) => x !== reason)];
-    return reasonParts.length > 0 ? `partial (${reasonParts.join(", ")})` : "partial";
+    if (allReasons.length > 0) {
+      if (canHintDecode && allReasons.includes("file_decode_failed")) {
+        const hint = grepDecodeHint(options?.sourceEncoding);
+        return allReasons.length === 1
+          ? `partial (file_decode_failed; ${hint})`
+          : `partial (${allReasons.join(", ")}; for file_decode_failed, ${hint})`;
+      }
+      return `partial (${allReasons.join(", ")})`;
+    }
+    return "partial";
   }
   return String(metadata.completeness ?? "unknown");
 }
@@ -331,6 +367,7 @@ ${r.content || "(no matches returned)"}`;
           }
           const hasReadCompleteness = Boolean(health?.capabilities?.includes("read-completeness-v1"));
           const hasGrepPagination = Boolean(health?.capabilities?.includes("grep-pagination-v1"));
+          const hasTextEncoding = Boolean(health?.capabilities?.includes("text-encoding-v1"));
 
           if (wantsGrep) {
             const reqOffset = typeof params.matchOffset === "number" ? params.matchOffset : 0;
@@ -345,7 +382,10 @@ ${r.content || "(no matches returned)"}`;
               const countLabel = r.hasMore === true || r.truncated === true
                 ? `${r.matches} match${r.matches === 1 ? "" : "es"} shown${offsetNote}`
                 : `${r.matches} match${r.matches === 1 ? "" : "es"}${offsetNote}`;
-              const statusSuffix = formatGrepStatusSuffix(r, metadata, reqOffset);
+              const statusSuffix = formatGrepStatusSuffix(r, metadata, reqOffset, {
+                canSpecifySourceEncoding: hasTextEncoding,
+                sourceEncoding: params.sourceEncoding,
+              });
               const header = `[${cfg.name}] grep ${JSON.stringify(params.grep)} in ${r.path} (${countLabel}, ${r.filesScanned} file${r.filesScanned === 1 ? "" : "s"} scanned) — ${statusSuffix}`;
               return readPageResult(`${header}
 ${r.content || "(no matches returned)"}`, metadata, {

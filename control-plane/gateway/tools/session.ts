@@ -30,10 +30,13 @@ export function createSessionWaitTool(
       if (calls.length > 1) throw new Error("session_wait must be the only tool call in its batch; finish independent work first");
       signal?.throwIfAborted();
       const result = await waitFn(params.timeoutMs, signal);
+      const hasNodeBg = Boolean(ctx.activeTools?.includes("node_bg"));
       return { content: [{ type: "text", text: result.reason === "event"
         ? "Session wait ended: background tool event(s) are ready. The actual event(s) are delivered into this continuation; analyze them without restarting the original task."
         : result.reason === "user_input" ? "Session wait ended: a user steering message was accepted. Process the new instruction."
-        : "Session wait timed out. No job was canceled or restarted. Continue independent work or wait again if its result is still needed." }], details: result };
+        : hasNodeBg
+          ? "Session wait timed out. No job was canceled or restarted. Continue independent work or call session_wait again if a result is still needed (avoid polling node_bg status unless you need live output; tracked jobs deliver final receipts automatically)."
+          : "Session wait timed out. No job was canceled or restarted. Continue independent work or call session_wait again if a result is still needed (tracked jobs deliver final receipts automatically)." }], details: result };
     },
   };
 }

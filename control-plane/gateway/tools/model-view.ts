@@ -200,7 +200,9 @@ export function gatewayToolModelView(
       parameters = Type.Object(
         {
           action: stringEnum(["status", "read", "write", "kill", "cancel", "list"] as const, {
-            description: "kill terminates & keeps receipt; cancel terminates session-owned job & suppresses receipt",
+            description: activeTools.has("session_wait")
+              ? "status snapshots state/output (prefer session_wait over polling status to avoid duplicate receipts); read pages incremental output via cursor; kill terminates & keeps receipt; cancel terminates session-owned job & suppresses receipt"
+              : "kill terminates & keeps receipt; cancel terminates session-owned job & suppresses receipt",
           }),
           node: props.node!,
           bgId: Type.Optional(Type.String({ description: "Job id (for status/read/write/kill/cancel)" })),
