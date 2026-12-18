@@ -455,7 +455,7 @@ export function createOperationsTools(commands: CommandLanes, watchers?: ReturnT
               return {
                 name: n.name,
                 ok: true as const,
-                lines: healthBlock(n, h, versionStatus),
+                lines: healthBlock(n, h, versionStatus, params.node === undefined ? "summary" : "full"),
                 detail: {
                   ok: true,
                   hostname: h.hostname,

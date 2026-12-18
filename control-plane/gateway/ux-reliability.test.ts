@@ -6,6 +6,8 @@ import http from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { CURRENT_NODE_CAPABILITIES } from "./agent-release.ts";
+import { formatMcpToolResult } from "./mcp-protocol.ts";
 import { createCommandLanes } from "./command-lanes.ts";
 import { createExecution } from "./execution.ts";
 import { callNode } from "./node-client.ts";
@@ -114,6 +116,7 @@ test("boundedToolResult preserves previewIncludesRef on reference mode and strip
 test("node_status supports single-node filter, concurrent probing, capabilities display, and subagent gate check", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "hecatos-status-ux-"));
   const oldCfg = process.env.PI_NODES_CONFIG;
+  let fullCaps: string[] | undefined;
   let fastHits = 0;
   let slowHits = 0;
   const fast = http.createServer((_req, res) => {
@@ -126,7 +129,7 @@ test("node_status supports single-node filter, concurrent probing, capabilities 
       arch: "amd64",
       mode: "open",
       uptime: 120,
-      capabilities: [
+      capabilities: fullCaps ?? [
         "command-journal-v1",
         "bg-io-v1",
         "text-encoding-v1",
@@ -209,6 +212,20 @@ test("node_status supports single-node filter, concurrent probing, capabilities 
   const text = all.content[0].text;
   assert.ok(text.indexOf("slow-node") < text.indexOf("fast-node"), "output must preserve nodes.json ordering");
   assert.match(text, /missing capabilities: bg-io-v1, text-encoding-v1, persistent-results-v1/);
+
+  // A text-only MCP client can discover the complete list with a targeted follow-up.
+  fullCaps = [...CURRENT_NODE_CAPABILITIES, "xattr-preserve-v1"];
+  const fleet = await ops.node_status.execute("fleet", {});
+  const overview = formatMcpToolResult("node_status", fleet).content[0];
+  assert.ok(overview.type === "text" && overview.text);
+  assert.ok(overview.text.includes(`all ${CURRENT_NODE_CAPABILITIES.length} standard + xattr-preserve-v1`));
+  assert.ok(overview.text.includes("node_status({ node:"));
+  assert.deepEqual((fleet.details as any).nodes["fast-node"].capabilities, fullCaps);
+  const targeted = await ops.node_status.execute("targeted", { node: "fast-node" });
+  const detail = formatMcpToolResult("node_status", targeted).content[0];
+  assert.ok(detail.type === "text" && detail.text);
+  assert.ok(detail.text.includes(`capabilities(${fullCaps.length}): ${fullCaps.join(", ")}`));
+  assert.doesNotMatch(detail.text, /missing capabilities|all \d+ standard/);
 
   // 2b. Offline/unreachable nodes are valid status observations (isError stays false for both partial and 0/N online)
   await writeFile(

@@ -32,7 +32,7 @@
 | `node_image_model` | 下载远程图片，作为模型视觉附件返回 | 图片上限 16 MiB；取决于所用模型的视觉能力 |
 | `node_video` | 输出视频播放信息，支持节点签名媒体地址与会话围栏代理回退 | Web UI 默认折叠/点击加载播放；不向模型发送视频内容 |
 | `node_video_model` | 返回视频路径、大小、MIME 等元数据 | **仅元数据，不是视频视觉输入** |
-| `node_status` | 支持 `node_status({ node })` 单节点低延迟定向查询或全量并发探测，展示健康状态、版本、`buildSeq`、平台、执行模式、完整 `capabilities`、与控制面本地产物/`manifest.json` 比对后的版本漂移状态（`up_to_date`/`outdated`/`rebuild_required`/`ahead_of_controller`/`no_local_binary`/`unknown`）与 `mutationLane` 队列/在途后台状态；支持未确认操作的 `operationRef` 恢复观察与 BG watcher `tracking: { action: "stop" \| "resume", node, kind: "bg", bgId }` 自动跟踪启停 | `operationRef` 仅在待核实恢复期有效；`tracking` 与 `node`/`operationRef` 互斥；子代理配置 `allowedNodes` 时禁止无参数全量探测且不暴露 `tracking` |
+| `node_status` | 支持 `node_status({ node })` 单节点低延迟定向查询或全量并发探测，展示健康状态、版本、`buildSeq`、平台、执行模式、节点能力（指定节点时列出完整 `capabilities`，全量查询时仅对具备全部标准能力的节点折叠标准项并列出额外项）、与控制面本地产物/`manifest.json` 比对后的版本漂移状态（`up_to_date`/`outdated`/`rebuild_required`/`ahead_of_controller`/`no_local_binary`/`unknown`）与 `mutationLane` 队列/在途后台状态；支持未确认操作的 `operationRef` 恢复观察与 BG watcher `tracking: { action: "stop" \| "resume", node, kind: "bg", bgId }` 自动跟踪启停 | `operationRef` 仅在待核实恢复期有效；`tracking` 与 `node`/`operationRef` 互斥；子代理配置 `allowedNodes` 时禁止无参数全量探测且不暴露 `tracking` |
 | `node_update` | 经 transfer-v2 上传可信本地构建产物、SHA-256 校验、自替换与重启核实；支持基于 `binarySha256` 的幂等短路（已运行目标二进制时跳过上传与 `/update` 并返回 `updateStatus: "up_to_date"`，可传 `force: true` 强制重装）、`queueWaitMs`/`queuedMs` 并在 409/429 队列拒绝时快返 `updateStatus: "not_attempted"` | 需要匹配目标平台的预构建二进制；集群模式默认禁用 |
 
 ## 2. 控制平面 HTTP / AG-UI 接口（`BrainHostServer`）

@@ -33,7 +33,25 @@ function missingCapabilityHint(nodeName: string, h: any, versionStatus?: NodeVer
   return `run node_update({ node: "${nodeName}" })`;
 }
 
-export function healthBlock(n: NodeConfig, h: any, versionStatus?: NodeVersionAssessment): string[] {
+const STANDARD_CAPABILITY_SET = new Set<string>(CURRENT_NODE_CAPABILITIES);
+
+function formatCapabilitiesLine(caps: readonly string[], missing: readonly string[], view: "summary" | "full"): string {
+  const capSet = new Set(caps);
+  const hasAllStandard = missing.length === 0 && CURRENT_NODE_CAPABILITIES.every((cap) => capSet.has(cap));
+  if (view === "summary" && hasAllStandard) {
+    const extras = caps.filter((cap) => !STANDARD_CAPABILITY_SET.has(cap));
+    const extraPart = extras.length > 0 ? ` + ${extras.join(", ")}` : "";
+    return `   capabilities(${caps.length}): all ${CURRENT_NODE_CAPABILITIES.length} standard${extraPart} (full list: node_status({ node: "<name>" }))`;
+  }
+  return `   capabilities(${caps.length}): ${caps.join(", ")}`;
+}
+
+export function healthBlock(
+  n: NodeConfig,
+  h: any,
+  versionStatus?: NodeVersionAssessment,
+  view: "summary" | "full" = "full",
+): string[] {
   const mode = h.mode === "allowlist" ? `allowlist(${h.allowlistCount ?? 0})` : (h.mode ?? "?");
   const warning = n.transport === "legacy-http" || (n.allowInsecureHttp === true && n.transport !== "tailscale")
     ? " ⚠️ legacy 明文 HTTP"
@@ -49,7 +67,7 @@ export function healthBlock(n: NodeConfig, h: any, versionStatus?: NodeVersionAs
   const lines = [
     `✅ ${n.name} — ${h.hostname} (v${h.version ?? "?"}${buildSeqPart})`,
     `   ${h.os ?? "?"}/${h.arch ?? "?"} · ${mode} · up ${formatUptime(h.uptime)} · ${n.url}${warning}`,
-    `   capabilities(${caps.length}): ${caps.join(", ")}`,
+    formatCapabilitiesLine(caps, missing, view),
   ];
   if (missing.length > 0) {
     lines.push(`   ⚠️ missing capabilities: ${missing.join(", ")} (${missingCapabilityHint(n.name, h, versionStatus)})`);

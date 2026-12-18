@@ -306,7 +306,7 @@ test("inspectControllerAgentRelease & evaluateNodeVersionStatus cover manifest s
   );
   assert.equal(vsStale.targetVersion, undefined, "mismatched manifest version must not be reported for disk binary");
 
-  // 8. healthBlock renders buildSeq, preserves capabilities(N): ..., and includes drift line.
+  // 8. healthBlock renders buildSeq, preserves capabilities(N): ..., includes drift line, and summarizes full standard capability sets.
   const block = healthBlock(
     { name: "node-1", url: "http://127.0.0.1:18789", token: "tok" },
     { hostname: "h1", os: "linux", arch: "amd64", version: "0.4.0-old", buildSeq: 100, mode: "open", uptime: 90, capabilities: ["bg-io-v1"] },
@@ -315,6 +315,24 @@ test("inspectControllerAgentRelease & evaluateNodeVersionStatus cover manifest s
   assert.match(block, /v0\.4\.0-old #100/);
   assert.match(block, /capabilities\(1\): bg-io-v1/);
   assert.match(block, /version: update available: v0\.4\.0-old → v0\.4\.0-abc1234/);
+
+  const fullBlock = healthBlock(
+    { name: "node-full", url: "http://127.0.0.1:18789", token: "tok" },
+    {
+      hostname: "h-full",
+      os: "darwin",
+      arch: "arm64",
+      version: "0.4.0-abc1234",
+      buildSeq: 200,
+      mode: "open",
+      uptime: 90,
+      capabilities: [...CURRENT_NODE_CAPABILITIES, "xattr-preserve-v1"],
+    },
+    undefined,
+    "summary",
+  ).join("\n");
+  assert.match(fullBlock, new RegExp(`capabilities\\(${CURRENT_NODE_CAPABILITIES.length + 1}\\): all ${CURRENT_NODE_CAPABILITIES.length} standard \\+ xattr-preserve-v1`));
+  assert.doesNotMatch(fullBlock, /missing capabilities/);
 });
 
 test("GET /nodes?probe=1, POST /nodes/upgrade matrix, --gateway-only lock serialization, 403 non-auth handling, proxy forwarding, and CLI /nodes upgrade", async (t) => {
