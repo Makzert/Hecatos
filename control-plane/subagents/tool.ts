@@ -128,8 +128,8 @@ const compactSubagentModelParameters = Type.Object(
   {
     task: Type.Optional(Type.String({ description: "Single task prompt (exclusive with tasks)" })),
     tasks: Type.Optional(
-      Type.Array(Type.Union([Type.String(), compactSubagentTaskSchema]), {
-        description: `1..${MAX_TASKS_PER_CALL} parallel tasks (exclusive with task)`,
+      Type.Array(compactSubagentTaskSchema, {
+        description: `1..${MAX_TASKS_PER_CALL} parallel task objects (exclusive with task)`,
       }),
     ),
     mode: compactModeSchema,

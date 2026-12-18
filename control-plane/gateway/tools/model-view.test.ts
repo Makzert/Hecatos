@@ -171,9 +171,21 @@ test("conditional descriptions never leak disabled tool names and subagent model
     const subView = toPiAiTool(subTool, { activeTools: new Set(["subagent"]), recovering: false }).parameters as any;
     assert.equal(subView.additionalProperties, false);
     assert.equal(subView.properties.model.type, "string");
-    const taskObjBranch = subView.properties.tasks.items.anyOf.find((b: any) => b.type === "object");
+    const taskObjBranch = subView.properties.tasks.items;
+    assert.equal(taskObjBranch.type, "object");
+    assert.equal(taskObjBranch.anyOf, undefined);
     assert.equal(taskObjBranch.properties.model.type, "string");
     assert.equal(taskObjBranch.additionalProperties, false);
+    // Runtime validation keeps backward compatibility for string-array shorthand tasks.
+    assert.deepEqual(
+      validateToolArguments(toPiAiTool(subTool), {
+        type: "toolCall",
+        id: "sub-str-tasks",
+        name: "subagent",
+        arguments: { tasks: ["inspect logs", "check config"] },
+      }),
+      { tasks: ["inspect logs", "check config"] },
+    );
   } finally {
     services.watchers.reset();
   }
@@ -193,14 +205,20 @@ test("node_status tracking matches runtime object contract, zero ~optional leaka
     for (const tool of tools) {
       assert.equal(JSON.stringify(tool.parameters).includes("~optional"), false, `${tool.name} raw parameters leaked ~optional`);
       const orch = toPiAiTool(tool, { activeTools: active, recovering: false });
-      assert.equal(JSON.stringify(orch.parameters).includes("~optional"), false, `${tool.name} orch modelView leaked ~optional`);
+      const orchJson = JSON.stringify(orch.parameters);
+      assert.equal(orchJson.includes("~optional"), false, `${tool.name} orch modelView leaked ~optional`);
+      assert.equal(orchJson.includes('"anyOf"'), false, `${tool.name} orch modelView must not emit anyOf`);
+      assert.equal(orchJson.includes('"oneOf"'), false, `${tool.name} orch modelView must not emit oneOf`);
       if (tool.name !== "subagent" && tool.name !== "session_plan") {
         const sub = toPiAiTool(tool, {
           activeTools: active,
           subagent: { mode: "readonly", allowedNodes: ["alpha"] },
           recovering: false,
         });
-        assert.equal(JSON.stringify(sub.parameters).includes("~optional"), false, `${tool.name} subagent modelView leaked ~optional`);
+        const subJson = JSON.stringify(sub.parameters);
+        assert.equal(subJson.includes("~optional"), false, `${tool.name} subagent modelView leaked ~optional`);
+        assert.equal(subJson.includes('"anyOf"'), false, `${tool.name} subagent modelView must not emit anyOf`);
+        assert.equal(subJson.includes('"oneOf"'), false, `${tool.name} subagent modelView must not emit oneOf`);
       }
       // Every gateway tool's runtime parameters is a flat object (zero top-level anyOf),
       // while recoverable tools expose legacyRecoveryParameters separately.
