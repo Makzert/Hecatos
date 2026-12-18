@@ -67,6 +67,9 @@ type Service struct {
 	closeErr          error
 	requestSlots      chan struct{}
 	streamSlots       chan struct{}
+	barrierMu         sync.Mutex
+	lastBarrierTerm   uint64
+	lastBarrierIndex  uint64
 	leaseClockMu      sync.Mutex
 	leaderMonoTerm    uint64
 	leaderMonoIndex   uint64
@@ -365,16 +368,36 @@ func (s *Service) currentLeadership() Leadership {
 	defer s.fsm.mu.RUnlock()
 	return s.fsm.data.Leadership
 }
-func (s *Service) barrier(ctx context.Context) error {
-	if s.raft.State() != raft.Leader {
-		return &ProtocolError{"NOT_LEADER", "this replica is not the leader"}
+func (s *Service) isSingleVoterCluster() bool {
+	if len(s.voterPeers()) != 1 {
+		return false
 	}
-	if err := s.waitFuture(ctx, s.raft.VerifyLeader()); err != nil {
-		return err
+	cfgFuture := s.raft.GetConfiguration()
+	if err := cfgFuture.Error(); err != nil {
+		return false
 	}
-	if err := s.waitFuture(ctx, s.raft.Barrier(s.cfg.ApplyTimeout)); err != nil {
-		return err
+	voters := 0
+	for _, srv := range cfgFuture.Configuration().Servers {
+		if srv.Suffrage == raft.Voter {
+			voters++
+		}
 	}
+	return voters == 1
+}
+func (s *Service) recordBarrierApplied(term, index uint64) {
+	if term == 0 || index == 0 {
+		return
+	}
+	s.barrierMu.Lock()
+	if term > s.lastBarrierTerm {
+		s.lastBarrierTerm = term
+		s.lastBarrierIndex = index
+	} else if term == s.lastBarrierTerm && index > s.lastBarrierIndex {
+		s.lastBarrierIndex = index
+	}
+	s.barrierMu.Unlock()
+}
+func (s *Service) checkLeaderBarredState() error {
 	l := s.currentLeadership()
 	if s.raft.State() != raft.Leader || l.Term != s.raft.CurrentTerm() || l.ReplicaID != s.cfg.ReplicaID || l.OwnerToken == "" {
 		return &ProtocolError{"LEADERSHIP_NOT_READY", "current-term BeginLeadership is not confirmed"}
@@ -386,6 +409,77 @@ func (s *Service) barrier(ctx context.Context) error {
 		return fmt.Errorf("confirmed configuration is not installed in FSM")
 	}
 	return nil
+}
+func (s *Service) strictBarrierAfterVerify(ctx context.Context) error {
+	barrierPreTerm := s.raft.CurrentTerm()
+	bf := s.raft.Barrier(s.cfg.ApplyTimeout)
+	if err := s.waitFuture(ctx, bf); err != nil {
+		return err
+	}
+	if idxFuture, ok := bf.(raft.IndexFuture); ok {
+		bIdx := idxFuture.Index()
+		afterState := s.raft.State()
+		afterTerm := s.raft.CurrentTerm()
+		if bIdx > 0 && afterState == raft.Leader && afterTerm > 0 && afterTerm == barrierPreTerm {
+			s.recordBarrierApplied(afterTerm, bIdx)
+		}
+	}
+	return s.checkLeaderBarredState()
+}
+func (s *Service) barrier(ctx context.Context) error {
+	if s.isSingleVoterCluster() {
+		return s.fastBarrier(ctx)
+	}
+	if s.raft.State() != raft.Leader {
+		return &ProtocolError{"NOT_LEADER", "this replica is not the leader"}
+	}
+	if err := s.waitFuture(ctx, s.raft.VerifyLeader()); err != nil {
+		return err
+	}
+	return s.strictBarrierAfterVerify(ctx)
+}
+func (s *Service) fastBarrier(ctx context.Context) error {
+	if s.raft.State() != raft.Leader {
+		return &ProtocolError{"NOT_LEADER", "this replica is not the leader"}
+	}
+	preTerm := s.raft.CurrentTerm()
+	if err := s.waitFuture(ctx, s.raft.VerifyLeader()); err != nil {
+		return err
+	}
+	postTerm := s.raft.CurrentTerm()
+	commitIdx := s.raft.CommitIndex()
+	state := s.raft.State()
+
+	s.fsm.mu.RLock()
+	fsmIdx := s.fsm.data.Index
+	l := s.fsm.data.Leadership
+	committedConfigIndex := s.fsm.data.Cluster.CommittedConfigIndex
+	s.fsm.mu.RUnlock()
+
+	s.barrierMu.Lock()
+	bTerm := s.lastBarrierTerm
+	bIdx := s.lastBarrierIndex
+	s.barrierMu.Unlock()
+
+	drainedIdx := fsmIdx
+	if bTerm == preTerm && bIdx > drainedIdx {
+		drainedIdx = bIdx
+	}
+
+	if preTerm > 0 &&
+		state == raft.Leader &&
+		postTerm == preTerm &&
+		commitIdx > 0 &&
+		drainedIdx >= commitIdx &&
+		l.Term == preTerm &&
+		l.ReplicaID == s.cfg.ReplicaID &&
+		l.OwnerToken != "" &&
+		committedConfigIndex > 0 &&
+		s.raft.State() == raft.Leader &&
+		s.raft.CurrentTerm() == preTerm {
+		return nil
+	}
+	return s.strictBarrierAfterVerify(ctx)
 }
 func (s *Service) Leadership(ctx context.Context) (LeadershipView, error) {
 	observed := s.ReplicaStatus()
@@ -400,7 +494,7 @@ func (s *Service) Leadership(ctx context.Context) (LeadershipView, error) {
 	if view.Role != "leader" {
 		return view, nil
 	}
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return view, err
 	}
 	s.fsm.mu.RLock()
@@ -448,7 +542,7 @@ func (s *Service) checkPostCommitLeader(token string) error {
 	return nil
 }
 func (s *Service) apply(ctx context.Context, c command) (*applyResult, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return nil, err
 	}
 	return s.applyAfterBarrier(ctx, c)
@@ -483,7 +577,7 @@ func (s *Service) applyAfterBarrier(ctx context.Context, c command) (*applyResul
 	return result, nil
 }
 func (s *Service) Commit(ctx context.Context, stage Stage, head uint64, token string) (Receipt, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return Receipt{}, err
 	}
 	if isUndispatchedReleaseStage(stage) {
@@ -548,7 +642,7 @@ func (s *Service) CompactHistory(ctx context.Context, req CompactRequest, token 
 	return out, nil
 }
 func (s *Service) DeleteSession(ctx context.Context, req DeleteSessionRequest, token string) (DeleteSessionResult, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return DeleteSessionResult{}, err
 	}
 	if err := s.requireClusterCapability(ctx, ContextCompactionCapability); err != nil {
@@ -561,7 +655,7 @@ func (s *Service) DeleteSession(ctx context.Context, req DeleteSessionRequest, t
 	return *r.DeleteSession, nil
 }
 func (s *Service) CompactContext(ctx context.Context, req CompactContextRequest, token string) (CompactContextResult, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return CompactContextResult{}, err
 	}
 	if err := s.requireClusterCapability(ctx, ContextCompactionCapability); err != nil {

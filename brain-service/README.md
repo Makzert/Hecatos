@@ -81,7 +81,7 @@ SIGINT/SIGTERM 关闭 Raft、流订阅和 HTTP（`Service.Close()` 停止新等�
 | `GET /v1/sessions/{id}/recovery-view?branchId=main` | 同一应用位置的 `{sessionId,branchId,config,index,history,stages,queue,leadership}` |
 | `GET /v1/applied?after=I` | 被动投影的可取消 NDJSON 流 |
 
-`ownerToken` 沿用旧字段名，含义为进程专属 Host activation 凭据。公开 leadership、recovery-view、applied 流均不提供该凭据。普通第二 Host 被拒绝；同任期替换须带 expectedActivationIndex，旧资格永久失效。服务端对全部 13 条执行鉴权写命令（含 `POST /v1/compaction` 早退分支）实施确定性租约过期围栏：Leader 在提案前盖章单调 `nowUnixMs` 并在 FSM 内原子校验 `effectiveNow <= leaseExpiresUnixMs`，租约过期后直接返回 409 `host activation lease has expired`（绝不推进 `lastLeaseNowUnixMs`），同时保留 `POST /v1/host-activations/retire` 与只读 `GET /v1/stages/{id}` 不受租约过期阻断。执行决策读先 VerifyLeader 再 Barrier；本地 follower 诊断不授予资格。
+`ownerToken` 沿用旧字段名，含义为进程专属 Host activation 凭据。公开 leadership、recovery-view、applied 流均不提供该凭据。普通第二 Host 被拒绝；同任期替换须带 expectedActivationIndex，旧资格永久失效。服务端对全部 13 条执行鉴权写命令（含 `POST /v1/compaction` 早退分支）实施确定性租约过期围栏：Leader 在提案前盖章单调 `nowUnixMs` 并在 FSM 内原子校验 `effectiveNow <= leaseExpiresUnixMs`，租约过期后直接返回 409 `host activation lease has expired`（绝不推进 `lastLeaseNowUnixMs`），同时保留 `POST /v1/host-activations/retire` 与只读 `GET /v1/stages/{id}` 不受租约过期阻断。执行决策读在多副本集群上继续执行 `VerifyLeader + Barrier`，单节点模式与领导权轮询/写前检查在 FSM 已消费到最新 `CommitIndex` 时走零日志写快路径；本地 follower 诊断不授予资格。
 
 ### 统一观测口径
 
@@ -97,7 +97,7 @@ SIGINT/SIGTERM 关闭 Raft、流订阅和 HTTP（`Service.Close()` 停止新等�
 
 这些数值分别采样，不构成跨 Raft/FSM 的原子快照；不同节点的请求也不是同一时刻采样。比较相同字段并观察持续趋势，不要求所有位置相等，不把一两条差值直接解释为故障。已有 Host 校验与只读 `GET /v1/cluster/members` 仍可追加 Barrier，`/v1/replica/status` 观测请求自身不增加日志。
 
-旧 `/v1/cluster/leadership` 保持兼容的执行校验语义，新增 `readyScope:leader-consensus`：leader 在多数派验证、Barrier 和本任期 BeginLeadership 检查通过后才 `ready=true`；follower 的 `ready=false` 不表示节点不健康。`ready=true` 也不替代 Host 绑定、恢复及每次派发检查。旧 `appliedIndex` 保留为 `raftDispatchedIndex` 的兼容别名，不能当作业务应用进度。
+旧 `/v1/cluster/leadership` 保持兼容的执行校验语义，新增 `readyScope:leader-consensus`：leader 在多数派 `VerifyLeader`、FSM 消费对齐（若存在已提交未消费日志则自动回退执行 `Barrier`，否则避免空闲期重复追加 `LogBarrier` 写盘）和本任期 `BeginLeadership` 检查通过后才 `ready=true`；follower 的 `ready=false` 不表示节点不健康。`ready=true` 也不替代 Host 绑定、恢复及每次派发检查。多节点权威状态读（如 `recovery-view`、`sessions`、`nodes-registry`、`credentials-registry`、`cluster/members`）仍保留严格 `Barrier` 线性化保证。旧 `appliedIndex` 保留为 `raftDispatchedIndex` 的兼容别名，不能当作业务应用进度。
 
 成功提交等待共识 future 和 FSM 业务结果；旧凭据、内容冲突、错误 head 返回 409，非 leader/多数派不可用返回 503。相同 stageId、相同内容由当前有效 activation 查询或重试可返回原 term/index/回执，去重先于 expectedHead 检查。请求超时不意味着未提交。
 

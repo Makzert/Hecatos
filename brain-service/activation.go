@@ -257,7 +257,7 @@ func (s *Service) nextLeaseNowMs() int64 {
 	return elapsed
 }
 func (s *Service) BindHost(ctx context.Context, request ActivationRequest) (HostActivation, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return HostActivation{}, err
 	}
 	if request.ClusterID != s.cfg.ClusterID || request.ReplicaID != s.cfg.ReplicaID {
@@ -292,7 +292,7 @@ func (s *Service) BindHost(ctx context.Context, request ActivationRequest) (Host
 	return result, nil
 }
 func (s *Service) RenewHost(ctx context.Context, request RenewRequest) (HostActivation, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return HostActivation{}, err
 	}
 	s.fsm.mu.RLock()
@@ -319,7 +319,7 @@ func (s *Service) RenewHost(ctx context.Context, request RenewRequest) (HostActi
 	return result, nil
 }
 func (s *Service) RetireHost(ctx context.Context, token string) error {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return err
 	}
 	_, err := s.applyInternal(ctx, command{Type: "retire_host", OwnerToken: token})

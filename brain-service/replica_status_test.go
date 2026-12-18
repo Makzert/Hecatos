@@ -30,6 +30,9 @@ func TestReplicaStatusIsReadOnlyAndUniformAcrossRoles(t *testing.T) {
 	if _, err := c.nodes[leader].Leadership(context.Background()); err != nil {
 		t.Fatal(err)
 	}
+	if err := c.nodes[leader].raft.Barrier(time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
 	before := c.nodes[leader].raft.LastIndex()
 	for round := 0; round < 4; round++ {
 		for i, node := range c.nodes {

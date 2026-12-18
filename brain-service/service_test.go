@@ -634,3 +634,100 @@ func TestFSMRandomizedCallLifecycleAndServiceCloseGoroutines(t *testing.T) {
 	}
 	t.Fatalf("goroutine leak after Service.Close(): baseline=%d after=%d", baseline, runtime.NumGoroutine())
 }
+
+func TestFastBarrierAvoidsIdleLogAppendsAndPreservesMultiNodeReadBarrier(t *testing.T) {
+	// 1. Single-voter node: Leadership, Sessions, and Recovery take the zero-write fast path when FSM is caught up.
+	single, err := Open(Config{
+		ClusterID:       "fast-barrier-single",
+		ReplicaID:       "local-1",
+		DataDir:         t.TempDir(),
+		RaftAddress:     "127.0.0.1:0",
+		BearerToken:     "fast-token",
+		StartupMode:     "bootstrap",
+		AllowSingleNode: true,
+		Peers:           []Peer{{ID: "local-1", RaftAddress: "127.0.0.1:0", HTTPURL: "http://127.0.0.1:18890"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer single.Close()
+	l := waitSingleLeader(t, single, 3*time.Second)
+	if _, err := single.CreateSession(context.Background(), Session{SessionID: "s1", BranchID: "main", Config: raw(map[string]any{})}, l.OwnerToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := single.Leadership(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	idleIdx := single.raft.LastIndex()
+	for i := 0; i < 8; i++ {
+		view, err := single.Leadership(context.Background())
+		if err != nil || !view.Ready {
+			t.Fatalf("idle single-node Leadership round %d failed: view=%+v err=%v", i, view, err)
+		}
+		if _, err := single.Sessions(context.Background()); err != nil {
+			t.Fatalf("idle single-node Sessions round %d failed: %v", i, err)
+		}
+		if _, err := single.Recovery(context.Background(), "s1", "main"); err != nil {
+			t.Fatalf("idle single-node Recovery round %d failed: %v", i, err)
+		}
+	}
+	if after := single.raft.LastIndex(); after != idleIdx {
+		t.Fatalf("single-node idle reads/polls appended Raft entries: %d -> %d", idleIdx, after)
+	}
+
+	// 2. Committed-but-unapplied slow-path trigger (without holding fsm.mu):
+	// Directly append a Raft Barrier so CommitIndex > max(fsm.data.Index, lastBarrierIndex).
+	if err := single.raft.Barrier(time.Second).Error(); err != nil {
+		t.Fatal(err)
+	}
+	afterDirectBarrier := single.raft.LastIndex()
+	if afterDirectBarrier <= idleIdx {
+		t.Fatalf("expected direct raft.Barrier to advance LastIndex: %d -> %d", idleIdx, afterDirectBarrier)
+	}
+	// First Leadership() must see drainedIdx < commitIdx, execute slow-path Barrier (+1 log), and cache lastBarrierIndex.
+	if view, err := single.Leadership(context.Background()); err != nil || !view.Ready {
+		t.Fatalf("slow-path Leadership failed: view=%+v err=%v", view, err)
+	}
+	afterSlowPath := single.raft.LastIndex()
+	if afterSlowPath != afterDirectBarrier+1 {
+		t.Fatalf("expected fastBarrier slow-path to append exactly 1 LogBarrier: %d -> %d", afterDirectBarrier, afterSlowPath)
+	}
+	// Subsequent Leadership() polls must stay on the fast path with zero additional Raft log entries.
+	for i := 0; i < 5; i++ {
+		if view, err := single.Leadership(context.Background()); err != nil || !view.Ready {
+			t.Fatalf("post-slow-path Leadership round %d failed: view=%+v err=%v", i, view, err)
+		}
+	}
+	if after := single.raft.LastIndex(); after != afterSlowPath {
+		t.Fatalf("post-slow-path idle Leadership appended Raft entries: %d -> %d", afterSlowPath, after)
+	}
+
+	// 3. Multi-voter cluster: idle Leadership() polls append zero Raft logs, while authoritative reads
+	// (Sessions/Recovery) preserve strict multi-node raft.Barrier() linearizability.
+	c := newCluster(t)
+	leaderIdx, auth := c.leader()
+	leader := c.nodes[leaderIdx]
+	if _, err := leader.CreateSession(context.Background(), Session{SessionID: "m1", BranchID: "main", Config: raw(map[string]any{})}, auth.OwnerToken); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := leader.Leadership(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	multiIdleIdx := leader.raft.LastIndex()
+	for i := 0; i < 8; i++ {
+		view, err := leader.Leadership(context.Background())
+		if err != nil || !view.Ready {
+			t.Fatalf("multi-node Leadership round %d failed: view=%+v err=%v", i, view, err)
+		}
+	}
+	if after := leader.raft.LastIndex(); after != multiIdleIdx {
+		t.Fatalf("multi-node idle Leadership polls appended Raft entries: %d -> %d", multiIdleIdx, after)
+	}
+	// Authoritative multi-node read must still run strict raft.Barrier().
+	if _, err := leader.Sessions(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if afterRead := leader.raft.LastIndex(); afterRead <= multiIdleIdx {
+		t.Fatalf("expected multi-node authoritative Sessions read to run strict Barrier: %d -> %d", multiIdleIdx, afterRead)
+	}
+}

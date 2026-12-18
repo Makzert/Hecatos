@@ -205,7 +205,7 @@ func (s *Service) CredentialsRegistry(ctx context.Context) (CredentialsRegistryV
 }
 
 func (s *Service) ImportCredentialsIfEmpty(ctx context.Context, req CredentialsImportRequest, token string) (CredentialsRegistryView, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return CredentialsRegistryView{}, err
 	}
 	if err := s.requireClusterCapability(ctx, CredentialsRegistryCapability); err != nil {
@@ -219,7 +219,7 @@ func (s *Service) ImportCredentialsIfEmpty(ctx context.Context, req CredentialsI
 }
 
 func (s *Service) UpsertCredential(ctx context.Context, req CredentialUpsertRequest, token string) (CredentialsRegistryView, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return CredentialsRegistryView{}, err
 	}
 	if err := s.requireClusterCapability(ctx, CredentialsRegistryCapability); err != nil {
@@ -233,7 +233,7 @@ func (s *Service) UpsertCredential(ctx context.Context, req CredentialUpsertRequ
 }
 
 func (s *Service) DeleteCredential(ctx context.Context, req CredentialDeleteRequest, token string) (CredentialsRegistryView, error) {
-	if err := s.barrier(ctx); err != nil {
+	if err := s.fastBarrier(ctx); err != nil {
 		return CredentialsRegistryView{}, err
 	}
 	if err := s.requireClusterCapability(ctx, CredentialsRegistryCapability); err != nil {
