@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { reportsBackgroundRunning, toolActionLabel } from "./tool-action.ts";
 import {
   extractMediaDetails,
   formatDurationMs,
@@ -471,4 +472,74 @@ test("summarizeProcessGroup surfaces latest step-note fallback and session_plan 
   const planSummary = summarizeProcessGroup(planToolParts, [0], { isRunning: false, isTailActive: false });
   assert.equal(planSummary.label, "1 step · session_plan");
   assert.equal(planSummary.preview, "1/2 done · Run solver");
+});
+
+test("tool cards and process groups share action labels and reserve the shell prefix for node_exec", () => {
+  assert.equal(toolActionLabel("node_exec", { program: "df", args: ["-h"] }), "$ df -h");
+  assert.equal(toolActionLabel("node_session", { command: "pwd" }), "pwd");
+  assert.equal(toolActionLabel("node_fs", { action: "cp", src: "a", dst: "b" }), "cp a → b");
+  const args = { action: "start", command: "echo " + "x".repeat(150) };
+  assert.equal(toolActionLabel("node_bg", args), args.command);
+  const summary = summarizeProcessGroup(
+    [{ type: "tool-call", toolName: "node_bg", args, status: { type: "complete" }, result: { ok: true } }],
+    [0], { isRunning: false, isTailActive: false },
+  );
+  assert.equal(summary.preview, args.command.slice(0, 119) + "…");
+  assert.equal(
+    summarizeProcessGroup(
+      [{ type: "tool-call", toolName: "node_bg", args: { node: "bogon", action: "kill", bgId: "abcdef1234567890" }, status: { type: "complete" }, result: { ok: true } }],
+      [0],
+      { isRunning: false, isTailActive: false },
+    ).preview,
+    "kill abcdef123456",
+  );
+  assert.equal(
+    summarizeProcessGroup(
+      [{ type: "tool-call", toolName: "node_session", args: { node: "bogon", action: "close", sessionId: "sess1234567890ab" }, status: { type: "complete" }, result: { ok: true } }],
+      [0],
+      { isRunning: false, isTailActive: false },
+    ).preview,
+    "close sess12345678",
+  );
+  assert.equal(
+    summarizeProcessGroup(
+      [{ type: "tool-call", toolName: "node_fs", args: { node: "bogon", action: "mv", src: "/tmp/a", dst: "/tmp/b" }, status: { type: "complete" }, result: { ok: true } }],
+      [0],
+      { isRunning: false, isTailActive: false },
+    ).preview,
+    "mv /tmp/a → /tmp/b",
+  );
+  assert.equal(
+    summarizeProcessGroup(
+      [{ type: "tool-call", toolName: "node_fs", args: { node: "bogon", action: "rm", path: "/tmp/old" }, status: { type: "complete" }, result: { ok: true } }],
+      [0],
+      { isRunning: false, isTailActive: false },
+    ).preview,
+    "rm /tmp/old",
+  );
+});
+
+test("background badge respects terminal status and does not infer running from a job ID alone", () => {
+  assert.equal(reportsBackgroundRunning({ bgId: "a", alreadyNotified: true, canceled: false }), false);
+  assert.equal(reportsBackgroundRunning({ bgId: "a", status: "running" }), true);
+  assert.equal(reportsBackgroundRunning({ bgId: "a", backgrounded: true }), true);
+  assert.equal(reportsBackgroundRunning({ status: "running" }), false);
+  for (const status of ["done", "failed", "canceled", "unknown"]) {
+    assert.equal(reportsBackgroundRunning({ bgId: "a", backgrounded: true, status }), false);
+  }
+});
+
+test("action previews use only the target fields consumed by the selected operation", () => {
+  const mixed = { node: "n", path: "/old", src: "/a", dst: "/b" };
+  for (const action of ["mv", "cp"]) {
+    assert.equal(toolActionLabel("node_fs", { ...mixed, action }), `${action} /a → /b`);
+  }
+  for (const action of ["rm", "stat"]) {
+    assert.equal(toolActionLabel("node_fs", { ...mixed, action }), `${action} /old`);
+    assert.equal(toolActionLabel("node_fs", { ...mixed, path: undefined, action }), action);
+  }
+  assert.equal(toolActionLabel("node_session", { action: "start", sessionId: "old" }), "start");
+  assert.equal(toolActionLabel("node_session", { action: "list", sessionId: "old" }), "list");
+  assert.equal(toolActionLabel("node_bg", { action: "list", bgId: "old" }), "list");
+  assert.equal(toolActionLabel("node_bg", { action: "kill", bgId: "j1", command: "ignored" }), "kill j1");
 });

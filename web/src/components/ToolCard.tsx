@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { parseBgWatcherEventDisplay, type BgWatcherEventMeta } from "../ag-ui-state.ts";
 import type { WebBrainClient } from "../brain-api.ts";
+import { reportsBackgroundRunning, toolActionLabel } from "../tool-action.ts";
 import { formatSessionPlanPreview } from "../session-plan.ts";
 import {
   extractMediaDetails,
@@ -548,31 +549,19 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
           : `${subagentBatch.succeeded}/${subagentBatch.total} succeeded`
         : toolName === "session_plan"
           ? formatSessionPlanPreview(argsObj)
-          : typeof argsObj.command === "string" && argsObj.command.trim()
-          ? argsObj.command.trim()
-          : typeof argsObj.program === "string" && argsObj.program.trim()
-            ? [
-                argsObj.program.trim(),
-                ...(Array.isArray(argsObj.args)
-                  ? argsObj.args.filter((a): a is string => typeof a === "string")
-                  : []),
-              ].join(" ")
-            : typeof argsObj.path === "string" && argsObj.path.trim()
-              ? argsObj.path.trim()
-              : Array.isArray(argsObj.tasks)
-                ? `${argsObj.tasks.length} subagent task(s)`
-                : typeof argsObj.task === "string" && argsObj.task.trim()
-                  ? argsObj.task.trim()
-                  : undefined;
+          : toolActionLabel(toolName, argsObj) ??
+            (Array.isArray(argsObj.tasks)
+              ? `${argsObj.tasks.length} subagent task(s)`
+              : typeof argsObj.task === "string" && argsObj.task.trim()
+                ? argsObj.task.trim()
+                : undefined);
     const partialText =
       typeof (artifact as any)?.partialText === "string" ? ((artifact as any).partialText as string) : undefined;
     const resultText = extractToolResultText(result);
     const media = extractMediaDetails(result);
     const resultRecord = result as Record<string, any> | undefined;
     const details = resultRecord?.details && typeof resultRecord.details === "object" ? resultRecord.details as Record<string, unknown> : {};
-    const backgroundStatus = isExec && (details.backgrounded === true || typeof details.bgId === "string")
-      ? typeof details.status === "string" ? details.status : "running"
-      : undefined;
+    const isBackgroundRunning = isExec && reportsBackgroundRunning(details);
     const transferDirection = toolName === "node_transfer" && typeof details.sourceNode === "string" && typeof details.targetNode === "string"
       ? `${details.sourceNode} → ${details.targetNode}`
       : toolName === "node_upload" && typeof details.targetNode === "string"
@@ -616,7 +605,7 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
             </span>
             <span className="tool-name">{toolName}</span>
             {nodeLabel && <span className="tool-badge tool-badge-trunc" title={nodeLabel}>{nodeLabel}</span>}
-            {cmdLabel && <span className="tool-summary">{isExec ? `$ ${cmdLabel}` : cmdLabel}</span>}
+            {cmdLabel && <span className="tool-summary">{cmdLabel}</span>}
             {transferDirection && <span className="tool-summary">{transferDirection}</span>}
           </span>
           <span className="tool-card-status">
@@ -632,9 +621,13 @@ export function createHecatosToolFallback(client: WebBrainClient, sessionId: str
               <span className="tool-state-pill pill-state-error">
                 <XCircle size={12} /> {hasSubagentErrors && subagentBatch && subagentBatch.succeeded > 0 ? "Partial" : "Failed"}
               </span>
+            ) : isBackgroundRunning ? (
+              <span className="tool-state-pill pill-state-running">
+                <Loader2 size={12} className="spin" /> Running in background
+              </span>
             ) : (
               <span className="tool-state-pill pill-state-ok">
-                <CheckCircle2 size={12} /> {backgroundStatus === "running" ? "Running in background" : "Done"}
+                <CheckCircle2 size={12} /> Done
               </span>
             )}
           </span>

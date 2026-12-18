@@ -1,4 +1,5 @@
 import { parseBgWatcherEventDisplay, type BgStepPayload, type BgWatcherEventMeta } from "./ag-ui-state.ts";
+import { toolActionLabel } from "./tool-action.ts";
 import { formatSessionPlanPreview } from "./session-plan.ts";
 
 export interface MediaDetails {
@@ -252,7 +253,6 @@ function compactPreview(raw: string, maxChars = 120): string | undefined {
 function formatToolActionPreview(toolName: string, args: unknown): string | undefined {
   if (!args || typeof args !== "object" || Array.isArray(args)) return undefined;
   const rec = args as Record<string, unknown>;
-  const isExec = toolName === "node_exec" || toolName === "node_bg" || toolName === "node_session";
   if (toolName === "subagent") {
     const tasks = parseArgsTasks(rec);
     if (tasks.length > 0) {
@@ -262,18 +262,8 @@ function formatToolActionPreview(toolName: string, args: unknown): string | unde
   if (toolName === "session_plan") {
     return formatSessionPlanPreview(rec);
   }
-  if (typeof rec.command === "string" && rec.command.trim()) {
-    return compactPreview(isExec ? `$ ${rec.command}` : rec.command);
-  }
-  if (typeof rec.program === "string" && rec.program.trim()) {
-    const argList = Array.isArray(rec.args)
-      ? rec.args.filter((a): a is string => typeof a === "string").join(" ")
-      : "";
-    return compactPreview(`$ ${rec.program}${argList ? ` ${argList}` : ""}`);
-  }
-  if (typeof rec.path === "string" && rec.path.trim()) {
-    return compactPreview(rec.path);
-  }
+  const label = toolActionLabel(toolName, rec);
+  if (label) return compactPreview(label);
   if (
     typeof rec.sourceNode === "string" &&
     rec.sourceNode.trim() &&
