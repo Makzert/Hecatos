@@ -125,6 +125,16 @@ test("conditional descriptions never leak disabled tool names and subagent model
     assert.doesNotMatch(bgOnlyView.description, /node_exec/);
     const fsView = toPiAiTool(tools.find((t) => t.name === "node_fs")!, { activeTools: new Set(["node_fs"]), recovering: false });
     assert.doesNotMatch(fsView.description, /mkdir/);
+    const transferWithFs = toPiAiTool(tools.find((t) => t.name === "node_transfer")!, { activeTools: new Set(["node_transfer", "node_fs"]), recovering: false });
+    assert.match(transferWithFs.description, /two different remote nodes.*node_fs cp/);
+    const transferOnly = toPiAiTool(tools.find((t) => t.name === "node_transfer")!, { activeTools: new Set(["node_transfer"]), recovering: false });
+    assert.match(transferOnly.description, /two different remote nodes/);
+    assert.doesNotMatch(transferOnly.description, /node_fs/);
+    const videoModelWithVideo = toPiAiTool(tools.find((t) => t.name === "node_video_model")!, { activeTools: new Set(["node_video_model", "node_video"]), recovering: false });
+    assert.match(videoModelWithVideo.description, /metadata only.*use node_video/);
+    const videoModelOnly = toPiAiTool(tools.find((t) => t.name === "node_video_model")!, { activeTools: new Set(["node_video_model"]), recovering: false });
+    assert.match(videoModelOnly.description, /metadata only/);
+    assert.doesNotMatch(videoModelOnly.description, /node_video/);
     const readOrch = toPiAiTool(tools.find((t) => t.name === "node_read")!, { activeTools: new Set(["node_read"]), recovering: false }).parameters as any;
     assert.equal(readOrch.properties.hash.description, "Also return file SHA-256 (exclusive with grep/resultRef)");
     assert.equal(readOrch.properties.node.description, "Target node (with path; exclusive with resultRef)");

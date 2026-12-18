@@ -321,7 +321,9 @@ export function gatewayToolModelView(
   } else if (tool.name === "node_download") {
     description = "Download a file from a remote node to the controller.";
   } else if (tool.name === "node_transfer") {
-    description = "Transfer a file or directory directly between two remote nodes.";
+    description = activeTools.has("node_fs")
+      ? "Transfer a file or directory directly between two different remote nodes (use node_fs cp for same-node copies)."
+      : "Transfer a file or directory directly between two different remote nodes.";
   } else if (tool.name === "node_update") {
     description = "Upgrade node-agent from the controller's trusted build directory.";
     parameters = Type.Object({
@@ -349,8 +351,8 @@ export function gatewayToolModelView(
       : "Load a remote image into model context.";
   } else if (tool.name === "node_video_model") {
     description = activeTools.has("node_video")
-      ? "Load a remote video into model context (use node_video to show user)."
-      : "Load a remote video into model context.";
+      ? "Return metadata only (path/size/mimeType) for a remote video; models cannot view video (use node_video to show user)."
+      : "Return metadata only (path/size/mimeType) for a remote video; models cannot view video.";
   } else if (tool.name === "session_wait") {
     description = "Pause session until a background event, user steer, or timeoutMs (call alone).";
     parameters = Type.Object({
