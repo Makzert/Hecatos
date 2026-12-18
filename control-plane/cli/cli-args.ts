@@ -57,6 +57,7 @@ Interactive Commands:
   /steer <text>         Send a steering message while streaming
   /abort                Abort active turn
   /clear                Clear queued user messages
+  /compact [focus]      Compact earlier conversation context (optional focus hint)
   /exit                 Quit Hecatos CLI
 `;
 

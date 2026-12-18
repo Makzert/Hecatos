@@ -146,6 +146,7 @@ In single-shot mode, use an idle session. The CLI writes the committed final ans
 * `/sessions` / `/use <id>` / `/new` — Manage and switch sessions
 * `/mcp [status|on|off]` — Inspect or toggle the `/mcp` endpoint
 * `/steer <text>` / `/abort` — Steer or abort an active streaming turn
+* `/compact [focus]` — Manually compact an idle session's context (with optional focus instructions)
 
 ## Node Tools (19 Total)
 

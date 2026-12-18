@@ -643,6 +643,42 @@ export class WebBrainClient {
     return { steering: result.steering, followUp: result.followUp };
   }
 
+  async compactSession(
+    sessionId: string,
+    instructions?: string,
+  ): Promise<{
+    compacted: boolean;
+    prunedMessages?: number;
+    removedStages?: number;
+    compactedBeforeIndex?: number;
+    reason?: string;
+  }> {
+    const body = instructions && instructions.trim() ? { instructions: instructions.trim() } : {};
+    const result = await this.jsonRequest<{
+      compacted?: unknown;
+      prunedMessages?: unknown;
+      removedStages?: unknown;
+      compactedBeforeIndex?: unknown;
+      reason?: unknown;
+    }>(
+      `/sessions/${encodeURIComponent(sessionId)}/compact`,
+      body,
+      false,
+      undefined,
+      50_000,
+    );
+    if (typeof result?.compacted !== "boolean") {
+      throw new Error("Compaction acknowledgment is missing");
+    }
+    return {
+      compacted: result.compacted,
+      ...(typeof result.prunedMessages === "number" ? { prunedMessages: result.prunedMessages } : {}),
+      ...(typeof result.removedStages === "number" ? { removedStages: result.removedStages } : {}),
+      ...(typeof result.compactedBeforeIndex === "number" ? { compactedBeforeIndex: result.compactedBeforeIndex } : {}),
+      ...(typeof result.reason === "string" ? { reason: result.reason } : {}),
+    };
+  }
+
   async configureSession(sessionId: string, changes: Record<string, unknown>): Promise<Record<string, any>> {
     return this.jsonRequest(`/sessions/${encodeURIComponent(sessionId)}/config`, changes);
   }

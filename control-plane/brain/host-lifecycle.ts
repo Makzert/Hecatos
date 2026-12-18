@@ -189,7 +189,7 @@ export function isHotSessionSafeToUnload(
   if (isInternalSessionId(id) || isSubagentSessionId(id) || id.startsWith("subagent-")) return false;
   if (ctx.deletingSessions.has(id) || ctx.loadingSessions.has(id)) return false;
   if ((ctx.activeSessionOps.get(id) ?? 0) > 0) return false;
-  if (hosted.session.isStreaming || hosted.activating || hosted.draining || hosted.receiptBlocked) return false;
+  if (hosted.session.isStreaming || hosted.activating || hosted.dismissing || hosted.compacting || hosted.draining || hosted.receiptBlocked) return false;
   if (sessionIsRecovering(id) || ctx.recoveringBySession.has(id)) return false;
   if ((ctx.sessionSubscribers.get(id) ?? 0) > 0) return false;
   if (hasActiveGatewayActivityForSession(id)) return false;
@@ -384,6 +384,8 @@ export async function deleteHostSession(
     if (
       hosted.session.isStreaming ||
       hosted.activating ||
+      hosted.dismissing ||
+      hosted.compacting ||
       hosted.draining ||
       hosted.receiptBlocked
     ) {

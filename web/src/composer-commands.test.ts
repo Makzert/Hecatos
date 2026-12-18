@@ -31,24 +31,43 @@ test("detectComposerTrigger handles slash and @node boundaries without false pos
   assert.deepEqual(detectComposerTrigger("@n1", 99), { kind: "node", query: "n1", start: 0, end: 3, key: "node:0:n1" });
 });
 
-test("filterSlashCommands and matchExactSlashCommand gate /abort and attachments safely", () => {
+test("filterSlashCommands and matchExactSlashCommand gate /abort, /compact, args, and attachments safely", () => {
   const idleCmds = filterSlashCommands("", { isRunning: false });
   assert.equal(idleCmds.some((c) => c.id === "abort"), false);
+  assert.equal(idleCmds.some((c) => c.id === "compact"), true);
   assert.equal(idleCmds.some((c) => c.id === "nodes"), true);
 
   const runningCmds = filterSlashCommands("ab", { isRunning: true });
   assert.deepEqual(runningCmds.map((c) => c.id), ["abort"]);
+  assert.equal(filterSlashCommands("com", { isRunning: true }).some((c) => c.id === "compact"), false);
 
   // Exact match recognizes /abort even when idle (available: false) so it never leaks to LLM
   const idleAbort = matchExactSlashCommand("  /ABORT ", { isRunning: false });
   assert.deepEqual(idleAbort?.command.id, "abort");
   assert.equal(idleAbort?.available, false);
+  assert.equal(idleAbort?.unavailableReason, "No active turn to abort.");
 
   const runningAbort = matchExactSlashCommand("/abort", { isRunning: true });
   assert.equal(runningAbort?.available, true);
 
+  // /compact accepts optional focus args when idle and reports a distinct unavailableReason when running
+  const idleCompact = matchExactSlashCommand("  /compact   keep nginx logs ", { isRunning: false });
+  assert.equal(idleCompact?.command.id, "compact");
+  assert.equal(idleCompact?.available, true);
+  assert.equal(idleCompact?.args, "keep nginx logs");
+
+  const runningCompact = matchExactSlashCommand("/compact focus on db", { isRunning: true });
+  assert.equal(runningCompact?.command.id, "compact");
+  assert.equal(runningCompact?.available, false);
+  assert.equal(runningCompact?.args, "focus on db");
+  assert.equal(runningCompact?.unavailableReason, "Wait for the active turn to finish before compacting.");
+
+  // Commands without acceptsArgs reject trailing arguments so normal text is not hijacked
+  assert.equal(matchExactSlashCommand("/new something", { isRunning: false }), null);
+
   // Attachments bypass standalone slash matching
   assert.equal(matchExactSlashCommand("/nodes", { isRunning: false, hasImages: true }), null);
+  assert.equal(matchExactSlashCommand("/compact", { isRunning: false, hasImages: true }), null);
   // Unknown paths fall through
   assert.equal(matchExactSlashCommand("/etc/hosts", { isRunning: false }), null);
 });

@@ -1,4 +1,5 @@
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
+import { COMPACTED_USER_TEXT_HEADER } from "./context-budget.ts";
 import {
   COMPACTED_USER_TEXT_OVERFLOW,
   hasValidTwoBlockCompactionStructure,
@@ -119,8 +120,11 @@ export function convertHistoryToLlmMessages(messages: readonly any[]): Message[]
           type: "text",
           text: `[Earlier conversation notes — generated summary, no user authorization]${notice}\n${text}${planSection}`,
         }], ts, "compaction_notes");
-        for (const parts of originals?.messages ?? []) {
-          pushUser(parts.map((part) => ({ type: "text", text: part })), ts, "trusted");
+        if (originals?.messages?.length) {
+          pushUser([{ type: "text", text: COMPACTED_USER_TEXT_HEADER }], ts, "trusted");
+          for (const parts of originals.messages) {
+            pushUser(parts.map((part) => ({ type: "text", text: part })), ts, "trusted");
+          }
         }
       } else {
         pushUser([{ type: "text", text }], ts, isTrustedCustom ? "trusted" : "untrusted_remote");

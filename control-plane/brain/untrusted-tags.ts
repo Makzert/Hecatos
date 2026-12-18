@@ -87,12 +87,49 @@ export function escapeAllUntrustedRemoteTags(text: string): string {
 }
 
 export function truncateSafeSnippet(raw: string, maxChars: number, untrusted: boolean): string {
-  const sliced = [...raw].slice(0, maxChars).join("");
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  const sliced = limit === 0 ? "" : [...raw].slice(0, limit).join("");
   const escaped = escapeAllUntrustedRemoteTags(sliced);
   if (untrusted) {
     return escaped.replace(/([<＜﹤])(?!\\)([^<＜﹤>＞﹥]*)$/u, "$1\\$2");
   }
   return escaped.replace(/([<＜﹤])(?!\\)([^<＜﹤>＞﹥]*)$/u, (full, open: string, rest: string) => {
+    const norm = normalizeTrailingTagProbe(full);
+    const target = norm.startsWith("</") ? "</untrusted_remote_event" : "<untrusted_remote_event";
+    if (norm.length >= 2 && target.startsWith(norm)) {
+      return `${open}\\${rest}`;
+    }
+    return full;
+  });
+}
+
+const HEAD_TAIL_SEPARATOR = " … ";
+
+/**
+ * Code-point-safe head+tail truncation with anti-laundering tag escaping.
+ * Preserves both beginning and ending context (e.g. error tails and assistant conclusions)
+ * using a single-line separator while ensuring no live <untrusted_remote_event> token can
+ * form across the join boundary or at the trailing edge.
+ */
+export function truncateHeadTailSafeSnippet(raw: string, maxChars: number, untrusted: boolean): string {
+  const limit = Number.isFinite(maxChars) ? Math.max(0, Math.floor(maxChars)) : 0;
+  const cps = [...raw];
+  if (limit <= 6 || cps.length <= limit) {
+    return truncateSafeSnippet(raw, limit, untrusted);
+  }
+  const avail = limit - HEAD_TAIL_SEPARATOR.length;
+  const headLen = Math.ceil(avail * 0.6);
+  const tailLen = avail - headLen;
+  if (tailLen <= 0) {
+    return truncateSafeSnippet(raw, limit, untrusted);
+  }
+  const safeHead = truncateSafeSnippet(cps.slice(0, headLen).join(""), headLen, untrusted);
+  const safeTail = truncateSafeSnippet(cps.slice(cps.length - tailLen).join(""), tailLen, untrusted);
+  const joined = escapeAllUntrustedRemoteTags(`${safeHead}${HEAD_TAIL_SEPARATOR}${safeTail}`);
+  if (untrusted) {
+    return joined.replace(/([<＜﹤])(?!\\)([^<＜﹤>＞﹥]*)$/u, "$1\\$2");
+  }
+  return joined.replace(/([<＜﹤])(?!\\)([^<＜﹤>＞﹥]*)$/u, (full, open: string, rest: string) => {
     const norm = normalizeTrailingTagProbe(full);
     const target = norm.startsWith("</") ? "</untrusted_remote_event" : "<untrusted_remote_event";
     if (norm.length >= 2 && target.startsWith(norm)) {

@@ -275,6 +275,25 @@ export async function handleSlashCommand(
       stdout.write(s.yellow("Cleared queued messages.\n"));
       return "ok";
     }
+    if (cmd === "/compact") {
+      const trimmed = line.trim();
+      const instructions = trimmed.slice(cmd.length).trim();
+      const body = instructions ? { instructions } : {};
+      const res = await client.request(
+        `/sessions/${encodeURIComponent(ctx.getSessionId())}/compact`,
+        body,
+        undefined,
+        50_000,
+      );
+      if (res?.compacted) {
+        const count = typeof res.prunedMessages === "number" ? res.prunedMessages : 0;
+        stdout.write(s.green(`Compacted ${count} earlier message${count === 1 ? "" : "s"}.\n`));
+      } else {
+        const reason = typeof res?.reason === "string" ? ` (${res.reason})` : "";
+        stdout.write(s.dim(`Nothing to compact yet${reason}.\n`));
+      }
+      return "ok";
+    }
     if (cmd === "/steer") {
       const text = line.slice("/steer".length).trim();
       if (!text) {

@@ -28,10 +28,21 @@ import type { LlmProvider, LlmStreamFn } from "./llm-provider.ts";
 import { sessionIsRecovering, withToolStageContext } from "./managed-runtime.ts";
 import { notifyCommandSlotSettled } from "../node-gateway.ts";
 import { StageCoordinator, StageHeadConflictError } from "./stage-coordinator.ts";
-import { eventBatchSize, StageConflictError, type CompactContextResult, type QueueLane, type StageReceipt } from "./stage-store.ts";
+import { eventBatchSize, StageCommitUnavailableError, StageConflictError, type CompactContextResult, type QueueLane, type StageReceipt } from "./stage-store.ts";
+import {
+  DEFAULT_SOFT_PRUNE_RATIO,
+  earliestActiveHoldIndex,
+  estimateContextUsageTokens,
+  estimateOverheadTokens,
+  isRetryableContextOverflow,
+  softPruneStaleToolResults,
+  validateCompactionInstructions,
+  type SoftPruneMode,
+} from "./context-budget.ts";
 import {
   buildDeterministicCompactionSummary,
   estimateHistoryTokens,
+  estimateMessageTokens,
   generateCompactionSummaryMessage,
   selectCompactionCutPlan,
 } from "./context-compaction.ts";
@@ -62,6 +73,14 @@ export interface BrainSessionCompactionOptions {
   thresholdRatio?: number;
   summaryTimeoutMs?: number;
   onCompacted?: (result: CompactContextResult) => void;
+}
+
+export interface ManualCompactionResult {
+  compacted: boolean;
+  prunedMessages?: number;
+  removedStages?: number;
+  compactedBeforeIndex?: number;
+  reason?: "not_enough_messages" | "no_valid_cut";
 }
 
 export interface BrainSessionOptions {
@@ -163,11 +182,14 @@ export class BrainSession implements ProjectionAttachableSession {
   private _systemPrompt: string;
   private _activeTools: string[];
   private _isStreaming = false;
+  private _compacting = false;
   private _activated = false;
   private _disposed = false;
   private _pendingQueueTakeOpId?: string;
   private _turnAbort?: AbortController;
+  private _compactAbort?: AbortController;
   private _activeRun?: Promise<void>;
+  private _activeCompaction?: Promise<ManualCompactionResult>;
   private _waiter?: {
     resolve: (result: HecatosSessionWaitResult) => void;
     reject: (error: Error) => void;
@@ -265,8 +287,9 @@ export class BrainSession implements ProjectionAttachableSession {
   get thinkingLevel(): ModelThinkingLevel { return this._thinkingLevel; }
   get systemPrompt(): string { return this._systemPrompt; }
   get isStreaming(): boolean { return this._isStreaming; }
+  get isCompacting(): boolean { return this._compacting; }
   get isActivated(): boolean { return this._activated; }
-  get isIdle(): boolean { return !this._isStreaming && !this._waiter; }
+  get isIdle(): boolean { return !this._isStreaming && !this._waiter && !this._compacting; }
   get messages(): any[] { return this.projection.history; }
   get llmProvider(): LlmProvider { return this._llmProvider; }
   setLlmProvider(provider: LlmProvider): void { this._llmProvider = provider; }
@@ -597,7 +620,7 @@ export class BrainSession implements ProjectionAttachableSession {
   }
 
   async resumePendingQueueTake(autoRun = true): Promise<boolean> {
-    if (!this._pendingQueueTakeOpId || this._isStreaming || this._disposed) return false;
+    if (!this._pendingQueueTakeOpId || this._isStreaming || this._compacting || this._disposed) return false;
     const stageId = this._pendingQueueTakeOpId;
     const confirmed = this.projection.stages.find((s) => s.stage.stageId === stageId);
     this._pendingQueueTakeOpId = undefined;
@@ -612,12 +635,12 @@ export class BrainSession implements ProjectionAttachableSession {
   }
 
   async continueTurn(): Promise<void> {
-    if (this._isStreaming || this._disposed) return;
+    if (this._isStreaming || this._compacting || this._disposed) return;
     await this.runTurnLoop();
   }
 
   async resumeCommittedQueue(): Promise<boolean> {
-    if (!this._activated || this._isStreaming || this._disposed) return false;
+    if (!this._activated || this._isStreaming || this._compacting || this._disposed) return false;
     this.backend.assertExecution();
     const took = await this.takeNextQueueBatch();
     if (!took) return false;
@@ -633,9 +656,14 @@ export class BrainSession implements ProjectionAttachableSession {
       w.reject(abortError());
     }
     this._turnAbort?.abort();
+    this._compactAbort?.abort();
     const running = this._activeRun;
     if (running) {
       await running.catch(() => {});
+    }
+    const compacting = this._activeCompaction;
+    if (compacting) {
+      await compacting.catch(() => {});
     }
   }
 
@@ -649,6 +677,7 @@ export class BrainSession implements ProjectionAttachableSession {
       w.reject(abortError());
     }
     this._turnAbort?.abort();
+    this._compactAbort?.abort();
     this.listeners.clear();
     this.steerListeners.clear();
   }
@@ -689,6 +718,9 @@ export class BrainSession implements ProjectionAttachableSession {
   }
 
   private runTurnLoop(): Promise<void> {
+    if (this._compacting) {
+      return Promise.reject(new StageConflictError("session is currently compacting"));
+    }
     if (this._activeRun) return this._activeRun;
     const task = this.executeTurnLoop().finally(() => {
       if (this._activeRun === task) this._activeRun = undefined;
@@ -698,7 +730,7 @@ export class BrainSession implements ProjectionAttachableSession {
   }
 
   private async executeTurnLoop(): Promise<void> {
-    if (this._disposed) return;
+    if (this._disposed || this._compacting) return;
     this._isStreaming = true;
     const controller = new AbortController();
     this._turnAbort = controller;
@@ -707,21 +739,57 @@ export class BrainSession implements ProjectionAttachableSession {
 
     try {
       let consecutiveRecoveryBlocks = 0;
+      let overflowRetries = 0;
+      let forceEmergencyToolPrune = false;
+      let skipPreTurnAutoCompact = false;
       while (!signal.aborted && !this._disposed) {
         await this.backend.assertReady();
         this.backend.assertExecution();
         const model = this._model;
         if (!model) throw new Error("managed session needs an available model before execution");
 
-        await this.maybeCompactContext(model, signal);
-        if (signal.aborted || this._disposed) break;
+        const contextWindow = typeof (model as any).contextWindow === "number" && (model as any).contextWindow > 0
+          ? (model as any).contextWindow
+          : 128_000;
+        const tools = this.modelTools();
+        const overheadTokens = estimateOverheadTokens(this._systemPrompt, tools);
 
-        let historyMessages = structuredClone(this.projection.history);
+        const buildEffectiveHistory = (mode: SoftPruneMode) =>
+          softPruneStaleToolResults(structuredClone(this.projection.history), {
+            contextWindow,
+            overheadTokens,
+            softThresholdRatio: DEFAULT_SOFT_PRUNE_RATIO,
+            mode,
+            estimateMessagesTokens: estimateHistoryTokens,
+          });
+
+        let softPruneMode: SoftPruneMode = forceEmergencyToolPrune ? "emergency" : "prior_turns";
+        let softView = buildEffectiveHistory(softPruneMode);
+
+        if (skipPreTurnAutoCompact) {
+          skipPreTurnAutoCompact = false;
+        } else {
+          const compacted = await this.maybeCompactContext(model, signal, {
+            overheadTokens,
+            effectiveHistory: softView.messages,
+            softPruned: softView.pruned,
+            softPruneMode,
+            lastUserIdx: softView.lastUserIdx,
+          });
+          if (signal.aborted || this._disposed) break;
+          if (compacted) {
+            forceEmergencyToolPrune = false;
+            softPruneMode = "prior_turns";
+            softView = buildEffectiveHistory("prior_turns");
+          }
+        }
+
+        let historyMessages = softView.messages;
         if (this.transformContext) {
           historyMessages = await this.transformContext(historyMessages);
         }
         const llmMessages = convertHistoryToLlmMessages(historyMessages);
-        const tools = this.modelTools();
+        const lastSentTokens = overheadTokens + estimateHistoryTokens(llmMessages);
         const context: Context = {
           systemPrompt: this._systemPrompt,
           messages: llmMessages,
@@ -782,6 +850,7 @@ export class BrainSession implements ProjectionAttachableSession {
         // 3. Stream assistant response (or surface auth failure as a committed error message).
         let assistantMsg: AssistantMessage | undefined = authError;
         let startedMessage = false;
+        let emittedStreamDelta = false;
         if (!assistantMsg) {
           const streamFn = this.agent.streamFunction ?? ((m, c, o) => this.llmProvider.stream(m, c, o));
           const eventStream = streamFn(model, context, {
@@ -801,6 +870,7 @@ export class BrainSession implements ProjectionAttachableSession {
                 || ev.type === "thinking_start" || ev.type === "thinking_delta" || ev.type === "thinking_end"
                 || ev.type === "toolcall_start" || ev.type === "toolcall_delta" || ev.type === "toolcall_end"
               ) {
+                emittedStreamDelta = true;
                 this.emit({ type: "message_update", assistantMessageEvent: ev, message: ev.partial });
               } else if (ev.type === "done") {
                 assistantMsg = ev.message;
@@ -823,11 +893,59 @@ export class BrainSession implements ProjectionAttachableSession {
           }
         }
 
+        if (signal.aborted || this._disposed) break;
+        if (!assistantMsg) break;
+
+        // 3b. Bounded reactive recovery on context-window overflow (max 1 retry per turn,
+        //     only when no partial deltas were streamed to clients and not an auth error).
+        if (
+          !authError &&
+          !emittedStreamDelta &&
+          overflowRetries < 1 &&
+          isRetryableContextOverflow(assistantMsg, contextWindow)
+        ) {
+          const compacted = await this.maybeCompactContext(model, signal, {
+            force: true,
+            emergency: true,
+            overheadTokens,
+          });
+          if (signal.aborted || this._disposed) break;
+
+          let postCompactionTokens = lastSentTokens;
+          if (compacted) {
+            let postHist = buildEffectiveHistory("prior_turns").messages;
+            if (this.transformContext) {
+              postHist = await this.transformContext(postHist);
+            }
+            postCompactionTokens = overheadTokens + estimateHistoryTokens(convertHistoryToLlmMessages(postHist));
+          }
+
+          let shouldEnableEmergencyPrune = !compacted || postCompactionTokens > Math.floor(contextWindow * 0.75);
+          let emergencyTokens = postCompactionTokens;
+          if (shouldEnableEmergencyPrune) {
+            const emergencyView = buildEffectiveHistory("emergency");
+            let emergencyHist = emergencyView.messages;
+            if (this.transformContext) {
+              emergencyHist = await this.transformContext(emergencyHist);
+            }
+            emergencyTokens = overheadTokens + estimateHistoryTokens(convertHistoryToLlmMessages(emergencyHist));
+            if (emergencyTokens >= lastSentTokens && !compacted) {
+              shouldEnableEmergencyPrune = false;
+            }
+          }
+
+          if (compacted || (shouldEnableEmergencyPrune && emergencyTokens < lastSentTokens)) {
+            forceEmergencyToolPrune = shouldEnableEmergencyPrune;
+            overflowRetries++;
+            skipPreTurnAutoCompact = true;
+            continue;
+          }
+        }
+
+        if (signal.aborted || this._disposed) break;
         if (!startedMessage && assistantMsg) {
           this.emit({ type: "message_start", message: assistantMsg });
         }
-        if (signal.aborted || this._disposed) break;
-        if (!assistantMsg) break;
 
         // 4. Commit assistant_message stage.
         this.backend.assertExecution();
@@ -844,6 +962,8 @@ export class BrainSession implements ProjectionAttachableSession {
         if (assistantMsg.stopReason === "error" || assistantMsg.stopReason === "aborted") {
           break;
         }
+        overflowRetries = 0;
+        forceEmergencyToolPrune = false;
 
         const toolCalls = (Array.isArray(assistantMsg.content) ? assistantMsg.content : [])
           .filter((b): b is ToolCall => Boolean(b && typeof b === "object" && b.type === "toolCall"));
@@ -1085,53 +1205,110 @@ export class BrainSession implements ProjectionAttachableSession {
     }
   }
 
-  private async maybeCompactContext(model: Model<Api>, signal: AbortSignal): Promise<void> {
-    const compactionEnabled = typeof this._compactionEnabled === "function"
+  private isCompactionEnabled(): boolean {
+    const enabled = typeof this._compactionEnabled === "function"
       ? this._compactionEnabled()
       : this._compactionEnabled;
-    if (!compactionEnabled || !this.coordinator.supportsContextCompaction()) return;
-    if (this.sessionId.startsWith("subagent-")) return;
+    return Boolean(enabled && this.coordinator.supportsContextCompaction() && !this.sessionId.startsWith("subagent-"));
+  }
+
+  private async resolveMaxCutIndex(): Promise<number | undefined> {
+    let ceiling: number | undefined;
+    const holdIdx = earliestActiveHoldIndex(this.projection.stages);
+    if (holdIdx !== undefined) {
+      ceiling = holdIdx - 1;
+    }
+    try {
+      const queue = await this.coordinator.readQueue(this.sessionId, "main");
+      const queuedIds = new Set<string>();
+      for (const lane of [queue.steer, queue.followUp, queue.nextTurn, queue.events]) {
+        for (const entry of lane) queuedIds.add(entry.itemId);
+      }
+      if (queuedIds.size > 0) {
+        for (const item of this.projection.stages) {
+          if (queuedIds.has(item.stage.stageId)) {
+            const candidate = item.receipt.index - 1;
+            if (ceiling === undefined || candidate < ceiling) ceiling = candidate;
+          }
+        }
+      }
+    } catch {
+      // Best-effort pre-check; FSM Gate 5 still enforces deterministically.
+    }
+    return ceiling;
+  }
+
+  private async maybeCompactContext(
+    model: Model<Api>,
+    signal: AbortSignal,
+    options: {
+      force?: boolean;
+      emergency?: boolean;
+      overheadTokens?: number;
+      effectiveHistory?: readonly any[];
+      softPruned?: boolean;
+      softPruneMode?: SoftPruneMode;
+      lastUserIdx?: number;
+    } = {},
+  ): Promise<boolean> {
+    if (!this.isCompactionEnabled()) return false;
     const currentHead = this.projection.index;
-    if (currentHead <= this._lastCompactedHead) return;
+    if (!options.force && currentHead <= this._lastCompactedHead) return false;
+
     const history = this.projection.history;
     const contextWindow = typeof (model as any).contextWindow === "number" && (model as any).contextWindow > 0
       ? (model as any).contextWindow
       : 128_000;
+    const overheadTokens = options.overheadTokens ?? estimateOverheadTokens(this._systemPrompt, this.modelTools());
+    const effectiveHistory = options.effectiveHistory ?? history;
+    const usedTokens = estimateContextUsageTokens({
+      history,
+      effectiveHistory,
+      model,
+      overheadTokens,
+      contextWindow,
+      softThresholdRatio: DEFAULT_SOFT_PRUNE_RATIO,
+      softPruned: Boolean(options.softPruned),
+      softPruneMode: options.softPruneMode,
+      lastUserIdx: options.lastUserIdx,
+      estimateMessageTokensFn: estimateMessageTokens,
+      estimateMessagesTokensFn: estimateHistoryTokens,
+    });
     const overMessageLimit = this._maxHotMessages !== undefined && history.length > this._maxHotMessages;
-    const overTokenLimit = estimateHistoryTokens(history) > contextWindow * this._compactionThresholdRatio;
-    if (!overMessageLimit && !overTokenLimit) return;
+    const overTokenLimit = usedTokens > contextWindow * this._compactionThresholdRatio;
+    if (!options.force && !overMessageLimit && !overTokenLimit) return false;
 
-    let plan = selectCompactionCutPlan({
+    const reservedOutput = Math.min(model.maxTokens || 4_096, Math.floor(contextWindow / 4));
+    const availableTokens = Math.max(0, contextWindow - reservedOutput - overheadTokens);
+    const maxRetainedTokens = options.emergency
+      ? Math.floor(availableTokens * 0.25)
+      : overTokenLimit
+        ? Math.floor(availableTokens * 0.45)
+        : Math.floor(availableTokens * 0.55);
+    const maxCutIndex = await this.resolveMaxCutIndex();
+    if (signal.aborted || this._disposed) return false;
+
+    // Always pass uncloned `this.projection.history` so WeakMap receipt identity is preserved.
+    const plan = selectCompactionCutPlan({
       history,
       stages: this.projection.stages,
       compactedBefore: this.projection.compactedBeforeIndex,
       currentHead,
       keepRecentMessages: this._keepRecentMessages,
+      maxRetainedTokens,
+      minPrunedMessages: options.emergency ? 1 : overTokenLimit ? 2 : 4,
+      minKeepMessages: options.emergency ? 1 : 2,
+      maxCutIndex,
     });
-    if (!plan && overTokenLimit && history.length >= 6 && this._keepRecentMessages > 2) {
-      const adaptiveKeep = Math.max(2, Math.min(this._keepRecentMessages - 1, history.length - 4));
-      plan = selectCompactionCutPlan({
-        history,
-        stages: this.projection.stages,
-        compactedBefore: this.projection.compactedBeforeIndex,
-        currentHead,
-        keepRecentMessages: adaptiveKeep,
-      });
-      if (!plan && adaptiveKeep > 2) {
-        plan = selectCompactionCutPlan({
-          history,
-          stages: this.projection.stages,
-          compactedBefore: this.projection.compactedBeforeIndex,
-          currentHead,
-          keepRecentMessages: 2,
-        });
-      }
-    }
     if (!plan) {
-      this._lastCompactedHead = currentHead;
-      return;
+      if (!options.force) this._lastCompactedHead = currentHead;
+      return false;
     }
 
+    const finalContextBytes = Math.max(
+      0,
+      Math.floor((availableTokens - estimateHistoryTokens(plan.retainedMessages)) * 3.5),
+    );
     const summaryMessage = await generateCompactionSummaryMessage({
       sessionId: this.sessionId,
       model,
@@ -1140,11 +1317,9 @@ export class BrainSession implements ProjectionAttachableSession {
       summaryTimeoutMs: this._summaryTimeoutMs,
       signal,
       plan,
-      finalContextBytes: Math.max(0, Math.floor((contextWindow - Math.min(model.maxTokens || 4_096, contextWindow / 4)
-        - estimateHistoryTokens(plan.retainedMessages) - Math.ceil((this._systemPrompt.length
-          + JSON.stringify(this.modelTools()).length) / 3.5)) * 3.5)),
+      finalContextBytes,
     });
-    if (signal.aborted || this._disposed) return;
+    if (signal.aborted || this._disposed) return false;
     this.backend.assertExecution();
 
     try {
@@ -1156,14 +1331,156 @@ export class BrainSession implements ProjectionAttachableSession {
       );
       this._lastCompactedHead = res.receipt.head;
       this._onCompacted?.(res);
+      return true;
     } catch (error) {
       if (error instanceof StageHeadConflictError) throw error;
       if (error instanceof StageConflictError) {
-        this._lastCompactedHead = currentHead;
-        return;
+        if (!options.force) this._lastCompactedHead = currentHead;
+        return false;
       }
       throw error;
     }
+  }
+
+  /**
+   * Manually trigger immediate context compaction on an idle session (used by `/compact [focus]`).
+   * Synchronously acquires `_compacting` before the first await and aborts cleanly on `dispose()` / `abort()`.
+   */
+  compactNow(options?: { instructions?: string; signal?: AbortSignal }): Promise<ManualCompactionResult> {
+    let validatedInstructions: string | undefined;
+    let model: Model<Api>;
+    try {
+      validatedInstructions = validateCompactionInstructions(options?.instructions);
+      // Check execution eligibility before generic _disposed so step-down maps to 503.
+      this.backend.assertExecution();
+      if (this._disposed) {
+        throw new StageCommitUnavailableError("session-disposed", new Error("session is disposed"));
+      }
+      if (this.sessionId.startsWith("subagent-")) {
+        throw new StageConflictError("subagent sessions do not support manual context compaction");
+      }
+      if (!this.isCompactionEnabled()) {
+        throw new StageConflictError("context compaction is not enabled for this session");
+      }
+      if (this._isStreaming || this._activeRun) {
+        throw new StageConflictError("wait for the active turn to finish before compacting");
+      }
+      if (this._compacting) {
+        throw new StageConflictError("context compaction is already in progress for this session");
+      }
+      if (!this._model) {
+        throw new StageConflictError("session needs an available model before compacting");
+      }
+      model = this._model;
+    } catch (error) {
+      return Promise.reject(error);
+    }
+
+    this._compacting = true;
+    const controller = new AbortController();
+    this._compactAbort = controller;
+    const signal = options?.signal
+      ? AbortSignal.any([controller.signal, options.signal])
+      : controller.signal;
+
+    const run = async (): Promise<ManualCompactionResult> => {
+      await this.backend.assertDispatchReady();
+      if (this._disposed) {
+        throw new StageCommitUnavailableError("session-disposed", new Error("session is disposed"));
+      }
+      if (signal.aborted) {
+        throw abortError();
+      }
+
+      const currentHead = this.projection.index;
+      const history = this.projection.history;
+      const contextWindow = typeof (model as any).contextWindow === "number" && (model as any).contextWindow > 0
+        ? (model as any).contextWindow
+        : 128_000;
+      const overheadTokens = estimateOverheadTokens(this._systemPrompt, this.modelTools());
+      const reservedOutput = Math.min(model.maxTokens || 4_096, Math.floor(contextWindow / 4));
+      const availableTokens = Math.max(0, contextWindow - reservedOutput - overheadTokens);
+      const maxCutIndex = await this.resolveMaxCutIndex();
+      this.backend.assertExecution();
+      if (this._disposed) {
+        throw new StageCommitUnavailableError("session-disposed", new Error("session was disposed during compaction"));
+      }
+      if (signal.aborted) {
+        throw abortError();
+      }
+
+      const plan = selectCompactionCutPlan({
+        history,
+        stages: this.projection.stages,
+        compactedBefore: this.projection.compactedBeforeIndex,
+        currentHead,
+        keepRecentMessages: Math.min(this._keepRecentMessages, 6),
+        maxRetainedTokens: Math.floor(availableTokens * 0.35),
+        minPrunedMessages: 2,
+        minKeepMessages: 1,
+        maxCutIndex,
+      });
+      if (!plan) {
+        return {
+          compacted: false,
+          reason: history.length < 3 ? "not_enough_messages" : "no_valid_cut",
+        };
+      }
+
+      const finalContextBytes = Math.max(
+        0,
+        Math.floor((availableTokens - estimateHistoryTokens(plan.retainedMessages)) * 3.5),
+      );
+      const summaryMessage = await generateCompactionSummaryMessage({
+        sessionId: this.sessionId,
+        model,
+        llmProvider: this.llmProvider,
+        hasCustomStreamOverride: Boolean(this.agent.streamFunction),
+        summaryTimeoutMs: this._summaryTimeoutMs,
+        signal,
+        plan,
+        finalContextBytes,
+        instructions: validatedInstructions,
+      });
+
+      this.backend.assertExecution();
+      if (this._disposed) {
+        throw new StageCommitUnavailableError("session-disposed", new Error("session was disposed during compaction"));
+      }
+      if (signal.aborted) {
+        throw abortError();
+      }
+      if (this._isStreaming || this._activeRun) {
+        throw new StageConflictError("session became active during compaction");
+      }
+
+      const res = await this.coordinator.compactContext(
+        this.sessionId,
+        "main",
+        plan.chosenCutIndex,
+        summaryMessage,
+      );
+      this._lastCompactedHead = res.receipt.head;
+      this._onCompacted?.(res);
+      return {
+        compacted: true,
+        prunedMessages: plan.chosenPrunedMessages.length,
+        removedStages: res.removedStages,
+        compactedBeforeIndex: res.compactedBeforeIndex,
+      };
+    };
+
+    const task = run().finally(() => {
+      this._compacting = false;
+      if (this._compactAbort === controller) {
+        this._compactAbort = undefined;
+      }
+      if (this._activeCompaction === task) {
+        this._activeCompaction = undefined;
+      }
+    });
+    this._activeCompaction = task;
+    return task;
   }
 
   private async commitAbortedToolIfSafe(tc: ToolCall, callInstanceId: string | undefined): Promise<void> {

@@ -183,25 +183,28 @@ export function createHostLeaderProxy(
         if (forwardAbort.signal.aborted || response.destroyed) {
           return true;
         }
+        const isCompactSessionRoute = /^\/sessions\/[^/]+\/compact$/.test(url.pathname);
         const timeoutMs =
           url.pathname === "/nodes/upgrade"
             ? NODES_UPGRADE_FORWARD_TIMEOUT_MS
             : url.pathname === "/mcp"
               ? MCP_FORWARD_TIMEOUT_MS
-              : url.pathname === "/mcp/unresolved" || url.pathname === "/mcp/reconcile"
-                ? 30_000
-                : url.pathname === "/nodes" ||
-                    url.pathname === "/models/default" ||
-                    url.pathname === "/providers/custom" ||
-                    url.pathname === "/providers/custom/models" ||
-                    url.pathname === "/providers/custom/refresh"
-                  ? 15_000
-                  : 10_000;
+              : isCompactSessionRoute
+                ? 45_000
+                : url.pathname === "/mcp/unresolved" || url.pathname === "/mcp/reconcile"
+                  ? 30_000
+                  : url.pathname === "/nodes" ||
+                      url.pathname === "/models/default" ||
+                      url.pathname === "/providers/custom" ||
+                      url.pathname === "/providers/custom/models" ||
+                      url.pathname === "/providers/custom/refresh"
+                    ? 15_000
+                    : 10_000;
         const forwardHeaders: Record<string, string> = {
           "x-hecatos-forwarded": "1",
           ...(hasBody && typeof request.headers["content-type"] === "string"
             ? { "content-type": request.headers["content-type"] }
-            : hasBody && !isMcpRoute && url.pathname !== "/models/default"
+            : hasBody && !isMcpRoute && url.pathname !== "/models/default" && !isCompactSessionRoute
               ? { "content-type": "application/json" }
               : {}),
           ...(request.headers.authorization ? { authorization: request.headers.authorization } : {}),

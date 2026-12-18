@@ -105,6 +105,7 @@ export interface BrainHostServerHost extends ProviderRouteHost {
   ): Promise<void>;
   resume(sessionId: string): Promise<void>;
   dismissRecovery?(sessionId: string): Promise<{ dismissed: number }>;
+  compactSession?(sessionId: string, options?: { instructions?: unknown }): Promise<unknown>;
   readResult(
     sessionId: string,
     input: { node: string; resultId: string; section?: string; offset?: number; limit?: number },
@@ -536,7 +537,7 @@ export function createBrainHostServer(
       }
 
       const session =
-        /^\/sessions\/([^/]+)(?:\/(input|resume|dismiss-recovery|abort|result|config|clear-queue|state|events|media))?$/.exec(
+        /^\/sessions\/([^/]+)(?:\/(input|resume|dismiss-recovery|compact|abort|result|config|clear-queue|state|events|media))?$/.exec(
           url.pathname,
         );
       if (session) {
@@ -556,7 +557,7 @@ export function createBrainHostServer(
         if (
           (isSubagentSessionId(id) || id.startsWith("subagent-")) &&
           request.method === "POST" &&
-          ["input", "resume", "dismiss-recovery", "abort", "config", "clear-queue"].includes(session[2] ?? "")
+          ["input", "resume", "dismiss-recovery", "compact", "abort", "config", "clear-queue"].includes(session[2] ?? "")
         ) {
           send(409, { error: "subagent sessions are closed to external mutation" });
           return;
@@ -629,6 +630,18 @@ export function createBrainHostServer(
             return;
           }
           send(200, await host.dismissRecovery(id));
+          return;
+        }
+
+        if (request.method === "POST" && session[2] === "compact") {
+          if (!host.compactSession) {
+            send(501, { error: "compact_session_unsupported" });
+            return;
+          }
+          const input = await readJsonObject(request, send, { invalidJsonEnvelope: "detailed" });
+          if (!input) return;
+          const opts = Object.hasOwn(input, "instructions") ? { instructions: input.instructions } : {};
+          send(200, await host.compactSession(id, opts));
           return;
         }
 

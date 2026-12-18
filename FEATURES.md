@@ -44,7 +44,7 @@
 | `GET /sessions` / `POST /sessions` / `DELETE /sessions/:id` | 列举（隐藏 `runtime:*` 与 `mcp:*` 内部会话）、创建（拒绝首尾空白与控制字符）与安全删除空闲用户会话 |
 | `GET /sessions/:id` / `/state` | 权威恢复视图与实时运行态 |
 | `GET /sessions/:id/events` | 会话级 AG-UI SSE 流（`STATE_SNAPSHOT` + 实时文本/思考/工具增量 + Raft 提交事件，订阅先于快照切面；受单会话与全局 SSE 上限保护） |
-| `POST /sessions/:id/input` / `/abort` / `/resume` / `/dismiss-recovery` / `/config` / `/clear-queue` / `/result` | 用户输入受理、中断、恢复、忽略待恢复操作、切模型/思考等级、清队列与分页结果读取 |
+| `POST /sessions/:id/input` / `/abort` / `/resume` / `/dismiss-recovery` / `/config` / `/compact` / `/clear-queue` / `/result` | 用户输入受理、中断、恢复、忽略待恢复操作、切模型/思考等级、手动上下文压缩（支持可选 `instructions`）、清队列与分页结果读取 |
 | `GET /sessions/:id/media` | 仅放行本会话已确认的媒体路径，代为换取节点短期票证并支持 Range 流式转发 |
 | `GET /models` / `POST /models/default` | 当前可用模型、思考等级目录与持久化新会话默认模型（经 `runtime:settings` 内部会话复制，未配置时自动跳过生图模型选择对话模型，Follower 自动转发 Leader） |
 | `GET /nodes` / `POST /nodes/upgrade` | 已配置节点清单（永不返回 token），`?probe=1` 返回健康状态、节点级 `versionStatus` 漂移诊断与 `controllerRelease`；`POST /nodes/upgrade` 支持单节点/批量顺序滚动升级与 `dryRun`/`force`/`stopOnError`（CLI `/nodes upgrade` 与 Web `NodesDrawer` 均复用该接口，经 Raft 围栏与 `allowLocalResources` fail-closed 门控，Follower 自动转发 Leader） |

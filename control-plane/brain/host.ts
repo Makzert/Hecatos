@@ -18,7 +18,8 @@ import { callNode, exitAllRuntimeContexts } from "../gateway/node-client.ts";
 import { getNode } from "../gateway/nodes-config.ts";
 import { registerHecatosGatewayTools } from "../gateway/tools/index.ts";
 import { HecatosToolRegistry } from "../runtime/tool-contract.ts";
-import { BRAIN_INTERNAL_CUSTOM_TOKEN, BrainSession } from "./brain-session.ts";
+import { BRAIN_INTERNAL_CUSTOM_TOKEN, BrainSession, type ManualCompactionResult } from "./brain-session.ts";
+import { validateCompactionInstructions } from "./context-budget.ts";
 import { createBrainHostServer } from "./host-server.ts";
 export { createBrainHostServer };
 import { parseHostArgs, runBrainHostMain } from "./host-cli.ts";
@@ -169,6 +170,7 @@ export interface HostedSession {
   recoveringTransport?: Promise<void>;
   activating?: Promise<void>;
   dismissing?: boolean;
+  compacting?: boolean;
   pendingOutcome?: NodeOutcomeUnknownError;
   receiptTimer?: ReturnType<typeof setTimeout>;
   receiptAttempts?: number;
@@ -656,7 +658,7 @@ export class ManagedBrainHost {
             hosted.receiptAttempts = 0;
             return;
           }
-          if (hosted.session.isStreaming) {
+          if (hosted.session.isStreaming || hosted.compacting) {
             this.scheduleReceiptRecovery(hosted);
             return;
           }
@@ -1140,7 +1142,17 @@ export class ManagedBrainHost {
           keepRecentMessages: this.options.keepRecentMessages,
           onCompacted: (res) => {
             const cur = this.sessions.get(view.sessionId);
-            if (cur) cur.lastCompactedPublishedIndex = res.receipt.head;
+            if (
+              this.stopped ||
+              epoch !== this.incarnationEpoch ||
+              !this.runtime.executable ||
+              this.runtime.ownerToken !== token ||
+              !this.runtime.activationId ||
+              cur !== hosted
+            ) {
+              return;
+            }
+            cur.lastCompactedPublishedIndex = res.receipt.head;
             this.publish({
               type: "session_compacted",
               clusterId: this.runtime.leadership?.clusterId,
@@ -1153,11 +1165,11 @@ export class ManagedBrainHost {
           },
         },
         beforeToolCall: subagentGate,
-        transformContext: async () => {
+        transformContext: async (inputMessages) => {
           assertExecution();
           const operations = recoveryOperations(projection.stages, view.sessionId);
           const ctx = buildRecoveryContext(
-            projection.history,
+            inputMessages,
             operations,
             { ownerToken: this.runtime.activationId!, index: projection.index },
             projection.stages,
@@ -1178,9 +1190,13 @@ export class ManagedBrainHost {
             const receipt = await session.postEvent(msg, opts);
             const currentHosted = this.sessions.get(view.sessionId);
             if (currentHosted === hosted && !session.isStreaming && !this.stopped) {
-              void runDetachedSubagentContext(() => this.drain(hosted)).catch((error) =>
-                this.reportSession(hosted, error),
-              );
+              if (currentHosted.compacting) {
+                currentHosted.drainRequested = true;
+              } else {
+                void runDetachedSubagentContext(() => this.drain(hosted)).catch((error) =>
+                  this.reportSession(hosted, error),
+                );
+              }
             }
             return receipt;
           },
@@ -1286,7 +1302,7 @@ export class ManagedBrainHost {
           // pause in recovering state instead of appending repeated takeover errors on restart.
           return;
         }
-        if (hosted.session.isStreaming || hosted.dismissing || this.isSubagentClosing(id, hosted)) return;
+        if (hosted.session.isStreaming || hosted.dismissing || hosted.compacting || this.isSubagentClosing(id, hosted)) return;
         const takeoverRun = runDetachedSubagentContext(async () => {
           if (this.stopped || this.isSubagentClosing(id, hosted) || this.sessions.get(id) !== hosted) return;
           let turnError: unknown;
@@ -1355,6 +1371,7 @@ export class ManagedBrainHost {
       hosted.session.isStreaming ||
       hosted.receiptBlocked ||
       hosted.dismissing ||
+      hosted.compacting ||
       hosted.activating ||
       hosted.recoveringTransport ||
       this.recoveringBySession.has(id)
@@ -1371,6 +1388,7 @@ export class ManagedBrainHost {
           !hosted.session.isStreaming &&
           !hosted.receiptBlocked &&
           !hosted.dismissing &&
+          !hosted.compacting &&
           !hosted.activating &&
           !hosted.recoveringTransport &&
           !this.recoveringBySession.has(id)
@@ -1418,6 +1436,7 @@ export class ManagedBrainHost {
         !activeHosted.session.isStreaming &&
         !activeHosted.activating &&
         !activeHosted.dismissing &&
+        !activeHosted.compacting &&
         !activeHosted.receiptBlocked &&
         !activeHosted.recoveringTransport &&
         !this.recoveringBySession.has(sessionId)
@@ -1426,7 +1445,7 @@ export class ManagedBrainHost {
         void runDetachedSubagentContext(() => this.drain(activeHosted)).catch((error) => this.reportSession(activeHosted, error));
       } else if (
         !activeHosted.session.isStreaming &&
-        (activeHosted.activating || activeHosted.recoveringTransport || this.recoveringBySession.has(sessionId))
+        (activeHosted.activating || activeHosted.compacting || activeHosted.recoveringTransport || this.recoveringBySession.has(sessionId))
       ) {
         activeHosted.drainRequested = true;
       }
@@ -1460,10 +1479,12 @@ export class ManagedBrainHost {
         hosted.session.isStreaming ||
         Boolean(hosted.activating) ||
         Boolean(hosted.dismissing) ||
+        Boolean(hosted.compacting) ||
         Boolean(hosted.draining) ||
         Boolean(hosted.recoveringTransport) ||
         this.recoveringBySession.has(sessionId)
       ) {
+        if (hosted.compacting) hosted.drainRequested = true;
         return;
       }
       let releaseGuard!: () => void;
@@ -1569,6 +1590,7 @@ export class ManagedBrainHost {
         hosted.session.isStreaming ||
         Boolean(hosted.activating) ||
         Boolean(hosted.dismissing) ||
+        Boolean(hosted.compacting) ||
         Boolean(hosted.draining) ||
         Boolean(hosted.recoveringTransport) ||
         this.recoveringBySession.has(sessionId) ||
@@ -1702,6 +1724,7 @@ export class ManagedBrainHost {
         hosted.session.isStreaming ||
         Boolean(hosted.activating) ||
         Boolean(hosted.dismissing) ||
+        Boolean(hosted.compacting) ||
         Boolean(hosted.draining) ||
         Boolean(hosted.recoveringTransport) ||
         this.recoveringBySession.has(sessionId)
@@ -1769,6 +1792,62 @@ export class ManagedBrainHost {
       this.runtime.assertExecution();
       const hosted = await this.ensureSessionLoaded(sessionId);
       return hosted.session.clearQueueCommitted(operationId);
+    });
+  }
+
+  async compactSession(
+    sessionId: string,
+    options?: { instructions?: unknown },
+  ): Promise<ManualCompactionResult> {
+    this.runtime.assertExecution();
+    if (isInternalSessionId(sessionId) || isSubagentSessionId(sessionId) || sessionId.startsWith("subagent-")) {
+      throw new StageConflictError("internal or subagent sessions do not support manual context compaction");
+    }
+    const instructions = validateCompactionInstructions(options?.instructions);
+    return withSessionPin(this.lifecycleCtx, sessionId, async () => {
+      this.runtime.assertExecution();
+      const hosted = await this.ensureSessionLoaded(sessionId);
+      if (
+        !hosted.session.isActivated ||
+        hosted.session.isStreaming ||
+        Boolean(hosted.activating) ||
+        Boolean(hosted.dismissing) ||
+        Boolean(hosted.compacting) ||
+        Boolean(hosted.draining) ||
+        Boolean(hosted.recoveringTransport) ||
+        Boolean(hosted.pendingOutcome) ||
+        Boolean(hosted.receiptBlocked) ||
+        this.recoveringBySession.has(sessionId) ||
+        sessionIsRecovering(sessionId)
+      ) {
+        throw new StageConflictError("wait for this session's active turn or recovery to finish before compacting");
+      }
+      hosted.compacting = true;
+      const epoch = this.incarnationEpoch;
+      const token = hosted.token;
+      try {
+        return await hosted.session.compactNow({ instructions });
+      } catch (error) {
+        if (error instanceof StageHeadConflictError) {
+          this.runtime.close();
+          this.requestReconcile();
+        }
+        throw error;
+      } finally {
+        hosted.compacting = false;
+        if (
+          hosted.drainRequested &&
+          !this.stopped &&
+          epoch === this.incarnationEpoch &&
+          this.runtime.executable &&
+          this.runtime.ownerToken === token &&
+          this.sessions.get(sessionId) === hosted
+        ) {
+          void runDetachedSubagentContext(() => this.drain(hosted)).catch((error) =>
+            this.reportSession(hosted, error),
+          );
+        }
+      }
     });
   }
 

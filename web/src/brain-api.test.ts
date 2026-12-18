@@ -1822,3 +1822,41 @@ test("subscribeGlobalSessions connects to /events?watchSessions=1, handles summa
     globalThis.clearInterval = originalClearInterval;
   }
 });
+
+test("WebBrainClient.compactSession posts optional instructions and validates compacted boolean acknowledgment", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ url: string; method?: string; body?: string }> = [];
+  try {
+    let responsePayload: unknown = { compacted: true, prunedMessages: 6, removedStages: 12, compactedBeforeIndex: 14 };
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+      if (url.endsWith("/health")) {
+        return new Response(JSON.stringify({ executable: true, activationId: "act-1" }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        });
+      }
+      requests.push({ url, method: init?.method, body: typeof init?.body === "string" ? init.body : undefined });
+      return new Response(JSON.stringify(responsePayload), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const client = new WebBrainClient({ baseUrl: "http://brain.local:9080", token: "tok" });
+    const res1 = await client.compactSession("sess-1", "  keep nginx config  ");
+    assert.equal(res1.compacted, true);
+    assert.equal(res1.prunedMessages, 6);
+    assert.equal(requests[0]?.url, "http://brain.local:9080/sessions/sess-1/compact");
+    assert.equal(requests[0]?.body, JSON.stringify({ instructions: "keep nginx config" }));
+
+    const res2 = await client.compactSession("sess-1", "   ");
+    assert.equal(res2.compacted, true);
+    assert.equal(requests[1]?.body, "{}");
+
+    responsePayload = { ok: true };
+    await assert.rejects(() => client.compactSession("sess-1"), /Compaction acknowledgment is missing/);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});

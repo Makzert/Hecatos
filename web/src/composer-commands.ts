@@ -1,18 +1,21 @@
 import type { BrainNodeInfo } from "./brain-api.ts";
 
-export type SlashCommandId = "new" | "nodes" | "model" | "clear" | "abort" | "settings";
+export type SlashCommandId = "new" | "nodes" | "model" | "compact" | "clear" | "abort" | "settings";
 
 export interface SlashCommandDef {
   id: SlashCommandId;
   name: string;
   description: string;
   requiresRunning?: boolean;
+  requiresIdle?: boolean;
+  acceptsArgs?: boolean;
 }
 
 export const SLASH_COMMANDS: readonly SlashCommandDef[] = [
   { id: "new", name: "new", description: "Start a new session" },
   { id: "nodes", name: "nodes", description: "Open Nodes drawer" },
   { id: "model", name: "model", description: "Switch session model" },
+  { id: "compact", name: "compact", description: "Compact earlier conversation context", requiresIdle: true, acceptsArgs: true },
   { id: "clear", name: "clear", description: "Clear queued messages" },
   { id: "abort", name: "abort", description: "Abort the running turn", requiresRunning: true },
   { id: "settings", name: "settings", description: "Open Settings (Providers / Connection)" },
@@ -72,6 +75,7 @@ export function filterSlashCommands(
   const q = query.trim().toLowerCase();
   return SLASH_COMMANDS.filter((cmd) => {
     if (cmd.requiresRunning && !ctx.isRunning) return false;
+    if (cmd.requiresIdle && ctx.isRunning) return false;
     if (!q) return true;
     return cmd.name.toLowerCase().includes(q) || cmd.description.toLowerCase().includes(q);
   });
@@ -80,17 +84,30 @@ export function filterSlashCommands(
 export function matchExactSlashCommand(
   text: string,
   ctx: { isRunning: boolean; hasImages?: boolean },
-): { command: SlashCommandDef; available: boolean } | null {
+): { command: SlashCommandDef; available: boolean; args?: string; unavailableReason?: string } | null {
   if (ctx.hasImages) return null;
   const trimmed = text.trim();
-  if (!trimmed.startsWith("/") || /\s/.test(trimmed)) return null;
-  const name = trimmed.slice(1).toLowerCase();
+  if (!trimmed.startsWith("/")) return null;
+  const wsMatch = /\s/.exec(trimmed);
+  const name = (wsMatch ? trimmed.slice(1, wsMatch.index) : trimmed.slice(1)).toLowerCase();
   if (!name) return null;
   const command = SLASH_COMMANDS.find((cmd) => cmd.name.toLowerCase() === name);
   if (!command) return null;
+  const rawArgs = wsMatch ? trimmed.slice(wsMatch.index).trim() : "";
+  if (rawArgs && !command.acceptsArgs) return null;
+  const available =
+    (!command.requiresRunning || ctx.isRunning) &&
+    (!command.requiresIdle || !ctx.isRunning);
+  const unavailableReason = !available
+    ? command.requiresRunning
+      ? "No active turn to abort."
+      : "Wait for the active turn to finish before compacting."
+    : undefined;
   return {
     command,
-    available: !command.requiresRunning || ctx.isRunning,
+    available,
+    ...(rawArgs ? { args: rawArgs } : {}),
+    ...(unavailableReason ? { unavailableReason } : {}),
   };
 }
 

@@ -47,6 +47,7 @@ import { ComposerModelPicker } from "./ComposerModelPicker.tsx";
 import { HecatosLogo } from "./HecatosLogo.tsx";
 import { MarkdownText } from "./MarkdownText.tsx";
 import { SessionPlanPanel } from "./SessionPlanPanel.tsx";
+import { useSessionCompaction } from "./useSessionCompaction.ts";
 import {
   BgWatcherCard,
   createHecatosToolFallback,
@@ -522,10 +523,33 @@ export function HecatosThread({
     });
   }, [isCreatingSession, inputs, sessionId]);
 
-  const executeSlashCommand = useCallback((cmdId: SlashCommandId) => {
+  const { compacting, runCompact } = useSessionCompaction({
+    client,
+    sessionId,
+    isRunning: state.isRunning,
+    recovering: state.recovering,
+    onError,
+    setSlashNotice,
+  });
+
+  const executeSlashCommand = useCallback((cmdId: SlashCommandId, args?: string) => {
     if (isCreatingSession) return;
-    setSlashNotice(null);
     setDismissedKey(null);
+    if (cmdId === "compact") {
+      if (sessionId === DRAFT_SESSION_ID || state.isRunning || state.recovering || compacting) {
+        if (!args) {
+          setCursorPos(0);
+          inputs.setDraft(sessionId, { text: "" });
+        }
+        void runCompact(args);
+        return;
+      }
+      setCursorPos(0);
+      inputs.setDraft(sessionId, { text: "" });
+      void runCompact(args);
+      return;
+    }
+    setSlashNotice(null);
     setCursorPos(0);
     inputs.setDraft(sessionId, { text: "" });
     switch (cmdId) {
@@ -553,7 +577,7 @@ export function HecatosThread({
         onOpenAllSettings();
         break;
     }
-  }, [isCreatingSession, inputs, sessionId, hasQueue, input.clearing, onNewSession, onOpenNodes, onCancel, onOpenAllSettings]);
+  }, [isCreatingSession, inputs, sessionId, state.isRunning, state.recovering, compacting, runCompact, hasQueue, input.clearing, onNewSession, onOpenNodes, onCancel, onOpenAllSettings]);
 
   const pickNodeMention = useCallback((nodeName: string) => {
     if (isCreatingSession || !activeTrigger || activeTrigger.kind !== "node") return;
@@ -632,11 +656,13 @@ export function HecatosThread({
     });
     if (exact) {
       if (exact.available) {
-        executeSlashCommand(exact.command.id);
+        executeSlashCommand(exact.command.id, exact.args);
       } else {
-        inputs.setDraft(sessionId, { text: "" });
-        setCursorPos(0);
-        setSlashNotice("No active turn to abort.");
+        if (!exact.args) {
+          inputs.setDraft(sessionId, { text: "" });
+          setCursorPos(0);
+        }
+        setSlashNotice(exact.unavailableReason ?? "Command is unavailable right now.");
       }
       return;
     }
@@ -1282,15 +1308,17 @@ export function HecatosThread({
                   onSelectThinking={onSelectThinking}
                   openModelSignal={openModelSignal}
                 />
-                {(isCreatingSession || input.readingImages || state.isRunning || submitDisabledReason) && (
+                {(isCreatingSession || compacting || input.readingImages || state.isRunning || submitDisabledReason) && (
                   <span className="composer-hint">
                     {isCreatingSession
                       ? "Starting session…"
-                      : input.readingImages
-                        ? "Reading attachments…"
-                        : state.isRunning
-                          ? <span className="hint-live">● Running</span>
-                          : submitDisabledReason}
+                      : compacting
+                        ? "Compacting context…"
+                        : input.readingImages
+                          ? "Reading attachments…"
+                          : state.isRunning
+                            ? <span className="hint-live">● Running</span>
+                            : submitDisabledReason}
                   </span>
                 )}
               </div>
