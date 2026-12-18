@@ -4,10 +4,13 @@ import { createGatewayServer } from "../gateway/gateway-server.ts";
 import { assertSafeBindAuth, formatUrlHost, normalizeBindHost, resolveBindHost } from "../gateway/http-routes.ts";
 import { loadConfig } from "../gateway/nodes-config.ts";
 import { configFilePath, getBootstrapConfig } from "../gateway/onboarding/config.ts";
-import { startEmbeddedBrain, type EmbeddedBrainHandle } from "./embedded-brain.ts";
+import { startEmbeddedBrain, type EmbeddedBrainExitInfo, type EmbeddedBrainHandle } from "./embedded-brain.ts";
 import { createBrainHostServer } from "./host-server.ts";
 import { HttpStageStore } from "./http-stage-store.ts";
 import type { BrainHostOptions, ManagedBrainHost } from "./host.ts";
+
+export const LOCAL_HOST_LEASE_TTL_MS = 60_000;
+export const LOCAL_HOST_LEASE_RENEW_INTERVAL_MS = 20_000;
 
 export interface ParsedHostArgs {
   gatewayOnly: boolean;
@@ -186,13 +189,60 @@ export async function runBrainHostMain(factory: BrainHostCliFactory): Promise<vo
   let embeddedBrain: EmbeddedBrainHandle | undefined;
   let host: ManagedBrainHost | undefined;
   let server: ReturnType<typeof createBrainHostServer> | undefined;
+  let started = false;
+  let stopping = false;
+  let unexpectedBrainExit: EmbeddedBrainExitInfo | undefined;
+  let offRuntimeChange: (() => void) | undefined;
+  let retiredReported = false;
+  const onSignal = () => {
+    void stop();
+  };
+  const stop = async () => {
+    if (stopping) return;
+    stopping = true;
+    process.off("SIGINT", onSignal);
+    process.off("SIGTERM", onSignal);
+    offRuntimeChange?.();
+    offRuntimeChange = undefined;
+    if (server) {
+      server.closeAllConnections();
+      server.close();
+    }
+    if (host) await host.stop().catch(() => {});
+    if (embeddedBrain) await embeddedBrain.close().catch(() => {});
+  };
+  const formatUnexpectedBrainExit = (info: EmbeddedBrainExitInfo): string =>
+    `embedded brain-service exited unexpectedly (code=${info.code}, signal=${info.signal})${info.stderr ? `\n${info.stderr}` : ""}`;
+  const handleRuntimeChange = () => {
+    if (stopping || !host?.runtime.isRetired || retiredReported) return;
+    retiredReported = true;
+    console.error("[hecatos-brain] host runtime retired; execution gate permanently closed");
+    if (localMode) {
+      process.exitCode = 1;
+      if (started) void stop();
+    }
+  };
   try {
     if (localMode) {
       const agentDir = process.env.BRAIN_AGENT_DIR ?? join(homedir(), ".pi", "agent");
       const stateDir = process.env.BRAIN_STATE_DIR ?? join(agentDir, "hecatos-local-brain");
-      embeddedBrain = await startEmbeddedBrain({ stateDir });
+      embeddedBrain = await startEmbeddedBrain({
+        stateDir,
+        onUnexpectedExit: (info) => {
+          if (stopping) return;
+          unexpectedBrainExit = info;
+          console.error(`[hecatos-brain] ${formatUnexpectedBrainExit(info)}`);
+          process.exitCode = 1;
+          if (started) void stop();
+        },
+      });
       host = factory.createHost({
         store: embeddedBrain.store,
+        identity: {
+          leaseTtlMs: LOCAL_HOST_LEASE_TTL_MS,
+          leaseRenewIntervalMs: LOCAL_HOST_LEASE_RENEW_INTERVAL_MS,
+          autoRebindOnLeaseExpiry: true,
+        },
         agentDir,
         allowLocalResources: parsed.allowLocalResources ?? process.env.HECATOS_ALLOW_LOCAL_RESOURCES !== "0",
         onError: (error) => console.error(error),
@@ -214,7 +264,15 @@ export async function runBrainHostMain(factory: BrainHostCliFactory): Promise<vo
         onError: (error) => console.error(error),
       });
     }
+    offRuntimeChange = host.runtime.onChange(handleRuntimeChange);
     await host.start();
+    handleRuntimeChange();
+    if (unexpectedBrainExit) {
+      throw new Error(formatUnexpectedBrainExit(unexpectedBrainExit));
+    }
+    if (localMode && host.runtime.isRetired) {
+      throw new Error("local Brain host runtime retired during startup");
+    }
     server = createBrainHostServer(host, hostToken, process.env.BRAIN_TOKEN, {
       corsOrigin: process.env.BRAIN_CORS_ORIGIN,
       mcpEnabled: parsed.mcpEnabled,
@@ -228,7 +286,17 @@ export async function runBrainHostMain(factory: BrainHostCliFactory): Promise<vo
         resolveListen();
       });
     });
+    if (unexpectedBrainExit) {
+      throw new Error(formatUnexpectedBrainExit(unexpectedBrainExit));
+    }
+    if (localMode && host.runtime.isRetired) {
+      throw new Error("local Brain host runtime retired during startup");
+    }
+    started = true;
   } catch (error) {
+    stopping = true;
+    offRuntimeChange?.();
+    offRuntimeChange = undefined;
     if (server) {
       server.closeAllConnections();
       server.close();
@@ -237,21 +305,10 @@ export async function runBrainHostMain(factory: BrainHostCliFactory): Promise<vo
     if (embeddedBrain) await embeddedBrain.close().catch(() => {});
     throw error;
   }
-  const activeHost = host;
-  const activeServer = server;
   const hostScheme = parsed.tlsCertFile ? "https" : "http";
   console.log(
     `Hecatos Brain host (${localMode ? "local" : "cluster"}) listening on ${hostScheme}://${displayHost}:${port} · MCP endpoint: /mcp (toggle via POST /mcp/toggle)`,
   );
-  let stopping = false;
-  const stop = async () => {
-    if (stopping) return;
-    stopping = true;
-    activeServer.closeAllConnections();
-    activeServer.close();
-    await activeHost.stop().catch(() => {});
-    if (embeddedBrain) await embeddedBrain.close().catch(() => {});
-  };
-  process.once("SIGINT", () => { void stop(); });
-  process.once("SIGTERM", () => { void stop(); });
+  process.once("SIGINT", onSignal);
+  process.once("SIGTERM", onSignal);
 }

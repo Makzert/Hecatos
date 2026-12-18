@@ -23,7 +23,13 @@ import {
   type ManagedSubagentConfigMeta,
 } from "../subagents/types.ts";
 import { parseDefaultModelRef, type DefaultModelRef } from "./host-lifecycle.ts";
-import { createHostSseController, MAX_SESSION_SSE_SUBSCRIBERS, MAX_SSE_SUBSCRIBERS } from "./host-sse.ts";
+import {
+  createHostSseController,
+  MAX_SESSION_SSE_SUBSCRIBERS,
+  MAX_SNAPSHOT_FRAME_BYTES,
+  MAX_SSE_SUBSCRIBERS,
+  MAX_TOTAL_SNAPSHOT_INFLIGHT_BYTES,
+} from "./host-sse.ts";
 import type { BrainLeadership, BrainSessionInfo, BrainStageStore } from "./http-stage-store.ts";
 import { sessionIsRecovering } from "./managed-runtime.ts";
 import {
@@ -114,6 +120,8 @@ export {
   MAX_FORWARD_RESPONSE_BYTES,
   MAX_SSE_SUBSCRIBERS,
   MAX_SESSION_SSE_SUBSCRIBERS,
+  MAX_SNAPSHOT_FRAME_BYTES,
+  MAX_TOTAL_SNAPSHOT_INFLIGHT_BYTES,
 };
 
 export interface BrainHostServerOptions {
@@ -135,6 +143,12 @@ export interface BrainHostServerOptions {
   tlsCertFile?: string;
   /** Optional server TLS key PEM to serve BrainHostServer over native HTTPS. */
   tlsKeyFile?: string;
+  /** Optional SSE snapshot frame byte limit override (defaults to MAX_SNAPSHOT_FRAME_BYTES). */
+  maxSnapshotFrameBytes?: number;
+  /** Optional controller-wide in-flight SSE snapshot memory budget override. */
+  maxTotalSnapshotInflightBytes?: number;
+  /** Optional SSE snapshot socket drain timeout override in ms (defaults to 15_000). */
+  snapshotDrainTimeoutMs?: number;
 }
 
 function formatSessionListItem(host: BrainHostServerHost, item: BrainSessionInfo) {
@@ -253,7 +267,11 @@ export function createBrainHostServer(
     clientCertFile: options.clientCertFile,
     clientKeyFile: options.clientKeyFile,
   });
-  const sseController = createHostSseController(host);
+  const sseController = createHostSseController(host, {
+    maxSnapshotFrameBytes: options.maxSnapshotFrameBytes,
+    maxTotalSnapshotInflightBytes: options.maxTotalSnapshotInflightBytes,
+    snapshotDrainTimeoutMs: options.snapshotDrainTimeoutMs,
+  });
   const mcpFencer = mcpSync.useReplicatedMcpState ? createClusterMcpFencer(host) : undefined;
   const mcpHandler = createMcpGatewayHandler(services, mcpController, {
     ...(mcpFencer ? { wrapToolCall: mcpFencer.wrapToolCall } : {}),
@@ -272,7 +290,7 @@ export function createBrainHostServer(
     const corsHeaders = buildCorsHeaders(corsOrigin);
 
     const send = (status: number, value: unknown, extraHeaders?: Record<string, string>) => {
-      if (response.destroyed || response.writableEnded) return;
+      if (response.destroyed || response.writableEnded || response.headersSent) return;
       response.writeHead(status, { "content-type": "application/json", ...corsHeaders, ...extraHeaders });
       response.end(JSON.stringify(value));
     };
@@ -297,8 +315,10 @@ export function createBrainHostServer(
     }
 
     if (request.method === "OPTIONS") {
-      response.writeHead(204, corsHeaders);
-      response.end();
+      if (!response.destroyed && !response.writableEnded && !response.headersSent) {
+        response.writeHead(204, corsHeaders);
+        response.end();
+      }
       return;
     }
 
@@ -651,6 +671,17 @@ export function createBrainHostServer(
 
       send(404, { error: "not_found" });
     } catch (error) {
+      if (response.headersSent) {
+        try {
+          host.options.onError?.(error);
+        } catch {
+          // Ignore error reporter failure.
+        }
+        if (!response.destroyed && !response.writableEnded) {
+          response.destroy();
+        }
+        return;
+      }
       if (error instanceof LeaderActivationUnavailableError) {
         send(503, { error: "leader_not_ready", leadership: host.runtime.leadership });
       } else if (error instanceof StageCommitUnavailableError || error instanceof NodesRegistryReadOnlyError) {
@@ -676,6 +707,32 @@ export function createBrainHostServer(
     }
   };
 
+  const safeRequestListener = (request: IncomingMessage, response: ServerResponse) => {
+    void requestListener(request, response).catch((err) => {
+      try {
+        host.options.onError?.(err);
+      } catch {
+        // Ignore error reporter failure.
+      }
+      try {
+        if (!response.destroyed && !response.writableEnded) {
+          if (!response.headersSent) {
+            response.writeHead(500, { "content-type": "application/json" });
+            response.end(JSON.stringify({ error: "internal_server_error" }));
+          } else {
+            response.destroy();
+          }
+        }
+      } catch {
+        try {
+          if (!response.destroyed) response.destroy();
+        } catch {
+          // Ignore final destroy failure.
+        }
+      }
+    });
+  };
+
   const server = tlsCertFile
     ? createHttpsServer(
         {
@@ -683,9 +740,9 @@ export function createBrainHostServer(
           key: readFileSync(tlsKeyFile, "utf8"),
           minVersion: "TLSv1.2",
         },
-        requestListener,
+        safeRequestListener,
       )
-    : createServer(requestListener);
+    : createServer(safeRequestListener);
 
   const unbindSync = mcpSync.bindLifecycle(() => mcpHandler.closeAllSessions());
 

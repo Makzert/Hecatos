@@ -116,3 +116,51 @@ test("startEmbeddedBrain child exits and releases bbolt lock when parent is SIGK
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("startEmbeddedBrain invokes onUnexpectedExit on crash but suppresses it on explicit close()", async () => {
+  if (process.platform === "win32") return;
+  const dir = mkdtempSync(join(tmpdir(), "hecatos-embedded-unexpected-exit-"));
+  const bin = resolveBrainServiceBinary();
+  try {
+    // 1. Unexpected SIGKILL after startup must invoke onUnexpectedExit
+    let exitInfo: { code: number | null; signal: NodeJS.Signals | null; stderr: string } | undefined;
+    let resolveExit!: () => void;
+    const exitSeen = new Promise<void>((r) => { resolveExit = r; });
+    const h1 = await startEmbeddedBrain({
+      stateDir: join(dir, "state-crash"),
+      binaryPath: bin,
+      startupTimeoutMs: 5_000,
+      onUnexpectedExit: (info) => {
+        exitInfo = info;
+        resolveExit();
+      },
+    });
+    try {
+      assert.ok(h1.pid, "expected embedded brain pid");
+      process.kill(h1.pid!, "SIGKILL");
+      await Promise.race([
+        exitSeen,
+        new Promise<never>((_, rej) => setTimeout(() => rej(new Error("timed out waiting for onUnexpectedExit")), 3_000)),
+      ]);
+      assert.equal(exitInfo?.signal, "SIGKILL");
+    } finally {
+      await h1.close().catch(() => {});
+    }
+
+    // 2. Clean close() must NOT invoke onUnexpectedExit
+    let unexpectedCalled = false;
+    const h2 = await startEmbeddedBrain({
+      stateDir: join(dir, "state-clean"),
+      binaryPath: bin,
+      startupTimeoutMs: 5_000,
+      onUnexpectedExit: () => {
+        unexpectedCalled = true;
+      },
+    });
+    await h2.close();
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(unexpectedCalled, false, "expected clean close() not to trigger onUnexpectedExit");
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

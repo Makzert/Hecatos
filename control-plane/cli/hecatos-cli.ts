@@ -7,7 +7,8 @@ import { createInterface } from "node:readline";
 import { pathToFileURL } from "node:url";
 import { BrainClient } from "../brain/client.ts";
 import { startEmbeddedBrain, type EmbeddedBrainHandle } from "../brain/embedded-brain.ts";
-import type { BrainRecoveryView, BrainStageStore } from "../brain/http-stage-store.ts";
+import { LOCAL_HOST_LEASE_RENEW_INTERVAL_MS, LOCAL_HOST_LEASE_TTL_MS } from "../brain/host-cli.ts";
+import type { BrainStageStore } from "../brain/http-stage-store.ts";
 import { ManagedBrainHost } from "../brain/host.ts";
 import { createBrainHostServer } from "../brain/host-server.ts";
 import type { LlmProvider } from "../brain/llm-provider.ts";
@@ -25,6 +26,7 @@ import {
   type CliOptions,
 } from "./cli-args.ts";
 import { handleSlashCommand } from "./cli-commands.ts";
+import { runOneShot } from "./cli-oneshot.ts";
 
 export { CLI_HELP_TEXT, parseCliArgs, type CliOptions };
 
@@ -44,6 +46,8 @@ export interface CliRuntimeDeps {
   port?: number;
   /** Optional callback when --gateway-only server starts listening (tests). */
   onGatewayListening?: (info: { url: string; port: number; bind: string }) => void;
+  /** Optional embedded brain launcher override (primarily for tests). */
+  startEmbeddedBrainImpl?: typeof startEmbeddedBrain;
 }
 
 export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): Promise<number> {
@@ -142,6 +146,21 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
   let localToken: string | undefined;
   let client: BrainClient;
   let modeLabel: string;
+  let cliClosing = false;
+  let localBrainFatal: string | undefined;
+  let offLocalRuntimeChange: (() => void) | undefined;
+  const localBrainFatalAbort = new AbortController();
+  let activeRl: ReturnType<typeof createInterface> | undefined;
+  let streamAbort: AbortController | undefined;
+
+  const triggerLocalBrainFatal = (reason: string) => {
+    if (cliClosing || localBrainFatal) return;
+    localBrainFatal = reason;
+    stderr.write(s.red(`[brain fatal] ${reason}\n`));
+    localBrainFatalAbort.abort(new Error(reason));
+    streamAbort?.abort();
+    activeRl?.close();
+  };
 
   try {
     if (opts.url) {
@@ -158,13 +177,28 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
       if (deps.localStore) {
         store = deps.localStore;
       } else {
-        embeddedBrain = await startEmbeddedBrain({
+        const launchEmbedded = deps.startEmbeddedBrainImpl ?? startEmbeddedBrain;
+        embeddedBrain = await launchEmbedded({
           stateDir: opts.stateDir ?? join(agentDir, "hecatos-local-brain"),
+          onUnexpectedExit: (info) => {
+            triggerLocalBrainFatal(
+              `embedded brain-service exited unexpectedly (code=${info.code}, signal=${info.signal})${info.stderr ? `\n${info.stderr}` : ""}`,
+            );
+          },
         });
         store = embeddedBrain.store;
       }
       localHost = new ManagedBrainHost({
         store,
+        ...(deps.localStore
+          ? {}
+          : {
+              identity: {
+                leaseTtlMs: LOCAL_HOST_LEASE_TTL_MS,
+                leaseRenewIntervalMs: LOCAL_HOST_LEASE_RENEW_INTERVAL_MS,
+                autoRebindOnLeaseExpiry: true,
+              },
+            }),
         agentDir,
         llmProvider: deps.llmProvider,
         allowLocalResources: opts.allowLocalResources ?? process.env.HECATOS_ALLOW_LOCAL_RESOURCES !== "0",
@@ -172,7 +206,18 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
           stderr.write(s.red(`[brain error] ${err instanceof Error ? err.message : String(err)}\n`));
         },
       });
+      if (!deps.localStore) {
+        offLocalRuntimeChange = localHost.runtime.onChange(() => {
+          if (localHost?.runtime.isRetired) {
+            triggerLocalBrainFatal("local Brain host runtime retired; execution gate permanently closed");
+          }
+        });
+      }
       await localHost.start();
+      if (!deps.localStore && localHost.runtime.isRetired) {
+        triggerLocalBrainFatal("local Brain host runtime retired during startup");
+      }
+      if (localBrainFatal) return 1;
       const ephemeralToken = opts.token ?? randomBytes(16).toString("hex");
       localToken = opts.token ? undefined : ephemeralToken;
       localServer = createBrainHostServer(localHost, ephemeralToken, undefined, {
@@ -187,11 +232,13 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
           resolveListen();
         });
       });
+      if (localBrainFatal) return 1;
       const { port } = localServer.address() as AddressInfo;
       const clientHost =
         listenBind === "::" ? "[::1]" : listenBind === "0.0.0.0" ? "127.0.0.1" : formatUrlHost(listenBind);
       client = new BrainClient(`http://${clientHost}:${port}`, ephemeralToken);
-      await client.locate();
+      await client.locate(localBrainFatalAbort.signal);
+      if (localBrainFatal) return 1;
       modeLabel = "local";
     }
 
@@ -201,8 +248,9 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
     let createdNewSession = false;
     if (opts.sessionId) {
       try {
-        await client.request(`/sessions/${encodeURIComponent(opts.sessionId)}/state`);
+        await client.request(`/sessions/${encodeURIComponent(opts.sessionId)}/state`, undefined, localBrainFatalAbort.signal);
       } catch (error) {
+        if (localBrainFatal) return 1;
         stderr.write(
           s.red(
             `Session "${opts.sessionId}" is unavailable: ${error instanceof Error ? error.message : String(error)}\n`,
@@ -212,32 +260,41 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
       }
       activeSessionId = opts.sessionId;
     } else if (opts.newSession) {
-      const created = await client.request("/sessions", {
-        config: initialModel ? { modelRef: initialModel } : {},
-      });
+      const created = await client.request(
+        "/sessions",
+        { config: initialModel ? { modelRef: initialModel } : {} },
+        localBrainFatalAbort.signal,
+      );
       activeSessionId = created.sessionId;
       createdNewSession = true;
     } else {
-      const list = await client.request("/sessions");
+      const list = await client.request("/sessions", undefined, localBrainFatalAbort.signal);
       const existing: any[] = Array.isArray(list?.sessions) ? list.sessions : [];
       if (existing.length > 0 && !opts.prompt) {
         existing.sort((a, b) => (b.summary?.modified ?? 0) - (a.summary?.modified ?? 0));
         activeSessionId = existing[0].sessionId;
       } else {
-        const created = await client.request("/sessions", {
-          config: initialModel ? { modelRef: initialModel } : {},
-        });
+        const created = await client.request(
+          "/sessions",
+          { config: initialModel ? { modelRef: initialModel } : {} },
+          localBrainFatalAbort.signal,
+        );
         activeSessionId = created.sessionId;
         createdNewSession = true;
       }
     }
 
+    if (localBrainFatal) return 1;
+
     if (initialModel && !createdNewSession) {
       try {
-        await client.request(`/sessions/${encodeURIComponent(activeSessionId)}/config`, {
-          modelRef: initialModel,
-        });
+        await client.request(
+          `/sessions/${encodeURIComponent(activeSessionId)}/config`,
+          { modelRef: initialModel },
+          localBrainFatalAbort.signal,
+        );
       } catch (error) {
+        if (localBrainFatal) return 1;
         stderr.write(
           s.red(
             `Failed to switch session ${activeSessionId} to model ${initialModel.provider}/${initialModel.id}: ${
@@ -249,9 +306,12 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
       }
     }
 
+    if (localBrainFatal) return 1;
+
     // One-shot prompt mode
     if (opts.prompt) {
-      return await runOneShot(client, activeSessionId, opts.prompt, stdout, stderr, s);
+      const code = await runOneShot(client, activeSessionId, opts.prompt, stdout, stderr, s, localBrainFatalAbort.signal);
+      return localBrainFatal ? 1 : code;
     }
 
     // Interactive REPL mode
@@ -260,7 +320,6 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
     );
 
     let isStreaming = false;
-    let streamAbort: AbortController | undefined;
     let hasShownInitialSnapshot = false;
     let inThinking = false;
     let inText = false;
@@ -415,35 +474,44 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
 
     const startSessionStream = (sessionId: string) => {
       streamAbort?.abort();
+      if (localBrainFatal || localBrainFatalAbort.signal.aborted) return;
       const abort = new AbortController();
       streamAbort = abort;
+      const streamSignal = AbortSignal.any([abort.signal, localBrainFatalAbort.signal]);
       hasShownInitialSnapshot = false;
       isStreaming = false;
       inThinking = false;
       inText = false;
       void (async () => {
         try {
-          for await (const ev of client.agUiEvents(sessionId, abort.signal)) {
-            if (abort.signal.aborted) break;
+          for await (const ev of client.agUiEvents(sessionId, streamSignal)) {
+            if (streamSignal.aborted) break;
             renderAgUiEvent(ev);
           }
         } catch (err) {
-          if (!abort.signal.aborted) {
+          if (!streamSignal.aborted) {
             stderr.write(s.red(`[stream error] ${err instanceof Error ? err.message : String(err)}\n`));
           }
         }
       })();
     };
 
+    if (localBrainFatal) return 1;
     startSessionStream(activeSessionId);
 
     rl = createInterface({ input: stdin, output: stdout, terminal: Boolean((stdin as any).isTTY) });
+    activeRl = rl;
     rl.setPrompt(promptStr());
+    if (localBrainFatal) {
+      streamAbort?.abort();
+      rl.close();
+      return 1;
+    }
 
     rl.on("SIGINT", () => {
       if (isStreaming) {
         stdout.write(s.yellow("\n[aborting active turn...]\n"));
-        void client.request(`/sessions/${encodeURIComponent(activeSessionId)}/abort`, {}).catch(() => {});
+        void client.request(`/sessions/${encodeURIComponent(activeSessionId)}/abort`, {}, localBrainFatalAbort.signal).catch(() => {});
       } else {
         stdout.write("\n");
         rl?.close();
@@ -451,10 +519,29 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
     });
 
     await new Promise<void>((resolveRepl) => {
+      let settled = false;
+      const finishRepl = () => {
+        if (settled) return;
+        settled = true;
+        localBrainFatalAbort.signal.removeEventListener("abort", onFatalAbort);
+        streamAbort?.abort();
+        resolveRepl();
+      };
+      const onFatalAbort = () => {
+        rlClosed = true;
+        finishRepl();
+      };
+      if (localBrainFatal || localBrainFatalAbort.signal.aborted) {
+        finishRepl();
+        return;
+      }
+      localBrainFatalAbort.signal.addEventListener("abort", onFatalAbort, { once: true });
+
       let queue = Promise.resolve();
       rl!.on("line", (rawLine) => {
         queue = queue
           .then(async () => {
+            if (localBrainFatal) return;
             const line = rawLine.trim();
             if (!line) {
               reDisplayPrompt();
@@ -473,213 +560,58 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
                 stdout,
                 s,
               });
-              if (handled !== "closed") reDisplayPrompt();
+              if (handled !== "closed" && !localBrainFatal) reDisplayPrompt();
               return;
             }
             try {
               const operationId = randomUUID();
-              await client.request(`/sessions/${encodeURIComponent(activeSessionId)}/input`, {
-                text: line,
-                operationId,
-              });
+              await client.request(
+                `/sessions/${encodeURIComponent(activeSessionId)}/input`,
+                {
+                  text: line,
+                  operationId,
+                },
+                localBrainFatalAbort.signal,
+              );
             } catch (error) {
-              stdout.write(s.red(`[send error] ${error instanceof Error ? error.message : String(error)}\n`));
-              reDisplayPrompt();
+              if (!localBrainFatal) {
+                stdout.write(s.red(`[send error] ${error instanceof Error ? error.message : String(error)}\n`));
+                reDisplayPrompt();
+              }
             }
           })
           .catch((error) => {
-            stderr.write(s.red(`[cli error] ${error instanceof Error ? error.message : String(error)}\n`));
+            if (!localBrainFatal) {
+              stderr.write(s.red(`[cli error] ${error instanceof Error ? error.message : String(error)}\n`));
+            }
           });
       });
 
       rl!.on("close", () => {
         rlClosed = true;
-        void queue.finally(() => {
-          streamAbort?.abort();
-          resolveRepl();
-        });
+        if (localBrainFatal) {
+          finishRepl();
+          return;
+        }
+        void queue.finally(finishRepl);
       });
     });
 
-    return 0;
+    return localBrainFatal ? 1 : 0;
+  } catch (error) {
+    if (localBrainFatal) return 1;
+    throw error;
   } finally {
+    cliClosing = true;
+    streamAbort?.abort();
+    streamAbort = undefined;
+    activeRl = undefined;
+    offLocalRuntimeChange?.();
+    offLocalRuntimeChange = undefined;
     localServer?.closeAllConnections();
     localServer?.close();
     if (localHost) await localHost.stop().catch(() => {});
     if (embeddedBrain) await embeddedBrain.close().catch(() => {});
-  }
-}
-
-function committedPromptAnswer(
-  view: BrainRecoveryView,
-  sessionId: string,
-  baseline: number,
-  operationId: string,
-  prompt: string,
-): { answer?: { content?: unknown; stopReason?: string; errorMessage?: string }; queued: boolean; received: boolean } {
-  const unknown = () => new Error("Cannot verify which committed reply belongs to this prompt");
-  if (view?.sessionId !== sessionId || view.branchId !== "main"
-    || !Array.isArray(view.stages) || !Number.isSafeInteger(view.history?.head)
-    || view.history.head < baseline || (view.compactedBeforeIndex ?? 0) > baseline) {
-    throw unknown();
-  }
-
-  let previousHead = baseline;
-  let admitted = false;
-  let takeHead = 0;
-  let generation = false;
-  const historyHeads = new Set([baseline]);
-  for (const { stage, receipt } of view.stages) {
-    if (receipt.head <= baseline) continue;
-    if (stage.sessionId !== sessionId || stage.branchId !== view.branchId || receipt.stageId !== stage.stageId
-      || !Number.isSafeInteger(receipt.head) || receipt.head <= previousHead || receipt.head > view.history.head) {
-      throw unknown();
-    }
-    previousHead = receipt.head;
-    const payload = stage.payload as { lane?: string; historyHead?: number; message?: { role?: string; content?: unknown } };
-    if (stage.kind === "queued_input" && stage.stageId === operationId) {
-      if (payload?.lane !== "steer" || payload.message?.role !== "user" || extractText(payload.message.content) !== prompt) {
-        throw unknown();
-      }
-      admitted = true;
-    }
-    if (stage.kind === "queue_take") {
-      const items = receipt.queueEffect?.kind === "take" ? receipt.queueEffect.items : [];
-      if (takeHead || items.length !== 1 || items[0]?.itemId !== operationId
-        || items[0].message?.role !== "user" || extractText(items[0].message.content) !== prompt) {
-        throw unknown();
-      }
-      takeHead = receipt.head;
-    }
-    if (stage.kind === "user_message" || stage.kind === "external_event" && stage.historyDelta !== undefined) {
-      throw unknown();
-    }
-    if (stage.kind === "generation_context") {
-      if (!takeHead || typeof payload?.historyHead !== "number"
-        || payload.historyHead < takeHead || !historyHeads.has(payload.historyHead)) {
-        throw unknown();
-      }
-      generation = true;
-    }
-    if (stage.kind === "assistant_message") {
-      const message = stage.historyDelta as { role?: string; content?: unknown; stopReason?: string; errorMessage?: string };
-      if (!generation || message?.role !== "assistant") throw unknown();
-      if (message.stopReason !== "toolUse") return { answer: message, queued: false, received: true };
-      generation = false;
-    }
-    historyHeads.add(receipt.head);
-  }
-
-  if (previousHead !== view.history.head) throw unknown();
-  const queued = Boolean(view.queue?.steer?.some((item) => item.itemId === operationId));
-  return { queued, received: admitted || Boolean(takeHead) || queued };
-}
-
-async function runOneShot(
-  client: BrainClient,
-  sessionId: string,
-  prompt: string,
-  stdout: NodeJS.WritableStream,
-  stderr: NodeJS.WritableStream,
-  s: ReturnType<typeof makeStyle>,
-): Promise<number> {
-  const abort = new AbortController();
-  const sessionPath = `/sessions/${encodeURIComponent(sessionId)}`;
-  const operationId = randomUUID();
-  let baseline: number | undefined;
-  let interrupted = false;
-  let evidenceTimer: ReturnType<typeof setTimeout> | undefined;
-  const requireEvidence = () => {
-    evidenceTimer ??= setTimeout(() => abort.abort(new Error("Timed out waiting for committed prompt evidence")), 30_000);
-  };
-  const clearEvidenceTimer = () => {
-    clearTimeout(evidenceTimer);
-    evidenceTimer = undefined;
-  };
-  const onSignal = () => {
-    interrupted = true;
-    abort.abort();
-  };
-  process.once("SIGINT", onSignal);
-  process.once("SIGTERM", onSignal);
-
-  try {
-    requireEvidence();
-    for await (const ev of client.agUiEvents(sessionId, abort.signal)) {
-      if (abort.signal.aborted) break;
-      if (ev.type === "STATE_SNAPSHOT" && baseline === undefined) {
-        const snapshot = ev.snapshot;
-        const queue = snapshot?.queue;
-        const runtime = snapshot?.runtime;
-        if (snapshot?.sessionId !== sessionId || !Number.isSafeInteger(snapshot.history?.head)
-          || runtime?.isStreaming !== false || runtime?.recovering !== false
-          || !["steer", "followUp", "events", "nextTurn"].every((lane) => Array.isArray(queue?.[lane]) && queue[lane].length === 0)) {
-          throw new Error("Cannot submit a one-shot prompt without a confirmed idle session");
-        }
-        baseline = snapshot.history.head;
-        try {
-          const reply = await client.request(`${sessionPath}/input`, { text: prompt, operationId }, abort.signal);
-          if (reply?.accepted !== true || reply.operationId !== operationId) throw new Error("Input acknowledgment is missing");
-        } catch (error) {
-          abort.signal.throwIfAborted();
-          const view = await client.request(sessionPath, undefined, abort.signal);
-          const proof = committedPromptAnswer(view, sessionId, baseline!, operationId, prompt);
-          if (!proof.received) throw new Error(`Prompt admission is unknown (operation ${operationId})`, { cause: error });
-        }
-        clearEvidenceTimer();
-        continue;
-      }
-      if (ev.type === "CUSTOM" && ev.name === "brain_disconnect") {
-        requireEvidence();
-        continue;
-      }
-      if (baseline === undefined) continue;
-      const committedAssistant = ev.type === "CUSTOM" && ev.name === "message_committed"
-        && ev.value?.message?.role === "assistant" && ev.value.message.stopReason !== "toolUse";
-      if (!committedAssistant && !["STATE_SNAPSHOT", "RUN_FINISHED", "RUN_ERROR"].includes(ev.type)) continue;
-
-      let view: BrainRecoveryView & { runtime?: { isStreaming?: boolean; recovering?: boolean } };
-      try {
-        view = await client.request(sessionPath, undefined, abort.signal);
-      } catch {
-        abort.signal.throwIfAborted();
-        requireEvidence();
-        continue;
-      }
-      abort.signal.throwIfAborted();
-      const proof = committedPromptAnswer(view, sessionId, baseline, operationId, prompt);
-      if (proof.answer) {
-        const { answer } = proof;
-        if (answer.stopReason !== "stop") {
-          throw new Error(answer.errorMessage || `Prompt reply ended with ${answer.stopReason ?? "unknown status"}`);
-        }
-        const text = extractText(answer.content);
-        if (text) {
-          await new Promise<void>((resolve, reject) => {
-            stdout.write(text.endsWith("\n") ? text : `${text}\n`, (error) => error ? reject(error) : resolve());
-          });
-        }
-        return interrupted ? 130 : 0;
-      }
-      if (!proof.queued && (ev.type === "RUN_FINISHED" || ev.type === "RUN_ERROR"
-        || ev.type === "STATE_SNAPSHOT" && view.runtime?.isStreaming === false && view.runtime.recovering === false && !proof.received)) {
-        throw new Error(ev.type === "RUN_ERROR" && ev.message
-          ? String(ev.message)
-          : `Prompt ended without a verified final reply (operation ${operationId})`);
-      }
-      if (ev.type === "STATE_SNAPSHOT" && (proof.queued || view.runtime?.isStreaming === true)) clearEvidenceTimer();
-    }
-    abort.signal.throwIfAborted();
-    throw new Error("Event stream ended without a verified final reply");
-  } catch (error) {
-    if (interrupted) return 130;
-    stderr.write(s.red(`[error] ${error instanceof Error ? error.message : String(error)}\n`));
-    return 1;
-  } finally {
-    abort.abort();
-    clearEvidenceTimer();
-    process.off("SIGINT", onSignal);
-    process.off("SIGTERM", onSignal);
   }
 }
 

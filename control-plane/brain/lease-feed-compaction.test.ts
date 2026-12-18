@@ -188,6 +188,16 @@ class LeaseMockStore extends MemoryStageStore implements BrainStageStore {
   async bindHost(request: HostActivationRequest): Promise<HostActivation> {
     this.bindRequests.push(structuredClone(request));
     const cur = this.info.activation;
+    // Mirror brain-service/activation.go:147-153 idempotent lost-ACK retry for same active hostInstanceId.
+    if (
+      cur &&
+      !cur.retired &&
+      cur.hostInstanceId === request.hostInstanceId &&
+      cur.term === request.term &&
+      cur.leadershipIndex === request.leadershipIndex
+    ) {
+      return structuredClone({ ...cur, ownerToken: this.ownerToken });
+    }
     if (cur && !cur.retired && request.expectedActivationIndex === undefined) {
       throw new StageConflictError("another host is bound; explicit replacement required");
     }
@@ -482,5 +492,355 @@ test("ManagedBrainHost.compactEligibleHistory invokes compactHistory for retired
     assert.equal(remaining.some((s) => s.sessionId === subId), false);
   } finally {
     await host.stop();
+  }
+});
+
+test("ReplicaRuntime autoRebindOnLeaseExpiry cleanly re-incarnates on lease expiry, handles lost-ACK idempotently, and retires with notification on takeover/conflict", async () => {
+  // 1. Happy path + immediate renew when server reports hostLeaseRemainingMs === 0
+  const store = new LeaseMockStore();
+  store.info.activation = undefined;
+  let expireNextRenew = false;
+  let forceZeroRemaining = false;
+  const origLeadership = store.leadership.bind(store);
+  store.leadership = async () => {
+    const base = await origLeadership();
+    return forceZeroRemaining ? { ...base, hostLeaseRemainingMs: 0 } : base;
+  };
+  const origRenew = store.renewHost.bind(store);
+  store.renewHost = async (token, ttl) => {
+    if (expireNextRenew) {
+      expireNextRenew = false;
+      throw new StageConflictError(JSON.stringify({ code: "STAGE_COMMIT_CONFLICT", message: "host activation lease has expired" }));
+    }
+    return origRenew(token, ttl);
+  };
+
+  const runtime = new ReplicaRuntime(store, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await runtime.start(500);
+  try {
+    const firstToken = runtime.ownerToken!;
+    const firstFence = runtime.fenceToken!;
+    const firstInstance = runtime.hostInstanceId;
+    runtime.open(firstToken);
+    assert.equal(runtime.executable, true);
+
+    // Server signals hostLeaseRemainingMs === 0 BEFORE 20s renew interval -> must immediately renew & hit expired 409!
+    let changes = 0;
+    const off = runtime.onChange(() => { changes++; });
+    forceZeroRemaining = true;
+    expireNextRenew = true;
+    await assert.rejects(() => runtime.check(true), /host activation lease has expired/);
+    assert.equal(runtime.executable, false);
+    assert.equal(runtime.isRetired, false, "lease expiry with autoRebindOnLeaseExpiry must not permanently retire");
+    assert.equal(runtime.ownerToken, undefined);
+    assert.notEqual(runtime.hostInstanceId, firstInstance, "must rotate hostInstanceId before rebind");
+    assert.equal(changes, 1, "expiry must fire onChange so ManagedBrainHost tears down old incarnation");
+
+    // Next check re-binds via expectedActivationIndex + allowExpiredTakeover
+    store.nowMs = ((store.info.activation as any)?.leaseExpiresUnixMs ?? store.nowMs) + 10;
+    forceZeroRemaining = false;
+    await runtime.check(true);
+    off();
+    assert.equal(runtime.isRetired, false);
+    assert.ok(runtime.ownerToken && runtime.ownerToken !== firstToken);
+    assert.notEqual(runtime.fenceToken, firstFence, "new incarnation must strictly advance fenceToken");
+    assert.equal(changes, 2, "successful rebind must fire onChange for reconciliation");
+    const lastBind = store.bindRequests.at(-1)!;
+    assert.equal(lastBind.allowExpiredTakeover, true);
+    assert.equal(lastBind.expectedActivationIndex, 2);
+  } finally {
+    await runtime.stop().catch(() => {});
+  }
+
+  // 2. Lost-ACK during rebind reconciles idempotently without falsely retiring
+  const lostAckStore = new LeaseMockStore();
+  lostAckStore.info.activation = undefined;
+  let expireLostAck = false;
+  let dropRebindAck = false;
+  let lostAckZeroRem = false;
+  const origLostLead = lostAckStore.leadership.bind(lostAckStore);
+  lostAckStore.leadership = async () => {
+    const base = await origLostLead();
+    return lostAckZeroRem ? { ...base, hostLeaseRemainingMs: 0 } : base;
+  };
+  const origLostRenew = lostAckStore.renewHost.bind(lostAckStore);
+  lostAckStore.renewHost = async (token, ttl) => {
+    if (expireLostAck) {
+      expireLostAck = false;
+      throw new StageConflictError("host activation lease has expired");
+    }
+    return origLostRenew(token, ttl);
+  };
+  const origLostBind = lostAckStore.bindHost.bind(lostAckStore);
+  lostAckStore.bindHost = async (req) => {
+    const res = await origLostBind(req);
+    if (dropRebindAck && req.allowExpiredTakeover) {
+      dropRebindAck = false;
+      throw new Error("simulated lost HTTP ACK after commit");
+    }
+    return res;
+  };
+  const lostAckRuntime = new ReplicaRuntime(lostAckStore, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await lostAckRuntime.start(500);
+  try {
+    lostAckRuntime.open(lostAckRuntime.ownerToken!);
+    lostAckZeroRem = true;
+    expireLostAck = true;
+    await assert.rejects(() => lostAckRuntime.check(true), /host activation lease has expired/);
+    lostAckZeroRem = false;
+    lostAckStore.nowMs = ((lostAckStore.info.activation as any)?.leaseExpiresUnixMs ?? lostAckStore.nowMs) + 10;
+    dropRebindAck = true;
+    await assert.rejects(() => lostAckRuntime.check(true), /simulated lost HTTP ACK/);
+    assert.equal(lostAckRuntime.isRetired, false);
+    // Next tick sees server activation with our own pendingBinding.hostInstanceId -> must reconcile idempotently!
+    await lostAckRuntime.check(true);
+    assert.equal(lostAckRuntime.isRetired, false);
+    assert.ok(lostAckRuntime.ownerToken);
+  } finally {
+    await lostAckRuntime.stop().catch(() => {});
+  }
+
+  // 3. Another host replaces expired activation before Tick 2 -> must retire AND notify even though before === undefined!
+  const stolenStore = new LeaseMockStore();
+  stolenStore.info.activation = undefined;
+  let expireStolen = false;
+  let stolenZeroRem = false;
+  const origStolenLead = stolenStore.leadership.bind(stolenStore);
+  stolenStore.leadership = async () => {
+    const base = await origStolenLead();
+    return stolenZeroRem ? { ...base, hostLeaseRemainingMs: 0 } : base;
+  };
+  const origStolenRenew = stolenStore.renewHost.bind(stolenStore);
+  stolenStore.renewHost = async (token, ttl) => {
+    if (expireStolen) {
+      expireStolen = false;
+      throw new StageConflictError("host activation lease has expired");
+    }
+    return origStolenRenew(token, ttl);
+  };
+  const stolenRuntime = new ReplicaRuntime(stolenStore, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await stolenRuntime.start(500);
+  try {
+    stolenRuntime.open(stolenRuntime.ownerToken!);
+    const retiredEvents: boolean[] = [];
+    const off = stolenRuntime.onChange(() => { retiredEvents.push(stolenRuntime.isRetired); });
+    stolenZeroRem = true;
+    expireStolen = true;
+    await assert.rejects(() => stolenRuntime.check(true), /host activation lease has expired/);
+    assert.deepEqual(retiredEvents, [false]);
+    // Another host takes over activationIndex 2 -> 99
+    stolenZeroRem = false;
+    stolenStore.info.activation = {
+      ...stolenStore.info.activation!,
+      hostInstanceId: "other-host",
+      activationIndex: 99,
+      leaseExpiresUnixMs: stolenStore.nowMs + 60_000,
+    };
+    await assert.rejects(() => stolenRuntime.check(true), /another host replaced expired activation/);
+    off();
+    assert.equal(stolenRuntime.isRetired, true);
+    assert.deepEqual(retiredEvents, [false, true], "retirement on Tick 2 must emit onChange even when before token is undefined");
+  } finally {
+    await stolenRuntime.stop().catch(() => {});
+  }
+
+  // 4. "stale execution token" STILL permanently retires immediately even when autoRebindOnLeaseExpiry === true
+  const staleStore = new LeaseMockStore();
+  staleStore.info.activation = undefined;
+  const staleRuntime = new ReplicaRuntime(staleStore, 3000, {
+    leaseTtlMs: 5_000,
+    leaseRenewIntervalMs: 50,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await staleRuntime.start(500);
+  try {
+    staleRuntime.open(staleRuntime.ownerToken!);
+    staleStore.failNextRenewWith409 = true;
+    await new Promise((r) => setTimeout(r, 70));
+    await assert.rejects(() => staleRuntime.check(true), /stale execution token/);
+    assert.equal(staleRuntime.isRetired, true);
+  } finally {
+    await staleRuntime.stop().catch(() => {});
+  }
+
+  // 5. Leadership (term, index) change before Tick 2 clears expiredLeaseRebind and performs normal new-term bind
+  const newTermStore = new LeaseMockStore();
+  newTermStore.info.activation = undefined;
+  let expireNewTerm = false;
+  let newTermZeroRem = false;
+  const origNewTermLead = newTermStore.leadership.bind(newTermStore);
+  newTermStore.leadership = async () => {
+    const base = await origNewTermLead();
+    return newTermZeroRem ? { ...base, hostLeaseRemainingMs: 0 } : base;
+  };
+  const origNewTermRenew = newTermStore.renewHost.bind(newTermStore);
+  newTermStore.renewHost = async (token, ttl) => {
+    if (expireNewTerm) {
+      expireNewTerm = false;
+      throw new StageConflictError("host activation lease has expired");
+    }
+    return origNewTermRenew(token, ttl);
+  };
+  const newTermRuntime = new ReplicaRuntime(newTermStore, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await newTermRuntime.start(500);
+  try {
+    newTermRuntime.open(newTermRuntime.ownerToken!);
+    newTermZeroRem = true;
+    expireNewTerm = true;
+    await assert.rejects(() => newTermRuntime.check(true), /host activation lease has expired/);
+    // Simulate new Raft term where old activation is retired
+    newTermZeroRem = false;
+    newTermStore.info.term = 2;
+    newTermStore.info.index = 50;
+    newTermStore.info.activation = {
+      ...newTermStore.info.activation!,
+      activationIndex: 49,
+      retired: true,
+    };
+    await newTermRuntime.check(true);
+    assert.equal(newTermRuntime.isRetired, false);
+    assert.ok(newTermRuntime.ownerToken);
+    const bindReq = newTermStore.bindRequests.at(-1)!;
+    assert.equal(bindReq.term, 2);
+    assert.equal(bindReq.expectedActivationIndex, undefined, "new term must not send stale expectedActivationIndex");
+    assert.equal(bindReq.allowExpiredTakeover, undefined);
+  } finally {
+    await newTermRuntime.stop().catch(() => {});
+  }
+
+  // 6. Another host replaces expired activation AND retires before Tick 2 -> must still permanently retire
+  const retiredTakeoverStore = new LeaseMockStore();
+  retiredTakeoverStore.info.activation = undefined;
+  let expireRetiredTakeover = false;
+  let retiredTakeoverZeroRem = false;
+  const origRetiredLead = retiredTakeoverStore.leadership.bind(retiredTakeoverStore);
+  retiredTakeoverStore.leadership = async () => {
+    const base = await origRetiredLead();
+    return retiredTakeoverZeroRem ? { ...base, hostLeaseRemainingMs: 0 } : base;
+  };
+  const origRetiredRenew = retiredTakeoverStore.renewHost.bind(retiredTakeoverStore);
+  retiredTakeoverStore.renewHost = async (token, ttl) => {
+    if (expireRetiredTakeover) {
+      expireRetiredTakeover = false;
+      throw new StageConflictError("host activation lease has expired");
+    }
+    return origRetiredRenew(token, ttl);
+  };
+  const retiredTakeoverRuntime = new ReplicaRuntime(retiredTakeoverStore, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await retiredTakeoverRuntime.start(500);
+  try {
+    retiredTakeoverRuntime.open(retiredTakeoverRuntime.ownerToken!);
+    const bindsBefore = retiredTakeoverStore.bindRequests.length;
+    retiredTakeoverZeroRem = true;
+    expireRetiredTakeover = true;
+    await assert.rejects(() => retiredTakeoverRuntime.check(true), /host activation lease has expired/);
+    // Host B takes over (2 -> 5) and exits cleanly (retired: true) in the same (term, leadershipIndex)
+    retiredTakeoverZeroRem = false;
+    retiredTakeoverStore.info.activation = {
+      ...retiredTakeoverStore.info.activation!,
+      hostInstanceId: "host-B",
+      activationIndex: 5,
+      retired: true,
+    };
+    await assert.rejects(() => retiredTakeoverRuntime.check(true), /another host replaced expired activation/);
+    assert.equal(retiredTakeoverRuntime.isRetired, true);
+    assert.equal(
+      retiredTakeoverStore.bindRequests.length,
+      bindsBefore,
+      "must not issue an unguarded bindHost after another host took over and retired",
+    );
+  } finally {
+    await retiredTakeoverRuntime.stop().catch(() => {});
+  }
+});
+
+test("ReplicaRuntime refreshes leaseDeadlineMonoMs from leadership BEFORE shouldRenew and transient grace", async () => {
+  // Expired lease fail-closed: server confirms hostLeaseRemainingMs === 0 and renewHost fails transiently -> must fail closed immediately
+  const failClosedStore = new LeaseMockStore();
+  failClosedStore.info.activation = undefined;
+  let remainingOverride: number | undefined;
+  let failNextRenewTransient = false;
+  const origLead = failClosedStore.leadership.bind(failClosedStore);
+  failClosedStore.leadership = async () => {
+    const base = await origLead();
+    return remainingOverride !== undefined ? { ...base, hostLeaseRemainingMs: remainingOverride } : base;
+  };
+  const origRenew = failClosedStore.renewHost.bind(failClosedStore);
+  failClosedStore.renewHost = async (token, ttl) => {
+    if (failNextRenewTransient) {
+      failNextRenewTransient = false;
+      throw new Error("HTTP 503 transient outage");
+    }
+    return origRenew(token, ttl);
+  };
+  const runtimeA = new ReplicaRuntime(failClosedStore, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+    transientPollFailureLimit: 3,
+    autoRebindOnLeaseExpiry: true,
+  });
+  await runtimeA.start(500);
+  try {
+    runtimeA.open(runtimeA.ownerToken!);
+    assert.equal(runtimeA.executable, true);
+    remainingOverride = 0;
+    failNextRenewTransient = true;
+    await assert.rejects(() => runtimeA.check(true), /HTTP 503 transient outage/);
+    assert.equal(
+      runtimeA.executable,
+      false,
+      "server-confirmed expired lease (hostLeaseRemainingMs=0) + failed renew MUST fail closed without transient grace",
+    );
+  } finally {
+    await runtimeA.stop().catch(() => {});
+  }
+
+  // Proactive renewal: server reports hostLeaseRemainingMs within safetyMarginMs (400ms <= 1000ms) -> must renew on the same tick
+  const proactiveStore = new LeaseMockStore();
+  proactiveStore.info.activation = undefined;
+  let nearExpiryRemaining: number | undefined;
+  const origProactiveLead = proactiveStore.leadership.bind(proactiveStore);
+  proactiveStore.leadership = async () => {
+    const base = await origProactiveLead();
+    return nearExpiryRemaining !== undefined ? { ...base, hostLeaseRemainingMs: nearExpiryRemaining } : base;
+  };
+  const runtimeB = new ReplicaRuntime(proactiveStore, 3000, {
+    leaseTtlMs: 60_000,
+    leaseRenewIntervalMs: 20_000,
+  });
+  await runtimeB.start(500);
+  try {
+    runtimeB.open(runtimeB.ownerToken!);
+    const renewsBefore = proactiveStore.renewCalls;
+    nearExpiryRemaining = 400;
+    await runtimeB.check(true);
+    assert.equal(
+      proactiveStore.renewCalls,
+      renewsBefore + 1,
+      "must proactively renew on the same tick when server reports hostLeaseRemainingMs <= safetyMarginMs",
+    );
+    assert.equal(runtimeB.executable, true);
+  } finally {
+    await runtimeB.stop().catch(() => {});
   }
 });

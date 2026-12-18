@@ -69,13 +69,13 @@ export function createGatewayServer(options: GatewayServerOptions = {}): Gateway
     options.mcpSessionIdleTtlMs !== undefined ? { sessionIdleTtlMs: options.mcpSessionIdleTtlMs } : {},
   );
 
-  const server = createServer(async (request: IncomingMessage, response: ServerResponse) => {
+  const requestListener = async (request: IncomingMessage, response: ServerResponse) => {
     const hasBearerToken = Boolean(options.bearerToken);
     const corsOrigin = resolveCorsOrigin(request, options.corsOrigin, { hasBearerToken });
     const corsHeaders = buildCorsHeaders(corsOrigin);
 
     const send = (status: number, value: unknown, extraHeaders?: Record<string, string>) => {
-      if (response.destroyed || response.writableEnded) return;
+      if (response.destroyed || response.writableEnded || response.headersSent) return;
       response.writeHead(status, { "content-type": "application/json", ...corsHeaders, ...extraHeaders });
       response.end(JSON.stringify(value));
     };
@@ -100,8 +100,10 @@ export function createGatewayServer(options: GatewayServerOptions = {}): Gateway
     }
 
     if (request.method === "OPTIONS") {
-      response.writeHead(204, corsHeaders);
-      response.end();
+      if (!response.destroyed && !response.writableEnded && !response.headersSent) {
+        response.writeHead(204, corsHeaders);
+        response.end();
+      }
       return;
     }
 
@@ -163,10 +165,47 @@ export function createGatewayServer(options: GatewayServerOptions = {}): Gateway
 
       send(404, { error: "not_found" });
     } catch (error) {
+      if (response.headersSent) {
+        try {
+          console.error(error);
+        } catch {
+          // Ignore console error failure.
+        }
+        if (!response.destroyed && !response.writableEnded) {
+          response.destroy();
+        }
+        return;
+      }
       if (error instanceof RequestBodyTooLargeError) send(413, { error: "request_too_large" });
       else if (error instanceof NodeHttpError) send(error.status, error.body);
       else send(409, { error: error instanceof Error ? error.message : String(error) });
     }
+  };
+
+  const server = createServer((request: IncomingMessage, response: ServerResponse) => {
+    void requestListener(request, response).catch((err) => {
+      try {
+        console.error(err);
+      } catch {
+        // Ignore console error failure.
+      }
+      try {
+        if (!response.destroyed && !response.writableEnded) {
+          if (!response.headersSent) {
+            response.writeHead(500, { "content-type": "application/json" });
+            response.end(JSON.stringify({ error: "internal_server_error" }));
+          } else {
+            response.destroy();
+          }
+        }
+      } catch {
+        try {
+          if (!response.destroyed) response.destroy();
+        } catch {
+          // Ignore final destroy failure.
+        }
+      }
+    });
   });
 
   return {

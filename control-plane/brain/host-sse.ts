@@ -6,9 +6,18 @@ import type { BrainRecoveryView } from "./http-stage-store.ts";
 import { StageConflictError } from "./stage-store.ts";
 
 const MAX_PENDING_EVENT_BYTES = 1 << 20;
+export const MAX_SNAPSHOT_FRAME_BYTES = 32 << 20;
+export const MAX_TOTAL_SNAPSHOT_INFLIGHT_BYTES = 64 << 20;
+const DEFAULT_SNAPSHOT_DRAIN_TIMEOUT_MS = 15_000;
 const MAX_FORMAL_DEDUP_ENTRIES = 4096;
 export const MAX_SSE_SUBSCRIBERS = 64;
 export const MAX_SESSION_SSE_SUBSCRIBERS = 8;
+
+export interface HostSseControllerOptions {
+  maxSnapshotFrameBytes?: number;
+  maxTotalSnapshotInflightBytes?: number;
+  snapshotDrainTimeoutMs?: number;
+}
 
 export interface HostSseHost {
   readonly options: {
@@ -55,8 +64,26 @@ export interface HostSseController {
   }): Promise<void>;
 }
 
-export function createHostSseController(host: HostSseHost): HostSseController {
+export function createHostSseController(
+  host: HostSseHost,
+  options: HostSseControllerOptions = {},
+): HostSseController {
+  const maxSnapshotFrameBytes =
+    typeof options.maxSnapshotFrameBytes === "number" && Number.isFinite(options.maxSnapshotFrameBytes) && options.maxSnapshotFrameBytes >= 1
+      ? Math.floor(options.maxSnapshotFrameBytes)
+      : MAX_SNAPSHOT_FRAME_BYTES;
+  const maxTotalSnapshotInflightBytes =
+    typeof options.maxTotalSnapshotInflightBytes === "number" &&
+    Number.isFinite(options.maxTotalSnapshotInflightBytes) &&
+    options.maxTotalSnapshotInflightBytes >= 1
+      ? Math.floor(options.maxTotalSnapshotInflightBytes)
+      : MAX_TOTAL_SNAPSHOT_INFLIGHT_BYTES;
+  const snapshotDrainTimeoutMs =
+    typeof options.snapshotDrainTimeoutMs === "number" && Number.isFinite(options.snapshotDrainTimeoutMs) && options.snapshotDrainTimeoutMs >= 1
+      ? Math.floor(options.snapshotDrainTimeoutMs)
+      : DEFAULT_SNAPSHOT_DRAIN_TIMEOUT_MS;
   let totalSseSubscribers = 0;
+  let totalSnapshotInflightBytes = 0;
   const sessionSseSubscribers = new Map<string, number>();
 
   const acquireSseSlot = (sessionId?: string): (() => void) | null => {
@@ -100,24 +127,33 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       send(429, { error: "too_many_sse_subscribers", message: "Too many concurrent SSE subscribers" });
       return;
     }
-    response.writeHead(200, {
-      "content-type": "text/event-stream",
-      "cache-control": "no-cache",
-      ...(watchSessions ? { connection: "keep-alive" } : {}),
-      ...corsHeaders,
-    });
     let off = () => {};
     let closed = false;
     const closeGlobalStream = () => {
       if (closed) return;
       closed = true;
       response.off?.("close", closeGlobalStream);
-      response.off?.("error", closeGlobalStream);
       request.off?.("aborted", closeGlobalStream);
       request.socket?.off?.("close", closeGlobalStream);
       off();
       releaseSseSlot();
     };
+    const onGlobalResponseError = () => {
+      closeGlobalStream();
+    };
+    // Retain a persistent error listener on the ServerResponse so late EPIPE/ECONNRESET
+    // after request.aborted or a first error can never surface as ERR_UNHANDLED_ERROR.
+    if (typeof response.on === "function") {
+      response.on("error", onGlobalResponseError);
+    } else {
+      response.once?.("error", onGlobalResponseError);
+    }
+    response.writeHead(200, {
+      "content-type": "text/event-stream",
+      "cache-control": "no-cache",
+      ...(watchSessions ? { connection: "keep-alive" } : {}),
+      ...corsHeaders,
+    });
     const writeEvent = (event: unknown) => {
       if (closed || response.destroyed) return;
       const frame = `data: ${JSON.stringify(event)}\n\n`;
@@ -129,7 +165,12 @@ export function createHostSseController(host: HostSseHost): HostSseController {
         response.destroy();
         return;
       }
-      response.write(frame);
+      try {
+        response.write(frame);
+      } catch {
+        closeGlobalStream();
+        if (!response.destroyed) response.destroy();
+      }
     };
     if (watchSessions) {
       off = host.onEvent((rawEvent: unknown) => {
@@ -147,7 +188,6 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       off = host.onEvent(writeEvent);
     }
     response.once("close", closeGlobalStream);
-    response.once("error", closeGlobalStream);
     request.once("aborted", closeGlobalStream);
     request.socket?.once("close", closeGlobalStream);
     if (response.destroyed || request.destroyed) {
@@ -213,16 +253,42 @@ export function createHostSseController(host: HostSseHost): HostSseController {
     const translator = createAgUiEventTranslator(id);
     let compactRefreshChain = Promise.resolve();
 
+    const closeWaiters = new Set<() => void>();
+
     const closeStream = () => {
       if (closed) return;
       closed = true;
       response.off?.("close", closeStream);
-      response.off?.("error", closeStream);
       request.off?.("aborted", closeStream);
       request.socket?.off?.("close", closeStream);
       off();
       releaseSubscriber();
       releaseSseSlot();
+      for (const waiter of [...closeWaiters]) {
+        try {
+          waiter();
+        } catch {
+          // Ignore waiter cleanup errors.
+        }
+      }
+      closeWaiters.clear();
+    };
+    const onSessionResponseError = () => {
+      closeStream();
+    };
+    // Persistent error listener (never detached) prevents late socket errors from crashing Node.
+    if (typeof response.on === "function") {
+      response.on("error", onSessionResponseError);
+    } else {
+      response.once?.("error", onSessionResponseError);
+    }
+
+    const reportErrorSafe = (err: unknown) => {
+      try {
+        host.options.onError?.(err);
+      } catch {
+        // Never allow error reporter failure to crash the stream lifecycle.
+      }
     };
 
     const writeFrame = (payload: unknown) => {
@@ -233,7 +299,106 @@ export function createHostSseController(host: HostSseHost): HostSseController {
         response.destroy();
         return;
       }
-      response.write(frame);
+      try {
+        response.write(frame);
+      } catch {
+        closeStream();
+        if (!response.destroyed) response.destroy();
+      }
+    };
+
+    const writeSnapshotFrame = async (
+      frame: string,
+      frameBytes: number,
+      preHeaderChecked: boolean,
+    ): Promise<boolean> => {
+      if (closed || response.destroyed) return false;
+      if (!preHeaderChecked) {
+        if (frameBytes > maxSnapshotFrameBytes) {
+          reportErrorSafe(
+            new Error(
+              `Session ${id} SSE snapshot (${frameBytes} bytes) exceeded max snapshot limit (${maxSnapshotFrameBytes} bytes)`,
+            ),
+          );
+          closeStream();
+          if (!response.destroyed) response.destroy();
+          return false;
+        }
+        if (
+          response.writableLength > MAX_PENDING_EVENT_BYTES ||
+          totalSnapshotInflightBytes + frameBytes > maxTotalSnapshotInflightBytes
+        ) {
+          closeStream();
+          if (!response.destroyed) response.destroy();
+          return false;
+        }
+      }
+      totalSnapshotInflightBytes += frameBytes;
+      let budgetReleased = false;
+      const releaseBudget = () => {
+        if (budgetReleased) return;
+        budgetReleased = true;
+        totalSnapshotInflightBytes = Math.max(0, totalSnapshotInflightBytes - frameBytes);
+      };
+
+      let writeDone = false;
+      let writeErr: Error | null = null;
+      let settleWait: ((ok: boolean) => void) | undefined;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      const onClose = () => {
+        settleWait?.(false);
+      };
+      const onWritten = (err?: Error | null) => {
+        writeDone = true;
+        writeErr = err ?? null;
+        if (writeErr) {
+          closeStream();
+          if (!response.destroyed) response.destroy();
+          settleWait?.(false);
+          return;
+        }
+        settleWait?.(!closed && !response.destroyed);
+      };
+      closeWaiters.add(onClose);
+      try {
+        try {
+          response.write(frame, onWritten);
+        } catch {
+          closeStream();
+          if (!response.destroyed) response.destroy();
+          return false;
+        }
+        if (closed || response.destroyed) {
+          return false;
+        }
+        if (writeDone) {
+          return !writeErr && !closed && !response.destroyed;
+        }
+        return await new Promise<boolean>((resolveWrite) => {
+          let settled = false;
+          settleWait = (ok: boolean) => {
+            if (settled) return;
+            settled = true;
+            resolveWrite(ok);
+          };
+          timer = setTimeout(() => {
+            closeStream();
+            if (!response.destroyed) response.destroy();
+            settleWait?.(false);
+          }, snapshotDrainTimeoutMs);
+          timer.unref?.();
+          if (closed || response.destroyed) {
+            settleWait(false);
+          } else if (writeDone) {
+            settleWait(!writeErr);
+          }
+        });
+      } finally {
+        if (timer !== undefined) clearTimeout(timer);
+        closeWaiters.delete(onClose);
+        settleWait = undefined;
+        releaseBudget();
+      }
     };
 
     const writeDeletedFrame = () => {
@@ -346,23 +511,25 @@ export function createHostSseController(host: HostSseHost): HostSseController {
             lastSequence = Math.max(lastSequence, freshCaptured.viewStamp.runtimeSeq);
             formal.clear();
             recordFormalStages(freshView.stages);
-            if (format === "raw") {
-              writeFrame({ type: "brain_reset", sessionId: id, leadership: activationId, view: freshView, runtime: freshCaptured.runtime });
-            } else {
-              writeFrame(buildAgUiStateSnapshot(id, freshView, freshCaptured, activationId));
+            const compactedPayload =
+              format === "raw"
+                ? { type: "brain_reset", sessionId: id, leadership: activationId, view: freshView, runtime: freshCaptured.runtime }
+                : buildAgUiStateSnapshot(id, freshView, freshCaptured, activationId);
+            const compactedFrame = `data: ${JSON.stringify(compactedPayload)}\n\n`;
+            const written = await writeSnapshotFrame(compactedFrame, Buffer.byteLength(compactedFrame), false);
+            if (!written || closed || response.destroyed || activationId !== host.runtime.activationId) return;
+            refreshed = true;
+            ready = true;
+            while (ready && buffered.length > 0 && !closed && !response.destroyed) {
+              deliver(buffered.shift());
             }
-            if (!closed && !response.destroyed) refreshed = true;
           } catch (err) {
-            host.options.onError?.(err);
+            refreshed = false;
+            reportErrorSafe(err);
           } finally {
-            if (refreshed && !closed && !response.destroyed) {
-              ready = true;
-              while (ready && buffered.length > 0 && !closed && !response.destroyed) {
-                deliver(buffered.shift());
-              }
-            } else if (!closed && !response.destroyed) {
+            if (!refreshed && !closed) {
               closeStream();
-              if (!response.writableEnded) response.end();
+              if (!response.destroyed && !response.writableEnded) response.end();
             }
           }
         });
@@ -389,14 +556,17 @@ export function createHostSseController(host: HostSseHost): HostSseController {
         // so background cross-session traffic cannot evict active-session events from the 4096 buffer.
         if (!ev || typeof ev !== "object") return;
         if (ev.sessionId !== id && !(ev.type === "host_error" && !ev.sessionId)) return;
+        if (buffered.length >= 4096) {
+          closeStream();
+          if (!response.destroyed) response.destroy();
+          return;
+        }
         buffered.push(ev);
-        if (buffered.length > 4096) buffered.shift();
         return;
       }
       deliver(ev);
     });
     response.once("close", closeStream);
-    response.once("error", closeStream);
     request.once("aborted", closeStream);
     request.socket?.once("close", closeStream);
     if (response.destroyed || request.destroyed) {
@@ -422,16 +592,48 @@ export function createHostSseController(host: HostSseHost): HostSseController {
       // Cut off buffered pre-snapshot streaming deltas using the shared per-session sequence clock.
       lastSequence = captured.viewStamp.runtimeSeq;
       recordFormalStages(view.stages);
+      const snapshotPayload =
+        format === "raw"
+          ? { type: "brain_reset", sessionId: id, leadership: activationId, view, runtime: captured.runtime }
+          : buildAgUiStateSnapshot(id, view, captured, activationId);
+      const snapshotFrame = `data: ${JSON.stringify(snapshotPayload)}\n\n`;
+      const snapshotBytes = Buffer.byteLength(snapshotFrame);
+      if (snapshotBytes > maxSnapshotFrameBytes) {
+        reportErrorSafe(
+          new Error(
+            `Session ${id} SSE snapshot (${snapshotBytes} bytes) exceeded max snapshot limit (${maxSnapshotFrameBytes} bytes)`,
+          ),
+        );
+        closeStream();
+        send(413, {
+          error: "session_snapshot_too_large",
+          message: `Session snapshot (${snapshotBytes} bytes) exceeds maximum SSE snapshot size (${maxSnapshotFrameBytes} bytes)`,
+        });
+        return;
+      }
+      if (totalSnapshotInflightBytes + snapshotBytes > maxTotalSnapshotInflightBytes) {
+        closeStream();
+        send(503, {
+          error: "snapshot_memory_budget_exceeded",
+          message: "Too many concurrent large SSE snapshots in flight; retry shortly",
+        });
+        return;
+      }
       response.writeHead(200, {
         "content-type": "text/event-stream",
         "cache-control": "no-cache",
         connection: "keep-alive",
         ...corsHeaders,
       });
-      if (format === "raw") {
-        writeFrame({ type: "brain_reset", sessionId: id, leadership: activationId, view, runtime: captured.runtime });
-      } else {
-        writeFrame(buildAgUiStateSnapshot(id, view, captured, activationId));
+      const written = await writeSnapshotFrame(snapshotFrame, snapshotBytes, true);
+      if (!written || closed || response.destroyed) {
+        closeStream();
+        return;
+      }
+      if (activationId !== host.runtime.activationId) {
+        closeStream();
+        if (!response.writableEnded) response.end();
+        return;
       }
       ready = true;
       while (ready && buffered.length > 0 && !closed && !response.destroyed) {

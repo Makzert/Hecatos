@@ -5,10 +5,18 @@ import { homedir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { HttpStageStore } from "./http-stage-store.ts";
 
+export interface EmbeddedBrainExitInfo {
+  code: number | null;
+  signal: NodeJS.Signals | null;
+  stderr: string;
+}
+
 export interface EmbeddedBrainOptions {
   stateDir: string;
   startupTimeoutMs?: number;
   binaryPath?: string;
+  /** Invoked if the embedded brain-service process exits unexpectedly after startup. */
+  onUnexpectedExit?: (info: EmbeddedBrainExitInfo) => void;
 }
 
 export interface EmbeddedBrainHandle {
@@ -176,8 +184,15 @@ export async function startEmbeddedBrain(options: EmbeddedBrainOptions): Promise
     stderrBuf = (stderrBuf + chunk.toString("utf8")).slice(-8192);
   });
 
+  let closing = false;
+  let onChildExit: ((code: number | null, signal: NodeJS.Signals | null) => void) | undefined;
   let closePromise: Promise<void> | undefined;
   const close = (): Promise<void> => {
+    closing = true;
+    if (onChildExit) {
+      child.off("exit", onChildExit);
+      onChildExit = undefined;
+    }
     if (closePromise) return closePromise;
     closePromise = (async () => {
       process.off("exit", onParentExit);
@@ -243,15 +258,34 @@ export async function startEmbeddedBrain(options: EmbeddedBrainOptions): Promise
     const store = new HttpStageStore({ baseUrl: ready.httpUrl, bearerToken: token, timeoutMs: 10_000 });
     while (Date.now() < deadline) {
       if (child.exitCode !== null || child.signalCode !== null) {
-        throw new Error(`embedded brain-service exited before leader ready${stderrBuf ? `\n${stderrBuf.trim()}` : ""}`);
+        throw new Error(
+          `embedded brain-service exited before leader ready (code=${child.exitCode}, signal=${child.signalCode})${stderrBuf ? `\n${stderrBuf.trim()}` : ""}`,
+        );
       }
+      let info: Awaited<ReturnType<HttpStageStore["leadership"]>> | undefined;
       try {
-        const info = await store.leadership();
-        if (info.role === "leader" && info.ready === true) {
-          return { store, httpUrl: ready.httpUrl, raftAddress: ready.raftAddress, pid: child.pid, close };
+        info = await store.leadership();
+      } catch (err) {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          const detail = err instanceof Error ? `: ${err.message}` : "";
+          throw new Error(
+            `embedded brain-service exited before leader ready (code=${child.exitCode}, signal=${child.signalCode})${detail}${stderrBuf ? `\n${stderrBuf.trim()}` : ""}`,
+          );
         }
-      } catch {
         // Retry until deadline.
+      }
+      if (info && info.role === "leader" && info.ready === true) {
+        if (child.exitCode !== null || child.signalCode !== null) {
+          throw new Error(
+            `embedded brain-service exited during startup readiness check (code=${child.exitCode}, signal=${child.signalCode})${stderrBuf ? `\n${stderrBuf.trim()}` : ""}`,
+          );
+        }
+        onChildExit = (code, signal) => {
+          if (closing) return;
+          options.onUnexpectedExit?.({ code, signal, stderr: stderrBuf.trim() });
+        };
+        child.once("exit", onChildExit);
+        return { store, httpUrl: ready.httpUrl, raftAddress: ready.raftAddress, pid: child.pid, close };
       }
       await new Promise((r) => setTimeout(r, 25));
     }

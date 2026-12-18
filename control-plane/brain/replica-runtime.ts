@@ -10,6 +10,12 @@ export interface ReplicaRuntimeOptions {
   leaseRenewIntervalMs?: number;
   takeoverPollIntervalMs?: number;
   transientPollFailureLimit?: number;
+  /**
+   * When true, if this host's own lease expires (409 "host activation lease has expired")
+   * without another host replacing it, cleanly tear down the old incarnation and re-bind
+   * with a fresh hostInstanceId/fenceToken via expectedActivationIndex + allowExpiredTakeover.
+   */
+  autoRebindOnLeaseExpiry?: boolean;
 }
 
 const DEFAULT_HOST_LEASE_TTL_MS = 15_000;
@@ -49,9 +55,10 @@ export class ReplicaRuntime {
   private bindNonce = randomBytes(32).toString("hex");
   private activation?: HostActivation;
   private pendingBinding?: HostActivationRequest;
+  private expiredLeaseRebind?: { activationIndex: number; term: number; leadershipIndex: number };
   private readyToken?: string;
   private checkedAt = 0;
-  private lastRenewedAt = 0;
+  private lastRenewedMonoMs = 0;
   private consecutivePollFailures = 0;
   private leaseDeadlineMonoMs?: number;
   private timer?: ReturnType<typeof setInterval>;
@@ -84,6 +91,7 @@ export class ReplicaRuntime {
     return `${clusterId}:${term}:${activationIndex}`;
   }
   get observedRemoteLeader(): boolean { return this._observedRemoteLeader; }
+  get isRetired(): boolean { return this.retired; }
   get executable(): boolean {
     return !this.stopped && !this.retired && this.leadership?.role === "leader" && !this.leadership.retiring && !!this.readyToken
       && this.readyToken === this.ownerToken && Date.now() - this.checkedAt < this.validityMs;
@@ -247,6 +255,7 @@ export class ReplicaRuntime {
   private async checkNow(): Promise<void> {
     if (this.stopped || this.retired) return;
     const before = this.ownerToken;
+    const wasRetired = this.retired;
     const prevLeadership = this.leadership;
     const wasLeader = prevLeadership?.role === "leader";
     const wasRetiring = prevLeadership?.retiring;
@@ -268,75 +277,133 @@ export class ReplicaRuntime {
         const prior = this.activation;
         const scope = prior ?? this.pendingBinding;
         if (scope && (info.term !== scope.term || info.index !== scope.leadershipIndex)) {
-          this.close(); this.activation = undefined; this.pendingBinding = undefined;
+          this.close(); this.activation = undefined; this.pendingBinding = undefined; this.expiredLeaseRebind = undefined;
           this.hostInstanceId = randomUUID(); this.bindNonce = randomBytes(32).toString("hex");
           // A replacement CAS belongs to its original leadership. An unknown
           // old-period bind cannot be reused or retried into this new period.
           this.replacementUsed = true;
         } else if (prior && (info.activation?.activationIndex !== prior.activationIndex || info.activation?.retired)) {
-          this.close(); this.retired = true; this.activation = undefined;
+          this.close(); this.retired = true; this.activation = undefined; this.expiredLeaseRebind = undefined;
         }
-        let leaseUpdatedFromActivation = false;
+        if (
+          this.expiredLeaseRebind &&
+          (info.term !== this.expiredLeaseRebind.term || info.index !== this.expiredLeaseRebind.leadershipIndex)
+        ) {
+          this.expiredLeaseRebind = undefined;
+          this.pendingBinding = undefined;
+          this.hostInstanceId = randomUUID();
+          this.bindNonce = randomBytes(32).toString("hex");
+        }
         if (!this.activation && !this.retired) {
-          const replace = !this.replacementUsed ? this.options.replaceActivationIndex : undefined;
-          const request = this.pendingBinding ?? {
-            clusterId: info.clusterId,
-            replicaId: info.replicaId,
-            hostInstanceId: this.hostInstanceId,
-            leadershipIndex: info.index,
-            term: info.term,
-            bindNonce: this.bindNonce,
-            ...(replace === undefined ? {} : { expectedActivationIndex: replace }),
-            ...(this.options.leaseTtlMs !== undefined ? { leaseTtlMs: this.options.leaseTtlMs } : {}),
-          };
-          this.pendingBinding = request;
           let activationReqStartedMono = performance.now();
           let activationRefInfo: BrainLeadership = info;
-          try {
-            const bindStartedMono = performance.now();
-            activationReqStartedMono = bindStartedMono;
-            this.activation = await this.store.bindHost(request);
-            this.pendingBinding = undefined;
-            this.replacementUsed = true;
-            this.lastRenewedAt = Date.now();
-          } catch (bindErr) {
-            if (bindErr instanceof StageConflictError) {
-              this.pendingBinding = undefined;
-            }
+          if (this.expiredLeaseRebind) {
+            const rebind = this.expiredLeaseRebind;
+            const pendingSameHost =
+              this.pendingBinding !== undefined &&
+              this.pendingBinding.term === info.term &&
+              this.pendingBinding.leadershipIndex === info.index &&
+              Boolean(info.activation && !info.activation.retired && info.activation.hostInstanceId === this.pendingBinding.hostInstanceId);
             if (
-              bindErr instanceof StageConflictError &&
-              replace === undefined &&
-              String(bindErr.message).includes("another host is bound")
+              !pendingSameHost &&
+              info.activation &&
+              info.activation.activationIndex !== rebind.activationIndex
             ) {
-              let targetInfo = info;
-              if (!targetInfo.activation || targetInfo.activation.retired || !targetInfo.activation.leaseExpiresUnixMs) {
-                targetInfo = await this.store.leadership();
+              this.close();
+              this.retired = true;
+              this.pendingBinding = undefined;
+              this.expiredLeaseRebind = undefined;
+              throw new StageConflictError("another host replaced expired activation");
+            }
+            const request: HostActivationRequest = this.pendingBinding ?? {
+              clusterId: info.clusterId,
+              replicaId: info.replicaId,
+              hostInstanceId: this.hostInstanceId,
+              leadershipIndex: info.index,
+              term: info.term,
+              bindNonce: this.bindNonce,
+              ...(info.activation && info.activation.activationIndex === rebind.activationIndex
+                ? { expectedActivationIndex: rebind.activationIndex, allowExpiredTakeover: true }
+                : {}),
+              ...(this.options.leaseTtlMs !== undefined ? { leaseTtlMs: this.options.leaseTtlMs } : {}),
+            };
+            this.pendingBinding = request;
+            try {
+              const bindStartedMono = performance.now();
+              activationReqStartedMono = bindStartedMono;
+              this.activation = await this.store.bindHost(request);
+              this.pendingBinding = undefined;
+              this.expiredLeaseRebind = undefined;
+              this.replacementUsed = true;
+              this.lastRenewedMonoMs = bindStartedMono;
+            } catch (bindErr) {
+              if (bindErr instanceof StageConflictError) {
+                this.close();
+                this.retired = true;
+                this.pendingBinding = undefined;
+                this.expiredLeaseRebind = undefined;
+              }
+              throw bindErr;
+            }
+          } else {
+            const replace = !this.replacementUsed ? this.options.replaceActivationIndex : undefined;
+            const request = this.pendingBinding ?? {
+              clusterId: info.clusterId,
+              replicaId: info.replicaId,
+              hostInstanceId: this.hostInstanceId,
+              leadershipIndex: info.index,
+              term: info.term,
+              bindNonce: this.bindNonce,
+              ...(replace === undefined ? {} : { expectedActivationIndex: replace }),
+              ...(this.options.leaseTtlMs !== undefined ? { leaseTtlMs: this.options.leaseTtlMs } : {}),
+            };
+            this.pendingBinding = request;
+            try {
+              const bindStartedMono = performance.now();
+              activationReqStartedMono = bindStartedMono;
+              this.activation = await this.store.bindHost(request);
+              this.pendingBinding = undefined;
+              this.replacementUsed = true;
+              this.lastRenewedMonoMs = bindStartedMono;
+            } catch (bindErr) {
+              if (bindErr instanceof StageConflictError) {
+                this.pendingBinding = undefined;
               }
               if (
-                targetInfo.role === "leader" &&
-                targetInfo.ready !== false &&
-                !targetInfo.retiring &&
-                targetInfo.term === info.term &&
-                targetInfo.index === info.index &&
-                targetInfo.activation &&
-                !targetInfo.activation.retired &&
-                typeof targetInfo.activation.leaseExpiresUnixMs === "number" &&
-                targetInfo.activation.leaseExpiresUnixMs > 0
+                bindErr instanceof StageConflictError &&
+                replace === undefined &&
+                String(bindErr.message).includes("another host is bound")
               ) {
-                const taken = await this.tryExpiredLeaseTakeover(targetInfo);
-                if (!taken) {
+                let targetInfo = info;
+                if (!targetInfo.activation || targetInfo.activation.retired || !targetInfo.activation.leaseExpiresUnixMs) {
+                  targetInfo = await this.store.leadership();
+                }
+                if (
+                  targetInfo.role === "leader" &&
+                  targetInfo.ready !== false &&
+                  !targetInfo.retiring &&
+                  targetInfo.term === info.term &&
+                  targetInfo.index === info.index &&
+                  targetInfo.activation &&
+                  !targetInfo.activation.retired &&
+                  typeof targetInfo.activation.leaseExpiresUnixMs === "number" &&
+                  targetInfo.activation.leaseExpiresUnixMs > 0
+                ) {
+                  const taken = await this.tryExpiredLeaseTakeover(targetInfo);
+                  if (!taken) {
+                    throw bindErr;
+                  }
+                  this.activation = taken.activation;
+                  activationReqStartedMono = taken.reqStartedMono;
+                  activationRefInfo = taken.info;
+                  this.replacementUsed = true;
+                  this.lastRenewedMonoMs = taken.reqStartedMono;
+                } else {
                   throw bindErr;
                 }
-                this.activation = taken.activation;
-                activationReqStartedMono = taken.reqStartedMono;
-                activationRefInfo = taken.info;
-                this.replacementUsed = true;
-                this.lastRenewedAt = Date.now();
               } else {
                 throw bindErr;
               }
-            } else {
-              throw bindErr;
             }
           }
           const computedDeadline = computeLeaseDeadlineMonoMs(
@@ -347,7 +414,6 @@ export class ReplicaRuntime {
           );
           if (computedDeadline !== undefined) {
             this.leaseDeadlineMonoMs = computedDeadline;
-            leaseUpdatedFromActivation = true;
           } else {
             this.leaseDeadlineMonoMs = undefined;
           }
@@ -363,44 +429,10 @@ export class ReplicaRuntime {
               ...(this.activation.leaseExpiresUnixMs !== undefined ? { leaseExpiresUnixMs: this.activation.leaseExpiresUnixMs } : {}),
             },
           };
-        } else if (
-          this.activation &&
-          !this.retired &&
-          info.capabilities?.includes("host-lease-v1") &&
-          this.store.renewHost &&
-          this.activation.ownerToken
-        ) {
-          const renewIntervalMs = Math.max(50, this.options.leaseRenewIntervalMs ?? DEFAULT_HOST_LEASE_RENEW_INTERVAL_MS);
-          if (Date.now() - this.lastRenewedAt >= renewIntervalMs) {
-            try {
-              const renewStartedMono = performance.now();
-              const renewed = await this.store.renewHost(this.activation.ownerToken, this.options.leaseTtlMs);
-              this.activation = {
-                ...this.activation,
-                ...(renewed.leaseExpiresUnixMs !== undefined ? { leaseExpiresUnixMs: renewed.leaseExpiresUnixMs } : {}),
-              };
-              this.lastRenewedAt = Date.now();
-              const computedDeadline = computeLeaseDeadlineMonoMs(
-                renewStartedMono,
-                renewed,
-                info,
-                this.effectiveLeaseTtlMs,
-              );
-              if (computedDeadline !== undefined) {
-                this.leaseDeadlineMonoMs = computedDeadline;
-                leaseUpdatedFromActivation = true;
-              }
-            } catch (renewErr) {
-              if (renewErr instanceof StageConflictError) {
-                this.close();
-                this.retired = true;
-                this.activation = undefined;
-              }
-              throw renewErr;
-            }
-          }
-        }
-        if (!this.retired && this.activation && !leaseUpdatedFromActivation) {
+        } else if (this.activation && !this.retired) {
+          // Refresh leaseDeadlineMonoMs from server-reported leadership state BEFORE evaluating
+          // shouldRenew or calling renewHost, so near-expiry leases renew proactively on this tick
+          // and a transient renewHost failure on an expired lease fails closed immediately.
           if (typeof info.hostLeaseRemainingMs === "number" && Number.isFinite(info.hostLeaseRemainingMs)) {
             this.leaseDeadlineMonoMs = leadershipReqStartedMono + Math.max(0, info.hostLeaseRemainingMs);
           } else if (typeof info.activation?.leaseExpiresUnixMs === "number" && info.activation.leaseExpiresUnixMs > 0) {
@@ -410,12 +442,75 @@ export class ReplicaRuntime {
             const remaining = Math.max(0, info.activation.leaseExpiresUnixMs - nowRef);
             this.leaseDeadlineMonoMs = leadershipReqStartedMono + remaining;
           }
+          if (
+            info.capabilities?.includes("host-lease-v1") &&
+            this.store.renewHost &&
+            this.activation.ownerToken
+          ) {
+            const renewIntervalMs = Math.max(50, this.options.leaseRenewIntervalMs ?? DEFAULT_HOST_LEASE_RENEW_INTERVAL_MS);
+            const safetyMarginMs = Math.min(LEASE_SAFETY_MARGIN_MS, Math.floor(this.effectiveLeaseTtlMs / 2));
+            const nowMono = performance.now();
+            const shouldRenew =
+              nowMono - this.lastRenewedMonoMs >= renewIntervalMs ||
+              info.hostLeaseRemainingMs === 0 ||
+              (this.leaseDeadlineMonoMs !== undefined && nowMono >= this.leaseDeadlineMonoMs - safetyMarginMs);
+            if (shouldRenew) {
+              try {
+                const renewStartedMono = performance.now();
+                const renewed = await this.store.renewHost(this.activation.ownerToken, this.options.leaseTtlMs);
+                this.activation = {
+                  ...this.activation,
+                  ...(renewed.leaseExpiresUnixMs !== undefined ? { leaseExpiresUnixMs: renewed.leaseExpiresUnixMs } : {}),
+                };
+                this.lastRenewedMonoMs = renewStartedMono;
+                const computedDeadline = computeLeaseDeadlineMonoMs(
+                  renewStartedMono,
+                  renewed,
+                  info,
+                  this.effectiveLeaseTtlMs,
+                );
+                if (computedDeadline !== undefined) {
+                  this.leaseDeadlineMonoMs = computedDeadline;
+                }
+              } catch (renewErr) {
+                if (renewErr instanceof StageConflictError) {
+                  if (
+                    this.options.autoRebindOnLeaseExpiry === true &&
+                    /host activation lease has expired/i.test(renewErr.message)
+                  ) {
+                    this.expiredLeaseRebind = {
+                      activationIndex: this.activation.activationIndex,
+                      term: this.activation.term,
+                      leadershipIndex: this.activation.leadershipIndex,
+                    };
+                    this.close();
+                    this.activation = undefined;
+                    this.pendingBinding = undefined;
+                    this.hostInstanceId = randomUUID();
+                    this.bindNonce = randomBytes(32).toString("hex");
+                    this.replacementUsed = true;
+                  } else {
+                    this.close();
+                    this.retired = true;
+                    this.activation = undefined;
+                    this.expiredLeaseRebind = undefined;
+                  }
+                }
+                throw renewErr;
+              }
+            }
+          }
         }
       }
       this.consecutivePollFailures = 0;
       this.checkedAt = Date.now();
       const nextCapsSig = capsSignature(this.leadership?.capabilities);
-      if (before !== this.ownerToken || wasLeader !== (info.role === "leader") || Boolean(wasRetiring) !== Boolean(info.retiring)) {
+      if (
+        before !== this.ownerToken ||
+        wasLeader !== (info.role === "leader") ||
+        Boolean(wasRetiring) !== Boolean(info.retiring) ||
+        (!wasRetired && this.retired)
+      ) {
         this.readyToken = undefined;
         if (info.role !== "leader" || info.ready === false || info.retiring || this.retired || !this.activation) {
           this.leaseDeadlineMonoMs = undefined;
@@ -443,7 +538,7 @@ export class ReplicaRuntime {
       this.leadership = undefined;
       this.leaseDeadlineMonoMs = undefined;
       this.consecutivePollFailures = 0;
-      if (before) this.notify();
+      if (before || (!wasRetired && this.retired)) this.notify();
       throw error;
     }
   }
@@ -467,7 +562,7 @@ export class ReplicaRuntime {
     this.consecutivePollFailures = 0;
     if (this.timer) clearInterval(this.timer); this.timer = undefined;
     if (this.checking) await this.checking.catch(() => {});
-    const token = this.ownerToken; this.activation = undefined; this.pendingBinding = undefined; this.retired = true;
+    const token = this.ownerToken; this.activation = undefined; this.pendingBinding = undefined; this.expiredLeaseRebind = undefined; this.retired = true;
     if (token) await this.store.retireHost(token);
   }
 }

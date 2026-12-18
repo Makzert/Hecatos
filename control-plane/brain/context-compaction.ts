@@ -463,6 +463,7 @@ async function summarizeWithDeadline(
   if (signal.aborted) return;
   const abort = new AbortController();
   const timer = setTimeout(() => abort.abort(), timeoutMs);
+  timer.unref?.();
   const combined = AbortSignal.any([signal, abort.signal]);
   let onAbort: (() => void) | undefined;
   try {
@@ -472,12 +473,16 @@ async function summarizeWithDeadline(
       if (combined.aborted) onAbort();
     });
     const collect = async () => {
-      const stream = provider.stream(model, context, { signal: combined, sessionId, maxTokens });
-      for await (const event of stream) {
-        if (combined.aborted || event.type === "error") return undefined;
-        if (event.type === "done") return event.message;
+      try {
+        const stream = provider.stream(model, context, { signal: combined, sessionId, maxTokens });
+        for await (const event of stream) {
+          if (combined.aborted || event.type === "error") return undefined;
+          if (event.type === "done") return event.message;
+        }
+        return combined.aborted ? undefined : await stream.result();
+      } catch {
+        return undefined;
       }
-      return combined.aborted ? undefined : await stream.result();
     };
     return await Promise.race([stopped, collect()]);
   } finally {

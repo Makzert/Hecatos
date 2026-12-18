@@ -502,3 +502,159 @@ test("bin/hecatos.mjs executes in-process, survives symlinks & poisoned caller t
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("Hecatos CLI exits cleanly with code 1 and zero lingering SSE reconnect loops when embedded brain exits unexpectedly", async () => {
+  const model = fakeModel();
+
+  // Case 1: Embedded brain exits during initial /sessions lookup (after client.locate() succeeds, before REPL starts)
+  {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let out = "";
+    let errOut = "";
+    stdout.on("data", (d) => (out += d.toString("utf8")));
+    stderr.on("data", (d) => (errOut += d.toString("utf8")));
+
+    const store = new MemoryBrainStageStore();
+    let triggerExit: ((info: { code: number | null; signal: NodeJS.Signals | null; stderr: string }) => void) | undefined;
+    let fired = false;
+    const origListSessions = store.listSessions.bind(store);
+    store.listSessions = async () => {
+      const res = await origListSessions();
+      if (!fired) {
+        fired = true;
+        triggerExit?.({ code: 1, signal: null, stderr: "boom during startup" });
+      }
+      return res;
+    };
+
+    const code = await runHecatosCli(["--no-color", "--no-mcp", "--model", "openai-codex/gpt-5.4"], {
+      stdin,
+      stdout,
+      stderr,
+      llmProvider: stubReplies(model, ["unused"]),
+      persistMcpConfig: false,
+      startEmbeddedBrainImpl: async (opts) => {
+        triggerExit = opts.onUnexpectedExit;
+        return {
+          store: store as any,
+          httpUrl: "http://127.0.0.1:0",
+          raftAddress: "127.0.0.1:0",
+          pid: 12345,
+          close: async () => {},
+        };
+      },
+    });
+
+    assert.equal(code, 1);
+    assert.match(errOut, /\[brain fatal\][\s\S]*boom during startup/);
+    // Confirm no lingering agUiEvents background reconnect loop survived after return
+    const outAfterReturn = out;
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(out, outAfterReturn, "no background SSE reconnect spam may occur after fatal exit");
+    assert.doesNotMatch(out, /reconnecting/);
+  }
+
+  // Case 2: Embedded brain exits while interactive REPL is active -> prompt exit code 1 + immediate stream abort
+  {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let out = "";
+    let errOut = "";
+    stdout.on("data", (d) => (out += d.toString("utf8")));
+    stderr.on("data", (d) => (errOut += d.toString("utf8")));
+
+    const store = new MemoryBrainStageStore();
+    let triggerExit: ((info: { code: number | null; signal: NodeJS.Signals | null; stderr: string }) => void) | undefined;
+
+    const cliPromise = runHecatosCli(["--no-color", "--no-mcp", "--model", "openai-codex/gpt-5.4"], {
+      stdin,
+      stdout,
+      stderr,
+      llmProvider: stubReplies(model, ["unused"]),
+      persistMcpConfig: false,
+      startEmbeddedBrainImpl: async (opts) => {
+        triggerExit = opts.onUnexpectedExit;
+        return {
+          store: store as any,
+          httpUrl: "http://127.0.0.1:0",
+          raftAddress: "127.0.0.1:0",
+          pid: 12346,
+          close: async () => {},
+        };
+      },
+    });
+
+    const readyDeadline = Date.now() + 5_000;
+    while (Date.now() < readyDeadline && !out.includes("Hecatos CLI [local]")) {
+      await new Promise((r) => setTimeout(r, 20));
+    }
+    assert.match(out, /Hecatos CLI \[local\]/);
+
+    const exitStarted = Date.now();
+    triggerExit?.({ code: null, signal: "SIGKILL", stderr: "killed while active" });
+    const code = await cliPromise;
+    assert.equal(code, 1);
+    assert.ok(Date.now() - exitStarted < 3_000, "REPL must exit promptly on embedded brain death");
+    assert.match(errOut, /\[brain fatal\][\s\S]*SIGKILL/);
+
+    const outAfterReturn = out;
+    await new Promise((r) => setTimeout(r, 350));
+    assert.equal(out, outAfterReturn, "stream loop must stay aborted after REPL fatal teardown");
+  }
+
+  // Case 3: Embedded brain exits while client.locate() is in flight -> locate() aborts and CLI returns 1 cleanly (no rejection)
+  {
+    const stdin = new PassThrough();
+    const stdout = new PassThrough();
+    const stderr = new PassThrough();
+    let errOut = "";
+    stderr.on("data", (d) => (errOut += d.toString("utf8")));
+
+    const store = new MemoryBrainStageStore();
+    let triggerExit: ((info: { code: number | null; signal: NodeJS.Signals | null; stderr: string }) => void) | undefined;
+    let locateAborted = false;
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = ((input: any, init?: any) => {
+      const url = typeof input === "string" ? input : String(input?.url ?? input);
+      if (url.endsWith("/health") && triggerExit && !locateAborted) {
+        locateAborted = true;
+        return new Promise((_resolve, reject) => {
+          const sig: AbortSignal | undefined = init?.signal;
+          const onAbort = () => reject(sig?.reason ?? new DOMException("Aborted", "AbortError"));
+          sig?.addEventListener("abort", onAbort, { once: true });
+          triggerExit!({ code: 1, signal: null, stderr: "died during locate" });
+          if (sig?.aborted) onAbort();
+        });
+      }
+      return origFetch(input, init);
+    }) as typeof fetch;
+
+    try {
+      const code = await runHecatosCli(["--no-color", "--no-mcp", "--model", "openai-codex/gpt-5.4"], {
+        stdin,
+        stdout,
+        stderr,
+        llmProvider: stubReplies(model, ["unused"]),
+        persistMcpConfig: false,
+        startEmbeddedBrainImpl: async (opts) => {
+          triggerExit = opts.onUnexpectedExit;
+          return {
+            store: store as any,
+            httpUrl: "http://127.0.0.1:0",
+            raftAddress: "127.0.0.1:0",
+            pid: 12347,
+            close: async () => {},
+          };
+        },
+      });
+      assert.equal(locateAborted, true, "must have intercepted client.locate() /health request");
+      assert.equal(code, 1);
+      assert.match(errOut, /\[brain fatal\][\s\S]*died during locate/);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  }
+});
