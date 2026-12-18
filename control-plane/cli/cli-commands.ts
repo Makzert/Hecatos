@@ -1,6 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { BrainClient } from "../brain/client.ts";
+import { formatNodeActivity } from "../gateway/health.ts";
 import { CLI_HELP_TEXT, parseModelRef, type CliStyle } from "./cli-args.ts";
+import { formatSessionRow } from "./cli-format.ts";
 
 export interface SlashCommandContext {
   client: BrainClient;
@@ -164,6 +166,10 @@ export async function handleSlashCommand(
           if (vs && Array.isArray(vs.missingCapabilities) && vs.missingCapabilities.length > 0) {
             stdout.write(s.dim(`    missing ${vs.missingCapabilities.length} cap(s): ${vs.missingCapabilities.slice(0, 5).join(", ")}${vs.missingCapabilities.length > 5 ? ", …" : ""}\n`));
           }
+          const activity = formatNodeActivity(h, { onlyWhenActive: true, sanitize: true });
+          if (activity) {
+            stdout.write(s.dim(`    activity: ${activity}\n`));
+          }
         } else {
           stdout.write(`${s.red("○")} ${s.bold(n.name)} — offline (${n.error ?? "unreachable"}) ${s.dim(n.url)}\n`);
         }
@@ -241,11 +247,13 @@ export async function handleSlashCommand(
     }
     if (cmd === "/sessions") {
       const res = await client.request("/sessions");
-      const sessions: any[] = res?.sessions ?? [];
+      const sessions: any[] = Array.isArray(res?.sessions) ? res.sessions : [];
+      if (sessions.length === 0) {
+        stdout.write(s.dim("No sessions yet. Type a message or /new to start.\n"));
+        return "ok";
+      }
       for (const item of sessions) {
-        const active = item.sessionId === ctx.getSessionId() ? s.green("* ") : "  ";
-        const snippet = item.summary?.firstMessage ? ` — ${item.summary.firstMessage.slice(0, 60)}` : "";
-        stdout.write(`${active}${s.cyan(item.sessionId)} ${s.dim(`(${item.summary?.messageCount ?? 0} msgs)`)}${snippet}\n`);
+        stdout.write(formatSessionRow(item, ctx.getSessionId(), s));
       }
       return "ok";
     }

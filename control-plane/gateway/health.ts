@@ -46,6 +46,84 @@ function formatCapabilitiesLine(caps: readonly string[], missing: readonly strin
   return `   capabilities(${caps.length}): ${caps.join(", ")}`;
 }
 
+const HEALTH_ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g;
+const HEALTH_ANSI_CSI_RE = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+const HEALTH_LONE_ESC_RE = /\x1b/g;
+const HEALTH_CTRL_RE = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+
+function cleanActivityText(raw: unknown, sanitize: boolean, maxCodePoints?: number): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  if (!sanitize) return trimmed;
+  const cleaned = trimmed
+    .replace(HEALTH_ANSI_OSC_RE, "")
+    .replace(HEALTH_ANSI_CSI_RE, "")
+    .replace(HEALTH_LONE_ESC_RE, "")
+    .replace(HEALTH_CTRL_RE, "")
+    .replace(/\s+/g, " ")
+    .trim();
+  if (!cleaned) return "";
+  if (typeof maxCodePoints === "number" && maxCodePoints >= 1) {
+    const cps = Array.from(cleaned);
+    if (cps.length > maxCodePoints) {
+      return `${cps.slice(0, maxCodePoints - 1).join("").trimEnd()}…`;
+    }
+  }
+  return cleaned;
+}
+
+export function formatNodeActivity(
+  h: unknown,
+  opts?: { onlyWhenActive?: boolean; sanitize?: boolean },
+): string | undefined {
+  if (!h || typeof h !== "object" || Array.isArray(h)) return undefined;
+  const rec = h as Record<string, unknown>;
+  const lane =
+    rec.mutationLane && typeof rec.mutationLane === "object" && !Array.isArray(rec.mutationLane)
+      ? (rec.mutationLane as Record<string, unknown>)
+      : undefined;
+  const runningBgCount =
+    typeof rec.runningBgCount === "number" && Number.isFinite(rec.runningBgCount) && rec.runningBgCount >= 0
+      ? Math.floor(rec.runningBgCount)
+      : undefined;
+  if (!lane && runningBgCount === undefined) return undefined;
+
+  const sanitize = opts?.sanitize === true;
+  const draining = cleanActivityText(lane?.draining, sanitize, 64);
+  const busy = lane?.busy === true;
+  const qDepth =
+    typeof lane?.queueDepth === "number" && Number.isFinite(lane.queueDepth) && lane.queueDepth >= 0
+      ? Math.floor(lane.queueDepth)
+      : 0;
+
+  if (opts?.onlyWhenActive && !draining && !busy && qDepth === 0 && !(runningBgCount !== undefined && runningBgCount > 0)) {
+    return undefined;
+  }
+
+  let laneText = "idle";
+  if (draining) {
+    laneText = `draining (${draining})`;
+  } else if (busy) {
+    const holder =
+      lane?.holder && typeof lane.holder === "object" && !Array.isArray(lane.holder)
+        ? (lane.holder as Record<string, unknown>)
+        : undefined;
+    const elapsedSec =
+      holder && typeof holder.elapsedMs === "number" && Number.isFinite(holder.elapsedMs) && holder.elapsedMs >= 0
+        ? `${(holder.elapsedMs / 1000).toFixed(1)}s`
+        : "?";
+    const kind = cleanActivityText(holder?.kind, sanitize, 32) || "mutation";
+    const bgId = cleanActivityText(holder?.bgId, sanitize, 36);
+    const preview = cleanActivityText(holder?.preview, sanitize, 48);
+    const bgPart = bgId ? ` bgId=${bgId}` : "";
+    const previewPart = preview ? ` "${preview}"` : "";
+    laneText = `busy (${kind}${bgPart}, ${elapsedSec}${previewPart})`;
+  }
+  const bgPart = runningBgCount !== undefined ? ` · runningBg: ${runningBgCount}` : "";
+  return `${laneText} · queued: ${qDepth}${bgPart}`;
+}
+
 export function healthBlock(
   n: NodeConfig,
   h: any,
@@ -90,22 +168,9 @@ export function healthBlock(
       lines.push(`   ⚠️ version: ${versionStatus.reason}`);
     }
   }
-  const lane = h.mutationLane && typeof h.mutationLane === "object" ? h.mutationLane : undefined;
-  const runningBgCount = typeof h.runningBgCount === "number" ? h.runningBgCount : undefined;
-  if (lane || runningBgCount !== undefined) {
-    let laneText = "idle";
-    if (lane?.draining) {
-      laneText = `draining (${lane.draining})`;
-    } else if (lane?.busy) {
-      const holder = lane.holder && typeof lane.holder === "object" ? lane.holder : undefined;
-      const elapsedSec = holder && typeof holder.elapsedMs === "number" ? `${(holder.elapsedMs / 1000).toFixed(1)}s` : "?";
-      const bgPart = holder?.bgId ? ` bgId=${holder.bgId}` : "";
-      const previewPart = holder?.preview ? ` "${holder.preview}"` : "";
-      laneText = `busy (${holder?.kind ?? "mutation"}${bgPart}, ${elapsedSec}${previewPart})`;
-    }
-    const qDepth = typeof lane?.queueDepth === "number" ? lane.queueDepth : 0;
-    const bgPart = runningBgCount !== undefined ? ` · runningBg: ${runningBgCount}` : "";
-    lines.push(`   mutationLane: ${laneText} · queued: ${qDepth}${bgPart}`);
+  const activity = formatNodeActivity(h, { onlyWhenActive: false });
+  if (activity) {
+    lines.push(`   mutationLane: ${activity}`);
   }
   return lines;
 }

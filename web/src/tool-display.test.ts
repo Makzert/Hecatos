@@ -542,4 +542,74 @@ test("action previews use only the target fields consumed by the selected operat
   assert.equal(toolActionLabel("node_session", { action: "list", sessionId: "old" }), "list");
   assert.equal(toolActionLabel("node_bg", { action: "list", bgId: "old" }), "list");
   assert.equal(toolActionLabel("node_bg", { action: "kill", bgId: "j1", command: "ignored" }), "kill j1");
+
+  // Extended tool previews & strict field isolation (UX-12)
+  assert.equal(
+    toolActionLabel("node_read", { resultRef: { node: "bogon", id: "result-1234567890abcdef" }, grep: "ERR" }),
+    'resultRef bogon/result-12345 · grep "ERR"',
+  );
+  assert.equal(
+    toolActionLabel("node_read", { resultRef: { id: "result-1234567890abcdef" } }),
+    "resultRef result-12345",
+  );
+  assert.equal(toolActionLabel("node_read", { path: "/var/log/app.log", grep: "timeout" }), 'grep "timeout" in /var/log/app.log');
+  assert.equal(toolActionLabel("node_read", { grep: "timeout" }), 'grep "timeout"');
+  assert.equal(toolActionLabel("node_read", { resultRef: null, command: "ignored" }), undefined);
+
+  assert.equal(toolActionLabel("node_status", {}), undefined);
+  assert.equal(toolActionLabel("node_status", { path: "/ignored", command: "ignored" }), undefined);
+  assert.equal(toolActionLabel("node_status", { operationRef: "op-1234567890abcdef999" }), "inspect op-1234567890abc");
+  assert.equal(
+    toolActionLabel("node_status", { tracking: { action: "stop", bgId: "bg-1234567890abcdef" } }),
+    "tracking stop bg-123456789",
+  );
+  assert.equal(toolActionLabel("node_status", { tracking: { action: "resume" } }), "tracking resume");
+  assert.equal(toolActionLabel("node_status", { tracking: null }), undefined);
+
+  assert.equal(toolActionLabel("session_wait", { timeoutMs: 30_000 }), "wait 30.0s");
+  assert.equal(toolActionLabel("session_wait", { timeoutMs: 0, path: "/ignored" }), undefined);
+  assert.equal(toolActionLabel("session_wait", { timeoutMs: -5 }), undefined);
+
+  assert.equal(toolActionLabel("node_recover", { action: "retry", operationRef: "op-1234567890abcdef999" }), "retry op-1234567890abc");
+  assert.equal(toolActionLabel("node_recover", { action: "cancel" }), "cancel");
+  assert.equal(toolActionLabel("node_recover", { path: "/ignored" }), undefined);
+
+  assert.equal(toolActionLabel("node_upload", { remotePath: "/tmp/out.bin", path: "/ignored" }), "/tmp/out.bin");
+  assert.equal(toolActionLabel("node_download", { remotePath: "/tmp/in.bin" }), "/tmp/in.bin");
+  assert.equal(toolActionLabel("node_upload", { command: "ignored" }), undefined);
+
+  // ProcessGroup bg-event preview includes short bgId when present and prioritizes unconfirmed status
+  const bgWithId = summarizeProcessGroup(
+    [
+      {
+        type: "data",
+        name: "bg-event",
+        data: {
+          customType: "node-bg-result",
+          text: "status: done",
+          meta: { node: "bogon", bgId: "bg-1234567890abcdef", status: "done", exitCode: 0 },
+        },
+      },
+    ],
+    [0],
+    { isRunning: false, isTailActive: false },
+  );
+  assert.equal(bgWithId.preview, "bogon · bg-123456789 · exit 0");
+
+  const bgUnconfirmed = summarizeProcessGroup(
+    [
+      {
+        type: "data",
+        name: "bg-event",
+        data: {
+          customType: "node-bg-result",
+          text: "status: unknown",
+          meta: { node: "bogon", bgId: "bg-999", status: "unknown", exitCode: 0 },
+        },
+      },
+    ],
+    [0],
+    { isRunning: false, isTailActive: false },
+  );
+  assert.equal(bgUnconfirmed.preview, "bogon · bg-999 · unknown");
 });

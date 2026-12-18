@@ -293,17 +293,24 @@ export function BgWatcherCard({
   meta?: BgWatcherEventMeta;
 }) {
   const [open, setOpen] = useState(false);
+  const { copied, copy } = useCopyFeedback(1500);
   const parsed = useMemo(
     () => parseBgWatcherEventDisplay(customType, text, meta),
     [customType, text, meta],
   );
-  const title = parsed.kind === "progress" ? "Background task running" : "Background task result";
-  const statusLabel = parsed.kind === "progress"
-    ? (parsed.status ?? "watching")
-    : parsed.exitCode !== undefined
-      ? `exit ${parsed.exitCode}`
-      : (parsed.status ?? "done");
-  const pillClass = parsed.kind === "progress"
+  const title = parsed.isUnconfirmed
+    ? "Background task unconfirmed"
+    : parsed.kind === "progress"
+      ? "Background task running"
+      : "Background task result";
+  const statusLabel = parsed.isUnconfirmed
+    ? (parsed.status ?? "unconfirmed")
+    : parsed.kind === "progress"
+      ? (parsed.status ?? "watching")
+      : parsed.exitCode !== undefined
+        ? `exit ${parsed.exitCode}`
+        : (parsed.status ?? "done");
+  const pillClass = parsed.isUnconfirmed || parsed.kind === "progress"
     ? "bg-pill-warn"
     : parsed.isError
       ? "bg-pill-err"
@@ -323,11 +330,28 @@ export function BgWatcherCard({
         <Terminal size={13} className="bg-event-icon" aria-hidden="true" />
         <span className="bg-event-title">{title}</span>
         {parsed.node && <span className="bg-event-node" title={parsed.node}>{parsed.node}</span>}
+        {parsed.bgId && <span className="bg-event-id" title={parsed.bgId}>{parsed.bgId.slice(0, 12)}</span>}
         {parsed.durationText && <span className="bg-event-meta">{parsed.durationText}</span>}
         <span className={`bg-event-pill ${pillClass}`}>{statusLabel}</span>
       </button>
       {open && (
-        <pre className="bg-event-body">{parsed.body || "(empty)"}</pre>
+        <div className="bg-event-body-wrap">
+          {parsed.body && (
+            <div className="bg-event-body-header">
+              <span className="tool-section-label">Output</span>
+              <button
+                type="button"
+                className="md-copy-btn"
+                onClick={() => copy(parsed.body)}
+                title="Copy output"
+              >
+                {copied ? <Check size={12} /> : <Copy size={12} />}
+                <span>{copied ? "Copied" : "Copy"}</span>
+              </button>
+            </div>
+          )}
+          <pre className="bg-event-body">{parsed.body || "(empty)"}</pre>
+        </div>
       )}
     </div>
   );

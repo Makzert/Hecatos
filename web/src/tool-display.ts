@@ -121,17 +121,7 @@ export function extractToolResultText(result: unknown): string {
   }
 }
 
-export function formatDurationMs(ms: number | undefined): string | undefined {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return undefined;
-  const roundedMs = Math.round(ms);
-  if (roundedMs < 1000) return `${roundedMs}ms`;
-  const tenths = Math.round(ms / 100);
-  if (tenths < 600) return `${(tenths / 10).toFixed(1)}s`;
-  const totalSecs = Math.round(ms / 1000);
-  const mins = Math.floor(totalSecs / 60);
-  const secs = totalSecs % 60;
-  return `${mins}m ${secs}s`;
-}
+export { formatDurationMs } from "./duration.ts";
 
 function collectSafeNodes(raw: unknown, out: Set<string>): void {
   if (typeof raw === "string") {
@@ -345,15 +335,19 @@ export function summarizeProcessGroup(
       const parsed = parseBgWatcherEventDisplay(payload.customType, payload.text, payload.meta);
       if (parsed.node) collectSafeNodes(parsed.node, nodeSet);
       if (parsed.isError) bgErrorCount += 1;
-      const statusSuffix =
-        parsed.kind === "progress"
+      const statusSuffix = parsed.isUnconfirmed
+        ? (parsed.status ?? "unconfirmed")
+        : parsed.kind === "progress"
           ? (parsed.status ?? "watching")
           : parsed.exitCode !== undefined
             ? `exit ${parsed.exitCode}`
             : (parsed.status ?? "done");
-      latestBgPreview = compactPreview(
-        parsed.node ? `${parsed.node} · ${statusSuffix}` : statusSuffix,
-      );
+      const bgParts = [
+        parsed.node,
+        parsed.bgId ? parsed.bgId.slice(0, 12) : undefined,
+        statusSuffix,
+      ].filter(Boolean);
+      latestBgPreview = compactPreview(bgParts.join(" · "));
       continue;
     }
 

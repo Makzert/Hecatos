@@ -8,6 +8,7 @@ import {
   type OnboardStatus,
   type WebBrainClient,
 } from "../brain-api.ts";
+import { formatNodeActivity } from "../node-activity.ts";
 import { useCopyFeedback } from "./useCopyFeedback.ts";
 
 function versionBadgeInfo(vs: BrainNodeVersionStatus): { label: string; tone: "ok" | "warn" | "info" | "muted" } {
@@ -90,6 +91,8 @@ export function NodesDrawer({
   const error = upgradeError || onboardError || nodesError;
   const isUpgrading = upgradingNodes.size > 0;
   const outdatedUpgradeable = nodes.filter((n) => n.online && n.versionStatus?.canUpgrade === true);
+  const hasOfflineNodes = nodes.length > 0 && nodes.some((n) => n.online === false);
+  const onlineCount = hasOfflineNodes ? nodes.filter((n) => n.online === true).length : 0;
 
   useEffect(() => {
     mountedRef.current = true;
@@ -269,7 +272,14 @@ export function NodesDrawer({
 
       <div className="drawer-section">
         <div className="section-header-row">
-          <span className="section-label">Configured Nodes ({nodes.length})</span>
+          <span className="section-label-group">
+            <span className="section-label">Configured Nodes ({nodes.length})</span>
+            {hasOfflineNodes && (
+              <span className="section-sub-meta">
+                {onlineCount}/{nodes.length} online
+              </span>
+            )}
+          </span>
           {outdatedUpgradeable.length > 0 && (
             <button
               type="button"
@@ -290,6 +300,7 @@ export function NodesDrawer({
             {nodes.map((n) => {
               const vs = n.online ? n.versionStatus : undefined;
               const badge = vs ? versionBadgeInfo(vs) : null;
+              const activity = n.online && n.health ? formatNodeActivity(n.health) : null;
               const nodeUpgrading = upgradingNodes.has(n.name);
               return (
                 <div key={n.name} className="node-card">
@@ -306,6 +317,16 @@ export function NodesDrawer({
                         {typeof n.health.buildSeq === "number" && n.health.buildSeq > 0 ? ` #${n.health.buildSeq}` : ""} · up{" "}
                         {formatUptime(n.health.uptime)}
                       </div>
+                      {activity && (
+                        <div className="node-activity-row" title={activity.title}>
+                          <span className={`node-activity-badge node-activity-${activity.tone}`}>
+                            {activity.label}
+                          </span>
+                          {activity.detail && (
+                            <span className="node-activity-detail">{activity.detail}</span>
+                          )}
+                        </div>
+                      )}
                       {badge && vs && (
                         <div className="node-version-row">
                           <span className={`node-version-badge node-version-${badge.tone}`} title={vs.reason}>

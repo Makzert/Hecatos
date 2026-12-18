@@ -167,6 +167,18 @@ export interface BrainNodeInfo {
     capabilities?: string[];
     mode?: string;
     uptime?: number;
+    mutationLane?: {
+      busy?: boolean;
+      draining?: string;
+      queueDepth?: number;
+      holder?: {
+        kind?: string;
+        bgId?: string;
+        elapsedMs?: number;
+        preview?: string;
+      };
+    };
+    runningBgCount?: number;
   };
   versionStatus?: BrainNodeVersionStatus;
 }

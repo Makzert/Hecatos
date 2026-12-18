@@ -1,4 +1,5 @@
 import type { ThreadMessageLike } from "@assistant-ui/react";
+import { formatDurationMs } from "./duration.ts";
 
 export interface ToolCallView {
   toolCallId: string;
@@ -49,17 +50,16 @@ export interface ParsedBgWatcherDisplay {
   exitCode?: number;
   durationText?: string;
   isError: boolean;
+  isUnconfirmed: boolean;
   body: string;
 }
 
-function formatDurationShort(ms: number | undefined): string | undefined {
-  if (typeof ms !== "number" || !Number.isFinite(ms) || ms < 0) return undefined;
-  if (ms < 1000) return `${Math.round(ms)}ms`;
-  const secs = ms / 1000;
-  if (secs < 60) return `${secs.toFixed(1)}s`;
-  const mins = Math.floor(secs / 60);
-  const rem = Math.round(secs % 60);
-  return `${mins}m${rem}s`;
+const UNCONFIRMED_BG_STATUSES = new Set(["unknown", "lost", "watcher_timeout"]);
+
+function cleanMetaString(value: unknown): string | undefined {
+  if (typeof value !== "string") return undefined;
+  const trimmed = value.trim();
+  return trimmed || undefined;
 }
 
 export function parseBgWatcherEventDisplay(
@@ -76,9 +76,9 @@ export function parseBgWatcherEventDisplay(
     return m?.[1]?.trim() || undefined;
   };
 
-  const node = meta?.node ?? matchLine("node");
-  const bgId = meta?.bgId ?? matchLine("bgId");
-  const status = meta?.status ?? matchLine("status");
+  const node = cleanMetaString(meta?.node) ?? matchLine("node");
+  const bgId = cleanMetaString(meta?.bgId) ?? matchLine("bgId");
+  const status = cleanMetaString(meta?.status) ?? matchLine("status");
   let exitCode = typeof meta?.exitCode === "number" && Number.isFinite(meta.exitCode) ? meta.exitCode : undefined;
   if (exitCode === undefined) {
     const rawExit = matchLine("exitCode");
@@ -98,10 +98,12 @@ export function parseBgWatcherEventDisplay(
   const strippedHeader = body.replace(/^【NODE_BG_FINAL_RESULT】[^\n]*\n?/, "").trim();
   if (strippedHeader) body = strippedHeader;
 
+  const isUnconfirmed = Boolean(status && UNCONFIRMED_BG_STATUSES.has(status));
   const isError = kind === "result" && (
     (exitCode !== undefined && exitCode !== 0)
     || (status !== undefined && status !== "done")
   );
+  const durationText = formatDurationMs(runningMs);
 
   return {
     kind,
@@ -109,8 +111,9 @@ export function parseBgWatcherEventDisplay(
     ...(bgId ? { bgId } : {}),
     ...(status ? { status } : {}),
     ...(exitCode !== undefined ? { exitCode } : {}),
-    ...(formatDurationShort(runningMs) ? { durationText: formatDurationShort(runningMs) } : {}),
+    ...(durationText ? { durationText } : {}),
     isError,
+    isUnconfirmed,
     body,
   };
 }

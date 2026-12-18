@@ -26,6 +26,7 @@ import {
   type CliOptions,
 } from "./cli-args.ts";
 import { handleSlashCommand } from "./cli-commands.ts";
+import { formatBgCustomMessage, isBackgroundRunningToolResult, sanitizeTerminalLine } from "./cli-format.ts";
 import { runOneShot } from "./cli-oneshot.ts";
 
 export { CLI_HELP_TEXT, parseCliArgs, type CliOptions };
@@ -431,14 +432,21 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
         }
         clearPromptLine();
         const v = ev.value ?? {};
-        stdout.write(`${s.cyan(`▶ ${v.toolName ?? "tool"}`)} ${s.dim(summarizeArgs(v.args))}\n`);
+        const toolName = typeof v.toolName === "string" ? v.toolName : undefined;
+        const summary = summarizeArgs(v.args, toolName);
+        stdout.write(`${s.cyan(`▶ ${toolName ?? "tool"}`)}${summary ? ` ${s.dim(summary)}` : ""}\n`);
         return;
       }
 
       if (ev.type === "TOOL_CALL_RESULT") {
         clearPromptLine();
-        const badge = ev.isError ? s.red("✗") : s.green("✓");
-        const firstLine = String(ev.content ?? "").split("\n")[0]?.slice(0, 140) ?? "";
+        const badge = ev.isError
+          ? s.red("✗")
+          : isBackgroundRunningToolResult(ev)
+            ? s.cyan("⋯")
+            : s.green("✓");
+        const firstRawLine = String(ev.content ?? "").split(/\r?\n/, 1)[0] ?? "";
+        const firstLine = sanitizeTerminalLine(firstRawLine, 140);
         stdout.write(`${badge} ${s.dim(ev.toolCallName ?? "tool")}${firstLine ? ` ${s.dim(firstLine)}` : ""}\n`);
         return;
       }
@@ -447,9 +455,20 @@ export async function runHecatosCli(argv: string[], deps: CliRuntimeDeps = {}): 
         const msg = ev.value?.message;
         if (msg?.role === "custom") {
           clearPromptLine();
-          const ctype = msg.customType ?? "event";
-          const text = extractText(msg.content).split("\n")[0]?.slice(0, 140) ?? "";
-          stdout.write(`${s.magenta(`[${ctype}]`)} ${text}\n`);
+          const ctype = typeof msg.customType === "string" && msg.customType ? msg.customType : "event";
+          if (ctype === "node-bg-result" || ctype === "node-watcher-progress") {
+            const formatted = formatBgCustomMessage(ctype, msg.content, msg.details);
+            const tag = formatted.tone === "error"
+              ? s.red(`[${ctype}]`)
+              : formatted.tone === "warn"
+                ? s.yellow(`[${ctype}]`)
+                : s.green(`[${ctype}]`);
+            stdout.write(`${tag} ${formatted.text}\n`);
+          } else {
+            const firstRawLine = extractText(msg.content).split(/\r?\n/, 1)[0] ?? "";
+            const text = sanitizeTerminalLine(firstRawLine, 140);
+            stdout.write(`${s.magenta(`[${ctype}]`)}${text ? ` ${text}` : ""}\n`);
+          }
           reDisplayPrompt();
         }
         return;

@@ -509,6 +509,29 @@ test("node-bg-result and node-watcher-progress metadata and parser extract node,
   assert.equal(parsedProg.node, "node-beta");
   assert.equal(parsedProg.status, "watcher_timeout");
   assert.equal(parsedProg.isError, false);
+  assert.equal(parsedProg.isUnconfirmed, true);
+
+  // Unconfirmed terminal result keeps isError=true for ProcessGroup safety while flagging isUnconfirmed=true
+  const parsedUnconfirmed = parseBgWatcherEventDisplay(
+    "node-bg-result",
+    "[node-bg-result] node: node-u\nbgId: bg-u1234567890ab\nstatus: unknown\nrunningMs: 59960",
+    { node: "  ", bgId: " bg-u1234567890ab ", status: " unknown ", runningMs: 59960 },
+  );
+  assert.equal(parsedUnconfirmed.node, "node-u");
+  assert.equal(parsedUnconfirmed.bgId, "bg-u1234567890ab");
+  assert.equal(parsedUnconfirmed.durationText, "1m 0s");
+  assert.equal(parsedUnconfirmed.isError, true);
+  assert.equal(parsedUnconfirmed.isUnconfirmed, true);
+
+  // Duration carry boundary: 999.6ms -> 1.0s, 119600ms -> 2m 0s
+  assert.equal(
+    parseBgWatcherEventDisplay("node-bg-result", "status: done\nrunningMs: 999.6").durationText,
+    "1.0s",
+  );
+  assert.equal(
+    parseBgWatcherEventDisplay("node-bg-result", "status: done\nrunningMs: 119600").durationText,
+    "2m 0s",
+  );
 });
 
 test("empty-text aborted reply omits [Error] prefix and does not duplicate interruption metadata", () => {

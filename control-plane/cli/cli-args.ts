@@ -193,8 +193,4 @@ export function extractText(content: unknown): string {
     .join("\n");
 }
 
-export function summarizeArgs(args: unknown): string {
-  if (!args || typeof args !== "object") return "";
-  const raw = JSON.stringify(args);
-  return raw.length > 100 ? raw.slice(0, 97) + "..." : raw;
-}
+export { summarizeArgs } from "./cli-format.ts";

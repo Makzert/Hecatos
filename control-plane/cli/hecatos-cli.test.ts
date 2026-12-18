@@ -8,6 +8,8 @@ import { createAssistantMessageEventStream, type Api, type AssistantMessage, typ
 import { createStubLlmProvider } from "../brain/llm-provider.ts";
 import { MemoryBrainStageStore } from "../brain/memory-brain-store.ts";
 import { parseCliArgs, runHecatosCli } from "./hecatos-cli.ts";
+import { handleSlashCommand } from "./cli-commands.ts";
+import { makeStyle } from "./cli-args.ts";
 
 function fakeModel(): Model<Api> {
   return {
@@ -657,4 +659,77 @@ test("Hecatos CLI exits cleanly with code 1 and zero lingering SSE reconnect loo
       globalThis.fetch = origFetch;
     }
   }
+});
+
+test("handleSlashCommand /nodes renders active node activity and omits idle activity; /sessions renders empty state", async () => {
+  const outNodes = new PassThrough();
+  let nodesText = "";
+  outNodes.on("data", (d) => (nodesText += d.toString("utf8")));
+
+  const fakeClient = {
+    currentBaseUrl: "http://127.0.0.1:9080",
+    async request(path: string) {
+      if (path === "/nodes?probe=1") {
+        return {
+          nodes: [
+            {
+              name: "busy-box",
+              url: "https://busy:9100",
+              online: true,
+              health: {
+                hostname: "busy-host",
+                os: "linux",
+                arch: "amd64",
+                version: "0.2.0",
+                mutationLane: { busy: true, queueDepth: 1, holder: { kind: "bg-start", bgId: "bg-1", elapsedMs: 2500 } },
+                runningBgCount: 2,
+              },
+            },
+            {
+              name: "idle-box",
+              url: "https://idle:9100",
+              online: true,
+              health: {
+                hostname: "idle-host",
+                os: "linux",
+                arch: "amd64",
+                version: "0.2.0",
+                mutationLane: { busy: false, queueDepth: 0 },
+                runningBgCount: 0,
+              },
+            },
+          ],
+        };
+      }
+      if (path === "/sessions") {
+        return { sessions: [] };
+      }
+      throw new Error(`unexpected request: ${path}`);
+    },
+  } as any;
+
+  await handleSlashCommand("/nodes", {
+    client: fakeClient,
+    getSessionId: () => "s1",
+    switchSession: () => {},
+    close: () => {},
+    stdout: outNodes,
+    s: makeStyle(false),
+  });
+  assert.match(nodesText, /busy-box/);
+  assert.match(nodesText, /activity: busy \(bg-start bgId=bg-1, 2\.5s\) · queued: 1 · runningBg: 2/);
+  assert.equal(nodesText.split("activity:").length - 1, 1);
+
+  const outSessions = new PassThrough();
+  let sessionsText = "";
+  outSessions.on("data", (d) => (sessionsText += d.toString("utf8")));
+  await handleSlashCommand("/sessions", {
+    client: fakeClient,
+    getSessionId: () => "s1",
+    switchSession: () => {},
+    close: () => {},
+    stdout: outSessions,
+    s: makeStyle(false),
+  });
+  assert.match(sessionsText, /No sessions yet\./);
 });
